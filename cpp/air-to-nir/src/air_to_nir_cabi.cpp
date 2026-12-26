@@ -1701,6 +1701,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.stage_input = req->stage_input;
     lopts.bgr10_xr_texture_mask = req->bgr10_xr_texture_mask;
     lopts.bgr10_xr_render_mask = req->bgr10_xr_render_mask;
+    lopts.bgra10_xr_texture_mask = req->bgra10_xr_texture_mask;
+    lopts.bgra10_xr_render_mask = req->bgra10_xr_render_mask;
+    lopts.xr_srgb_texture_mask = req->xr_srgb_texture_mask;
+    lopts.xr_srgb_render_mask = req->xr_srgb_render_mask;
     lopts.cs_required_threads = req->cs_required_threads;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;

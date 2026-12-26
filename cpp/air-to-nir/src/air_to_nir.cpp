@@ -20,6 +20,43 @@ namespace nm::air {
 
 namespace {
 
+// Extend both branches by odd symmetry. Keep pow inputs nonnegative.
+static nir_def *xr_transfer(nir_builder *b, nir_def *x, bool encode) {
+    auto *a = nir_fabs(b, x);
+    auto *lo = nir_fmul_imm(b, a, encode ? 12.92 : 1.0 / 12.92);
+    auto *hi = encode
+        ? nir_fadd_imm(b, nir_fmul_imm(b, nir_fpow(b, a, nir_imm_float(b, 1.0 / 2.4)), 1.055), -0.055)
+        : nir_fpow(b, nir_fmul_imm(b, nir_fadd_imm(b, a, 0.055), 1.0 / 1.055), nir_imm_float(b, 2.4));
+    auto *above = nir_flt(b, nir_imm_float(b, encode ? 0.0031308 : 0.04045), a);
+    return nir_fmul(b, nir_fsign(b, x), nir_bcsel(b, above, hi, lo));
+}
+
+static nir_def *xr_color(nir_builder *b, nir_def *v, bool words, bool srgb, bool encode) {
+    nir_def *lane[4];
+    for (unsigned i = 0; i < v->num_components; ++i) {
+        auto *x = nir_channel(b, v, words && i < 3 ? 2 - i : i);
+        if (!words && i == 3) {
+            lane[i] = encode ? x : nir_imm_float(b, 1);
+            continue;
+        }
+        if (encode) {
+            if (srgb && i < 3) x = xr_transfer(b, x, true);
+            x = nir_fadd_imm(b, nir_fmul_imm(b, x, xr_codes_per_unit), xr_zero);
+            if (words) {
+                auto *code = nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, x), 1023));
+                x = nir_fmul_imm(b, code, 64.0 / 65535);
+            }
+        } else {
+            // Preserve fractional codes from filtered samples.
+            if (words) x = nir_fmul_imm(b, x, 65535.0 / (64 * 1023));
+            x = nir_fmul_imm(b, nir_fadd_imm(b, x, -xr_zero), 1.0 / xr_codes_per_unit);
+            if (srgb && i < 3) x = xr_transfer(b, x, false);
+        }
+        lane[i] = x;
+    }
+    return nir_vec(b, lane, v->num_components);
+}
+
 enum class PtrKind : uint8_t {
     Invalid,
     DeviceBuffer,
@@ -4410,13 +4447,12 @@ private:
                                                                    : static_cast<nir_alu_type>(nir_type_uint | dbs));
 
         auto decode_xr = [&](nir_def *v) {
-            if (!dfp || v->num_components != 4 || tex_ptr.metal_index >= 64 ||
-                !(opts_.bgr10_xr_texture_mask & (1ull << tex_ptr.metal_index)))
-                return v;
-            auto *rgb = nir_trim_vector(&b_, nir_f2f32(&b_, v), 3);
-            rgb = nir_fmul_imm(&b_, nir_fadd_imm(&b_, rgb, -xr_zero), 1.0 / xr_codes_per_unit);
-            return nir_f2fN(&b_, nir_vector_insert_imm(&b_, nir_pad_vec4(&b_, rgb),
-                                                       nir_imm_float(&b_, 1), 3), v->bit_size);
+            if (!dfp || v->num_components != 4 || tex_ptr.metal_index >= 64) return v;
+            const auto bit = 1ull << tex_ptr.metal_index;
+            bool words = opts_.bgra10_xr_texture_mask & bit;
+            if (!words && !(opts_.bgr10_xr_texture_mask & bit)) return v;
+            auto *rgba = xr_color(&b_, nir_f2f32(&b_, v), words, opts_.xr_srgb_texture_mask & bit, false);
+            return nir_f2fN(&b_, rgba, v->bit_size);
         };
 
         // New AIR carries a trailing access enum. Older signatures may end
@@ -6927,13 +6963,15 @@ private:
                 // collides with FRAG_RESULT_DEPTH (0) inside ir3_find_output_regid()!
                 if (om.kind == AirOutputKind::RenderTarget) {
                     idx.base = static_cast<int>(next_fout++);
-                    if (om.rt_index < 8 && (opts_.bgr10_xr_render_mask & (1u << om.rt_index)) &&
-                        is_fp_type(val.type_id)) {
+                    const unsigned bit = om.rt_index < 8 ? 1u << om.rt_index : 0;
+                    bool words = opts_.bgra10_xr_render_mask & bit;
+                    if ((words || (opts_.bgr10_xr_render_mask & bit)) && is_fp_type(val.type_id)) {
                         auto *wide = nir_f2f32(&b_, v);
-                        auto *rgb = nir_trim_vector(&b_, wide, std::min<unsigned>(3, v->num_components));
-                        rgb = nir_fadd_imm(&b_, nir_fmul_imm(&b_, rgb, xr_codes_per_unit), xr_zero);
-                        v = v->num_components == 4 ? nir_vector_insert_imm(&b_, nir_pad_vec4(&b_, rgb),
-                                                                           nir_channel(&b_, wide, 3), 3) : rgb;
+                        if (words && wide->num_components < 3) {
+                            idx.write_mask = wide->num_components == 1 ? 4 : 6;
+                            wide = nir_pad_vec4(&b_, wide);
+                        }
+                        v = xr_color(&b_, wide, words, opts_.xr_srgb_render_mask & bit, true);
                         idx.src_type = nir_type_float32;
                     }
                     idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
@@ -6951,7 +6989,7 @@ private:
                     return true;
                 }
                 idx.io_semantics.num_slots = 1;
-                meta_.output_compmask_by_slot[idx.io_semantics.location] = wrmask;
+                meta_.output_compmask_by_slot[idx.io_semantics.location] = idx.write_mask;
                 _nir_build_store_output(&b_, v, nir_imm_int(&b_, 0), idx);
                 b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
                 return true;

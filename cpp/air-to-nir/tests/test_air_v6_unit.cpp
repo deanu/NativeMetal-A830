@@ -8,6 +8,7 @@
 #include "air_to_nir/mtlb_parser.hpp"
 #include "cleanroom_sibling_mtlb_fixture.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -461,6 +462,28 @@ bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
     auto xr = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
     if (xr.status != NM_AIR_OK || xr.nir_text == res.nir_text) return false;
     opts.bgr10_xr_texture_mask = opts.bgr10_xr_render_mask = 0;
+    for (bool words : {false, true}) {
+        for (bool srgb : {false, true}) {
+            LoweringOptions mode{};
+            mode.capture_nir = true;
+            mode.bgra10_xr_texture_mask = mode.bgra10_xr_render_mask = words;
+            mode.bgr10_xr_texture_mask = mode.bgr10_xr_render_mask = !words;
+            mode.xr_srgb_texture_mask = mode.xr_srgb_render_mask = srgb;
+            auto variant = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, mode);
+            if (variant.status != NM_AIR_OK || variant.ir3_bytes.empty() ||
+                ((words || srgb) && variant.nir_text == xr.nir_text)) return false;
+        }
+    }
+    for (int code = 0; code < 1024; ++code) {
+        float raw = float(code << 6) / 65535;
+        float x = (raw * (65535.f / 64) - 384) / 510;
+        float a = std::abs(x);
+        float linear = std::copysign(a <= .04045f ? a / 12.92f : std::pow((a + .055f) / 1.055f, 2.4f), x);
+        float l = std::abs(linear);
+        float back = std::copysign(l <= .0031308f ? 12.92f * l : 1.055f * std::pow(l, 1.f / 2.4f) - .055f, linear);
+        if (std::lround(back * 510 + 384) != code || (code < 384 && linear >= 0) ||
+            (code > 894 && linear <= 1)) return false;
+    }
     opts.cubic_sampler_mask = 1;
     auto spline = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
     if (spline.status != NM_AIR_OK || spline.nir_text.find("ffloor") == std::string::npos ||

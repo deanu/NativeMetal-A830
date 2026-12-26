@@ -238,6 +238,11 @@ typedef struct NmAirCompileRequest {
     uint64_t bgr10_xr_texture_mask;
     uint32_t bgr10_xr_render_mask;
     uint32_t cs_required_threads; /* A830 descriptor maximum, 0 = infer from IR3 */
+    /* BGRA selects B,G,R,A high words; sRGB modifies either XR layout (RGB only). */
+    uint64_t bgra10_xr_texture_mask;
+    uint32_t bgra10_xr_render_mask;
+    uint64_t xr_srgb_texture_mask;
+    uint32_t xr_srgb_render_mask;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):
