@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run on the build host, from the NativeMetal checkout.
+set -euo pipefail
+umask 077
+test "$(id -un)" = ehai
+ssh_cmd=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no erhaimac)
+mkdir -p target/m3wb
+out=$(mktemp -d target/m3wb/desktop.XXXXXX)
+echo "$out"
+cp tools/test-sm8750-desktop.py "$out/test.py"
+dir=$("${ssh_cmd[@]}" 'cd /tmp && sudo -nu erhai -H mktemp -d /private/tmp/nmB-test.XXXXXX')
+[[ $dir =~ ^/private/tmp/nmB-test\.[a-zA-Z0-9]+$ ]]
+echo "$dir" > "$out/tablet-path"
+"${ssh_cmd[@]}" "cd /tmp && sudo -nu erhai -H sh -c 'cd $dir && umask 077 && cat >test.py'" < "$out/test.py"
+"${ssh_cmd[@]}" "cd /tmp && sudo -nu erhai -H sh -c 'cd $dir && cat >run.command && chmod 700 run.command'" <<'COMMAND'
+#!/bin/bash
+cd "$(dirname "$0")" || exit
+umask 077
+/usr/bin/python3 -u test.py >events.jsonl 2>errors
+echo $? >done
+COMMAND
+"${ssh_cmd[@]}" "cd /tmp && /bin/bash -s -- $dir" <<'REMOTE'
+set -eu
+dir=$1
+key=machdep.erhai_trace_display_on
+test "$(sysctl -n "$key")" = 0
+test "$(stat -f%Su /dev/console)" = erhai
+trap 'sysctl -w "$key=0" >&2' EXIT
+sysctl -w "$key=1" >&2
+launchctl asuser "$(id -u erhai)" sudo -nu erhai -H open -a Terminal "$dir/run.command"
+for i in {1..180}; do
+ if test -f "$dir/done"; then exit; fi
+ sleep 1
+done
+exit 1
+REMOTE
+for file in events.jsonl errors done; do
+ "${ssh_cmd[@]}" "cd /tmp && sudo -nu erhai -H cat $dir/$file" > "$out/$file"
+done
+cat "$out/errors" >&2
+tail -1 "$out/events.jsonl"
+test "$(cat "$out/done")" = 0
+python3 tools/summarize-sm8750-desktop.py "$out/events.jsonl" | tee "$out/summary.txt"

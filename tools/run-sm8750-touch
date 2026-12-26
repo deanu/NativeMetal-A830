@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+test "$(id -un)" = ehai
+mkdir -p target/m3wb
+out=$(mktemp -d target/m3wb/touch.XXXXXX)
+echo "$out"
+cp tools/test-sm8750-desktop.py "$out/test.py"
+ssh_cmd=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no erhaimac)
+dir=$("${ssh_cmd[@]}" 'cd /tmp && sudo -nu erhai -H mktemp -d /private/tmp/nmB-touch.XXXXXX')
+[[ $dir =~ ^/private/tmp/nmB-touch\.[a-zA-Z0-9]+$ ]]
+echo "$dir" > "$out/tablet-path"
+"${ssh_cmd[@]}" "cd /tmp && sudo -nu erhai -H sh -c 'cd $dir && umask 077 && cat >test.py'" < "$out/test.py"
+"${ssh_cmd[@]}" "cd /tmp && /bin/bash -s -- $dir" <<'REMOTE' | tee "$out/events.jsonl"
+set -euo pipefail
+dir=$1
+key=machdep.erhai_trace_display_on
+test "$(sysctl -n "$key")" = 0
+test "$(stat -f%Su /dev/console)" = erhai
+user=(launchctl asuser "$(id -u erhai)" sudo -nu erhai -H)
+test "$("${user[@]}" osascript -l JavaScript -e 'ObjC.import("Cocoa");let r=$.NSScreen.mainScreen; [r.frame.size.width,r.frame.size.height,r.backingScaleFactor].join("-")')" = 1696-1200-2
+sysctl -n machdep.erhai_touch_inject | grep 'inject=1' >&2
+trap 'sysctl -w "$key=0" >&2' EXIT
+sysctl -w "$key=1" >&2
+"${user[@]}" python3 -u "$dir/test.py" --touch | while IFS= read -r row; do
+ if [[ $row =~ ^SWIPE\ ([0-9]{3,4})\ ([0-9]{3,4})$ ]]; then
+    x=${BASH_REMATCH[1]}
+    y=${BASH_REMATCH[2]}
+    (( x>=500 && x<=3000 && y>=550 && y<=1850 ))
+    ioreg -r -c ErhaiTouchHID -l | grep '"erhai-touch-rotation" = 0$' >&2
+    lo=$((y-260))
+    hi=$((y+260))
+    sysctl -w "machdep.erhai_touch_inject=0:$x,$hi 700:$x,$lo 700:$x,$hi 700:$x,$lo 700:$x,$hi 140:$x,$hi 40:" >&2
+ else
+    printf '%s\n' "$row"
+ fi
+done
+REMOTE
+python3 tools/summarize-sm8750-desktop.py "$out/events.jsonl" | tee "$out/summary.txt"
