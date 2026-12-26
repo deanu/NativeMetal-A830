@@ -867,6 +867,34 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.gpu_v16.is_some()
     }
 
+    fn window_record<R: abi::AbiWirePod + Default>(&self, method: u32, req: R) -> Result<R, XnuAdrenoError> {
+        if !self.is_gpu_abi_v16() {
+            return Err(XnuAdrenoError::UnsupportedMethod(method));
+        }
+        let mut reply = R::default();
+        let len = self.transport.window_call(method, as_bytes(&req), as_bytes_mut(&mut reply))?;
+        if len != core::mem::size_of::<R>() {
+            return Err(XnuAdrenoError::AbiMismatch("unexpected window reply length"));
+        }
+        Ok(reply)
+    }
+
+    pub fn find_window(&self, id: u32) -> Result<gpu_abi_v16::GpuWindow, XnuAdrenoError> {
+        self.window_record(gpu_abi_v16::method::WINDOW, gpu_abi_v16::GpuWindow {
+            id, ..Default::default()
+        })
+    }
+
+    /// A zero surface queries the slot. Registration returns the ID held by the kernel.
+    pub fn window_image(
+        &self, id: u32, index: u32, width: u32, height: u32, surface_id: u32,
+    ) -> Result<u32, XnuAdrenoError> {
+        let reply = self.window_record(gpu_abi_v16::method::WINDOW_IMAGE, gpu_abi_v16::GpuWindowImage {
+            id, index, width, height, surface: surface_id, zero: 0,
+        })?;
+        Ok(reply.surface)
+    }
+
     /// Returns `(page_ptr, queue_handle, value_slot, fault_slot)` for lock-free v0.16.0 waits.
     pub fn gpu_v16_wait_context(&self) -> Option<(usize, u64, u32, u32)> {
         self.gpu_v16
@@ -6108,6 +6136,19 @@ mod tests {
     }
 
     #[test]
+    fn gpu_abi_v16_window_methods_reject_legacy_transport() {
+        let bk = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        assert!(matches!(
+            bk.find_window(7),
+            Err(XnuAdrenoError::UnsupportedMethod(10))
+        ));
+        assert!(matches!(
+            bk.window_image(7, 0, 800, 600, 0),
+            Err(XnuAdrenoError::UnsupportedMethod(11))
+        ));
+    }
+
+    #[test]
     fn gpu_abi_v16_lifecycle_surfaces_ring_and_lockfree_slots() {
         use core::sync::atomic::AtomicU64;
 
@@ -6117,7 +6158,12 @@ mod tests {
             native_metal_schema::ADRENO740_CHIP_ID
         };
 
+        const NOT_FOUND: i32 = 0xe00002f0u32 as i32;
+        const NOT_READY: i32 = 0xe00002d8u32 as i32;
+        const BAD_ARGUMENT: i32 = 0xe00002c2u32 as i32;
+
         struct MockV16Transport {
+            images: core::cell::Cell<[u32; 2]>,
             chip_id: u32,
             page: Box<gpu_abi_v16::GpuPage>,
             next_handle: u64,
@@ -6138,6 +6184,7 @@ mod tests {
             fn new(chip_id: u32) -> Self {
                 Self {
                     chip_id,
+                    images: Default::default(),
                     page: Box::new(gpu_abi_v16::GpuPage::default()),
                     next_handle: 10,
                     next_iova: 0x0002_0000_0000,
@@ -6168,6 +6215,36 @@ mod tests {
         }
 
         impl XnuAdrenoTransport for MockV16Transport {
+            fn window_call(&self, method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
+                let error = |status| XnuAdrenoError::IoKitError { method, status };
+                let words: Vec<_> = input.chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+                assert_eq!(input.len(), output.len());
+                assert_eq!(input.len(), if method == 10 { 16 } else { 24 });
+                let reply = match (method, words.as_slice()) {
+                    (10, [7, 0, 0, 0]) => vec![7, 15, 800, 600],
+                    (10, [99, 0, 0, 0]) => return Err(error(NOT_FOUND)),
+                    (10, [8, 0, 0, 0]) | (11, [8, 0, 800, 600, 0, 0]) => return Ok(input.len() - 4),
+                    (11, [7, index, width, height, surface, 0]) => {
+                        if *index >= 2 { return Err(error(BAD_ARGUMENT)); }
+                        if (*width, *height) != (800, 600) { return Err(error(NOT_READY)); }
+                        let mut slots = self.images.get();
+                        let i = *index as usize;
+                        if *surface != 0 {
+                            slots[i] = *surface;
+                            self.images.set(slots);
+                        }
+                        vec![7, *index, 800, 600, slots[i], 0]
+                    }
+                    _ => panic!("unexpected window request {method}: {words:?}"),
+                };
+                for (dst, word) in output.chunks_exact_mut(4).zip(reply) {
+                    dst.copy_from_slice(&word.to_le_bytes());
+                }
+                Ok(output.len())
+            }
+
+
             fn gpu_abi_v16(&self) -> bool {
                 true
             }
@@ -6363,6 +6440,20 @@ mod tests {
         assert_eq!(bk.device_info().chip_id, test_chip);
         assert!(bk.owned_is_coherent());
         assert!(bk.status_page_active());
+
+        // Window and WindowImage wire contract on the same live v16 transport.
+        let w = bk.find_window(7).unwrap();
+        assert_eq!((w.id, w.mode, w.width, w.height), (7, 15, 800, 600));
+        assert!(matches!(bk.find_window(99), Err(XnuAdrenoError::IoKitError { method: 10, status: NOT_FOUND })));
+        assert!(matches!(bk.find_window(8), Err(XnuAdrenoError::AbiMismatch(_))));
+        assert!(matches!(bk.window_image(8, 0, 800, 600, 0), Err(XnuAdrenoError::AbiMismatch(_))));
+        let image = |i, width, surface| bk.window_image(7, i, width, 600, surface);
+        assert_eq!(image(1, 800, 0).unwrap(), 0);
+        assert_eq!(image(1, 800, 42).unwrap(), 42);
+        assert!(matches!(image(2, 800, 0), Err(XnuAdrenoError::IoKitError { method: 11, status: BAD_ARGUMENT })));
+        assert!(matches!(image(1, 799, 43), Err(XnuAdrenoError::IoKitError { method: 11, status: NOT_READY })));
+        assert_eq!(image(1, 800, 0).unwrap(), 42);
+        assert_eq!(image(0, 800, 0).unwrap(), 0);
 
         // 1. Owned BO allocation (1 ioctl)
         let owned = bk

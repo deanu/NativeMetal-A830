@@ -90,6 +90,12 @@ typedef struct NmV2TelemetrySnapshot {
     uint64_t elided_empty;
 } NmV2TelemetrySnapshot;
 
+/* Window methods return raw IOReturn on kernel failure, NM_V2_ERR_* on local failure. */
+int32_t nm_v2_device_uses_gpu_abi_v16(NmV2Device *dev);
+int32_t nm_v2_find_window(NmV2Device *dev, uint32_t id, uint32_t *mode, uint32_t *width, uint32_t *height);
+int32_t nm_v2_window_image(NmV2Device *dev, uint32_t id, uint32_t index, uint32_t width,
+                           uint32_t height, uint32_t surface, uint32_t *held);
+
 int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
 void nm_v2_device_destroy(NmV2Device *dev);
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);

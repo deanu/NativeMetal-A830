@@ -1203,6 +1203,63 @@ fn token_from_raw(id: u64, generation: u32, kind: u16, flags: u16) -> NmResource
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_uses_gpu_abi_v16(dev: *mut NmV2Device) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() { return NM_V2_ERR_INVALID_ARG; }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else { return NM_V2_ERR_FAULT; };
+        i32::from(g.backend.is_gpu_abi_v16())
+    })
+}
+
+fn window_error(error: backend_xnu_adreno::XnuAdrenoError) -> i32 {
+    use backend_xnu_adreno::XnuAdrenoError::*;
+    match error {
+        IoKitError { status, .. } => status,
+        UnsupportedMethod(_) => NM_V2_ERR_UNSUPPORTED,
+        _ => NM_V2_ERR_BACKEND,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_find_window(
+    dev: *mut NmV2Device, id: u32, mode: *mut u32, width: *mut u32, height: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || mode.is_null() || width.is_null() || height.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else { return NM_V2_ERR_FAULT; };
+        match g.backend.find_window(id) {
+            Ok(w) => {
+                unsafe { *mode = w.mode; *width = w.width; *height = w.height; }
+                NM_V2_OK
+            }
+            Err(e) => window_error(e),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_window_image(
+    dev: *mut NmV2Device, id: u32, index: u32, width: u32, height: u32, surface: u32, held: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || held.is_null() { return NM_V2_ERR_INVALID_ARG; }
+        let d = unsafe { &*dev };
+        let Ok(g) = d.inner.lock() else { return NM_V2_ERR_FAULT; };
+        match g.backend.window_image(id, index, width, height, surface) {
+            Ok(value) => {
+                unsafe { *held = value; }
+                NM_V2_OK
+            }
+            Err(e) => window_error(e),
+        }
+    })
+}
+
 fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mut NmV2Device {
     let limits = MemoryLimits {
         max_resident_bytes: desktop_resident_quota_bytes(),
