@@ -4490,6 +4490,7 @@ fn map_vertex_format(v: u32) -> Option<VertexFormat> {
         49 => Some(VertexFormat::UChar4NormBgra),
         50 => Some(VertexFormat::UInt1010102Norm),
         51 => Some(VertexFormat::Int1010102Norm),
+        52 => Some(VertexFormat::FloatRG11B10),
         _ => None,
     }
 }

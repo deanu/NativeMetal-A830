@@ -934,6 +934,7 @@ static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
         case MTLVertexFormatUInt4:                 return NM_VTX_FMT_UINT4;
         case MTLVertexFormatUInt1010102Normalized: return NM_VTX_FMT_UINT1010102_NORM;
         case MTLVertexFormatInt1010102Normalized:  return NM_VTX_FMT_INT1010102_NORM;
+        case MTLVertexFormatFloatRG11B10:          return NM_VTX_FMT_FLOAT_RG11B10;
         default:                                   return NM_VTX_FMT_NONE;
     }
 }
@@ -38480,6 +38481,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             // is absent from vr.inputs[] (dead/stripped by IR3), skip it completely instead of
             // falling back to a*4 (which collides with VERTEX_ID in r0.x).
             uint32_t attrDstRegid = (uint32_t)(a * 4u);
+            BOOL attrIsFloat = NO;
 #if NM_V2_HAS_AIR_COMPILER
             if (vsFn->_hasAirCompiled) {
                 const NmAirReflection &vr = vsFn->_airCompiled.reflection;
@@ -38487,7 +38489,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
+                        attrIsFloat = (vr.inputs[k].interp_mode != 0u);
+                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) |
+                                       (attrIsFloat ? 0x1000u : 0u);
                         foundAttr = YES;
                         break;
                     }

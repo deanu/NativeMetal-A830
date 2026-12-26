@@ -2847,13 +2847,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         (raster_order_feedback || (rp.sample_count ? rp.sample_count : 1u) != 1u) &&
                         can_fallback_to_sysmem(rp)) {
                         bool a830_fbf = scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
-                        for (uint32_t j = ci + 1u; j < gmem_end_ci && !a830_fbf; ++j) {
-                            if (commands[j].opcode == NM_CMD_BARRIER &&
-                                commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
+                        uint32_t fbf_draws = 0u;
+                        for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+                            const uint16_t op = commands[j].opcode;
+                            if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                                op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                                ++fbf_draws;
+                            } else if (op == NM_CMD_BARRIER &&
+                                       commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
                                 a830_fbf = true;
                             }
                         }
-                        if (a830_fbf) {
+                        if (a830_fbf && (a830_fb_sysmem_enabled() || fbf_draws < 5u)) {
                             rp.render_mode = NM_RENDER_MODE_SYSMEM;
                         }
                     }
