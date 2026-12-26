@@ -202,6 +202,7 @@ enum class AirArgKind : uint8_t {
     Buffer,
     Texture,
     Sampler,
+    PositionInPatch, PatchId, PatchInput, PatchControlPointInput, ControlPointIndexBuffer,
     VertexId,
     InstanceId,
     BaseVertex,
@@ -339,6 +340,8 @@ struct AirInlineSamplerMeta {
 };
 
 struct AirEntryPointMeta {
+    uint8_t patch_type = 0;
+    uint8_t control_points = 0;
     AirStage stage = AirStage::Unknown;
     uint32_t func_val_id = 0;
     std::string func_name;

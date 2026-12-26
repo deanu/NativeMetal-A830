@@ -59,6 +59,7 @@ static nir_def *xr_color(nir_builder *b, nir_def *v, bool words, bool srgb, bool
 
 enum class PtrKind : uint8_t {
     Invalid,
+    PatchAttribute,
     DeviceBuffer,
     ConstantBuffer,
     ThreadgroupBuffer,
@@ -1496,6 +1497,41 @@ private:
         meta_.bindings.push_back(b);
     }
 
+    nir_def *domain_ = nullptr;
+
+    void patch_binding(unsigned slot, const std::string &name) {
+        AirArgMeta arg{};
+        arg.location_index = slot;
+        arg.address_space = 1;
+        arg.arg_name = name;
+        record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, slot);
+    }
+
+    nir_def *patch_load(unsigned slot, nir_def *offset, unsigned lanes) {
+        struct _nir_load_ssbo_indices idx{};
+        idx.access = ACCESS_NON_WRITEABLE;
+        idx.align_mul = 4;
+        return _nir_build_load_ssbo(&b_, lanes, 32, make_bindless_handle(0, slot), offset, idx);
+    }
+
+    bool patch_attribute(unsigned loc, uint32_t tid, nir_def *point, AirVal &out) {
+        const auto &a = opts_.stage_input->attributes[loc];
+        uint32_t lanes = 0, bits = 0;
+        bool fp = false;
+        get_vec_info(tid, lanes, bits, fp);
+        if (!fp || bits != 32 || lanes < 1 || lanes > 4 || a.format != NM_STAGE_FLOAT + lanes - 1)
+            return fail(NM_AIR_ERR_INVALID_ARGUMENT, "patch attribute type mismatch");
+        auto *index = nir_channel(&b_, domain_, 3);
+        if (a.step_function == 4) {
+            auto *row = nir_imul_imm(&b_, index, entry_.control_points);
+            auto *off = nir_imul_imm(&b_, nir_iadd(&b_, row, point), 4);
+            index = patch_load(NM_AIR_TESS_CP_TABLE_SLOT, off, 1);
+        }
+        auto *offset = nir_iadd_imm(&b_, nir_imul_imm(&b_, index, a.stride), a.offset);
+        out.ssa = patch_load(a.buffer_index, offset, lanes);
+        return true;
+    }
+
     bool bind_single_entry_arg(const AirArgMeta &arg,
                                uint32_t tid,
                                std::unordered_set<uint32_t> &explicit_frag_vars,
@@ -1642,7 +1678,72 @@ private:
             if (arr_handled) return true;
         }
 
+        if (domain_ && (arg.kind == AirArgKind::PatchInput ||
+                        arg.kind == AirArgKind::PatchControlPointInput ||
+                        arg.kind == AirArgKind::VertexInput || arg.kind == AirArgKind::StageIn)) {
+            const auto loc = arg.location_index;
+            if (!arg.has_location_index || !opts_.stage_input || loc >= 31)
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "missing patch attribute layout");
+            const auto &a = opts_.stage_input->attributes[loc];
+            const bool cp = a.step_function == 4;
+            if ((!cp && a.step_function != 3) || !a.stride || ((a.offset | a.stride) & 3) ||
+                a.buffer_index >= NM_AIR_TESS_CP_TABLE_SLOT || (cp && !entry_.control_points) ||
+                a.format < NM_STAGE_FLOAT || a.format > NM_STAGE_FLOAT4 ||
+                (arg.kind == AirArgKind::PatchInput && cp) ||
+                (arg.kind == AirArgKind::PatchControlPointInput && !cp))
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid patch attribute layout or control point count");
+            patch_binding(a.buffer_index, arg.arg_name);
+            if (cp) patch_binding(NM_AIR_TESS_CP_TABLE_SLOT, "__nm_tess_cp_table");
+            if (tid >= cur_mod_->types.size())
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "missing patch input type");
+            const auto &type = cur_mod_->types[tid];
+            if (cp && type.kind == TypeKind::Array) {
+                if (type.count != entry_.control_points)
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "patch array size mismatch");
+                av.is_agg = true;
+                av.agg.resize(type.count);
+                for (unsigned k = 0; k < type.count; ++k) {
+                    av.agg[k].type_id = type.elem_type;
+                    if (!patch_attribute(loc, type.elem_type, nir_imm_int(&b_, k), av.agg[k]))
+                        return false;
+                }
+                return true;
+            }
+            if (type.kind == TypeKind::Pointer) {
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::PatchAttribute;
+                av.ptr.metal_index = loc;
+                av.ptr.pointee_tid = cur_mod_->types[tid].elem_type;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                return true;
+            }
+            return patch_attribute(loc, tid, nir_imm_int(&b_, 0), av);
+        }
+
         switch (arg.kind) {
+            case AirArgKind::PositionInPatch:
+            case AirArgKind::PatchId: {
+                uint32_t lanes = 0, bits = 0;
+                bool fp = false;
+                get_vec_info(tid, lanes, bits, fp);
+                const bool id = arg.kind == AirArgKind::PatchId;
+                if (!domain_ || bits != 32 || fp == id ||
+                    lanes != (id ? 1u : entry_.patch_type == 1 ? 3u : 2u))
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid patch system value");
+                av.ssa = id ? nir_channel(&b_, domain_, 3) : nir_trim_vector(&b_, domain_, lanes);
+                break;
+            }
+            case AirArgKind::ControlPointIndexBuffer:
+                if (!domain_ || !entry_.control_points || tid >= cur_mod_->types.size() ||
+                    cur_mod_->types[tid].kind != TypeKind::Pointer)
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid control point index buffer");
+                patch_binding(NM_AIR_TESS_CP_TABLE_SLOT, "__nm_tess_cp_table");
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::DeviceBuffer;
+                av.ptr.desc_slot = av.ptr.metal_index = NM_AIR_TESS_CP_TABLE_SLOT;
+                av.ptr.address_space = 1;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
+                break;
             case AirArgKind::Buffer: {
                 av.is_ptr = true;
                 av.ptr.metal_index = arg.location_index;
@@ -2204,6 +2305,18 @@ private:
     }
 
     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals) {
+        if (entry_.patch_type) {
+            if (entry_.stage != AirStage::Vertex || !opts_.bindless ||
+                entry_.patch_type > 2 || entry_.control_points > 32)
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid post-tessellation entry");
+            for (const auto &arg : entry_.inputs)
+                if (arg.kind == AirArgKind::Unknown ||
+                    (arg.kind == AirArgKind::Buffer && arg.location_index >= NM_AIR_TESS_CP_TABLE_SLOT))
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "unknown patch argument or reserved slot");
+            patch_binding(NM_AIR_TESS_DOMAIN_VERT_SLOT, "__nm_tess_domain_verts");
+            auto *offset = nir_imul_imm(&b_, nir_load_vertex_id(&b_), 16);
+            domain_ = patch_load(NM_AIR_TESS_DOMAIN_VERT_SLOT, offset, 4);
+        }
         uint32_t next_frag_var = 0;
         uint32_t next_vert_attr = 0;
         std::unordered_set<uint32_t> explicit_frag_vars;
@@ -2962,6 +3075,13 @@ private:
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
         out.type_id = res_tid;
+        if (ptr.kind == PtrKind::PatchAttribute) {
+            // GEP addresses the AIR array. The Metal stride applies only after indirection.
+            const auto loc = ptr.metal_index;
+            const auto width = opts_.stage_input->attributes[loc].format - NM_STAGE_FLOAT + 1;
+            auto *size = nir_imm_int(&b_, width == 3 ? 16 : width * 4);
+            return patch_attribute(loc, res_tid, nir_udiv(&b_, ptr.byte_offset, size), out);
+        }
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
             out = make_zero_val(res_tid);
@@ -5353,6 +5473,14 @@ private:
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (name == "air.read_patch_control_point" || starts_with(name, "air.read_patch_control_point.")) {
+            if (!domain_ || args.size() != 2 || !args[0].is_ptr || args[0].ptr.kind != PtrKind::PatchAttribute ||
+                opts_.stage_input->attributes[args[0].ptr.metal_index].step_function != 4 ||
+                !args[1].ssa || args[1].ssa->num_components != 1)
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid patch control point read");
+            return patch_attribute(args[0].ptr.metal_index, inst.type_id, nir_u2u32(&b_, args[1].ssa), out);
+        }
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||

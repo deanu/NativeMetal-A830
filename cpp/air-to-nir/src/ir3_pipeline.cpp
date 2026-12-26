@@ -1079,6 +1079,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::memset(&refl, 0, sizeof(refl));
     refl.chip_id = chip_id;
     refl.stage = stage_to_cabi(entry.stage);
+    if (entry.patch_type) {
+        refl.is_post_tess_vertex = 1;
+        refl.tess_patch_type = entry.patch_type;
+        refl.tess_control_point_count = entry.control_points;
+        for (const auto &binding : res.meta.bindings)
+            if (binding.desc_slot == NM_AIR_TESS_CP_TABLE_SLOT)
+                refl.tess_uses_cp_table = 1;
+    }
     refl.sizedwords = v->info.sizedwords;
     refl.binary_bytes = v->info.size;
     refl.constlen_vec4s = v->constlen;

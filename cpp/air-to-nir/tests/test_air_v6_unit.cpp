@@ -5737,6 +5737,141 @@ static bool test_cs_residency(ir3_compiler *ir3, bool wait, unsigned requested) 
     return true;
 }
 
+static bool test_patch_vertex(ir3_compiler *ir3, unsigned count) {
+    ModBuilder m;
+    const bool patch = count != 1;
+    const auto fp = m.t_float(), u = m.t_int(32), xy = m.t_vec(fp, 2), pos = m.t_vec(fp, 4);
+    const auto domain = count == 3 ? m.t_vec(fp, 3) : xy;
+    const auto corner = m.t_ptr(xy, 1);
+    std::vector<uint32_t> params = patch ? std::vector<uint32_t>{domain, u, corner, fp}
+                                         : std::vector<uint32_t>{domain, m.t_ptr(u, 1)};
+    std::vector<uint32_t> fields{pos, domain};
+    if (patch) fields.insert(fields.end(), {u, xy, fp});
+    const auto result = m.t_struct(fields);
+    const auto read = m.add_func("air.read_patch_control_point.v2f32", m.t_fn(xy, {corner, u}), true);
+    const auto f = m.add_func("patch_vs", m.t_fn(result, params), false);
+    auto &md = m.mod.metadata;
+    md.emplace_back();
+    auto val = [&](uint32_t v) {
+        AirMetadata a{};
+        a.kind = MdKind::Value;
+        a.val_id = v;
+        md.push_back(a);
+        return uint32_t(md.size() - 1);
+    };
+    auto number = [&](unsigned n) { return val(m.add_const_int(u, n)); };
+    auto str = [&](const char *s) {
+        AirMetadata a{};
+        a.kind = MdKind::String;
+        a.str = s;
+        md.push_back(a);
+        return uint32_t(md.size() - 1);
+    };
+    auto node = [&](std::vector<uint32_t> args) {
+        AirMetadata a{};
+        a.kind = MdKind::Node;
+        a.operands = args;
+        md.push_back(a);
+        return uint32_t(md.size() - 1);
+    };
+    auto kind = str("air.position_in_patch");
+    std::vector<uint32_t> inputs{node({number(0), kind})};
+    if (patch) {
+        inputs.push_back(node({number(1), str("air.patch_id")}));
+        inputs.push_back(node({number(2), str("air.patch_control_point_input"), number(0)}));
+        inputs.push_back(node({number(3), str("air.patch_input"), number(1)}));
+    } else {
+        inputs.push_back(node({number(1), str("air.buffer"), str("air.location_index"),
+                               number(0), number(1), str("air.read_write")}));
+    }
+    auto tag = node({str("air.patch"), str(count == 3 ? "triangle" : "quad"), number(count)});
+    m.mod.named_metadata["air.vertex"] = {node({val(m.mod.functions[f].value_id), node({}), node(inputs), tag})};
+    std::string error;
+    if (!parse_air_metadata(m.mod, error) || m.mod.entries.size() != 1) return false;
+    auto ep = m.mod.entries.front();
+    auto value = m.add_const_undef(result);
+    auto zero = m.add_const_float(fp, 0);
+    auto position = m.add_const_agg(pos, {zero, zero, zero, m.add_const_float(fp, 1)});
+    auto one = m.add_const_int(u, 1);
+    m.begin_func_body(f, 1);
+    const auto args = m.mod.functions[f].arg_value_ids;
+    std::vector<uint32_t> values{position, args[0]};
+    if (patch) {
+        AirInst gep{};
+        gep.kind = InstKind::Gep;
+        gep.type_id = corner;
+        gep.aux_type_id = xy;
+        gep.operands = {args[2], count == 4 ? args[1] : one};
+        AirInst load{};
+        load.kind = InstKind::Load;
+        load.type_id = xy;
+        load.operands = {m.emit(f, 0, gep)};
+        if (count == 3) {
+            load.kind = InstKind::Call;
+            load.callee_val_id = m.mod.functions[read].value_id;
+            load.operands = {args[2], one};
+        }
+        values.insert(values.end(), {args[1], m.emit(f, 0, load), args[3]});
+    } else {
+        AirInst atomic{};
+        atomic.kind = InstKind::AtomicRmw;
+        atomic.type_id = u;
+        atomic.opcode = 1;
+        atomic.operands = {args[1], one};
+        m.emit(f, 0, atomic);
+    }
+    for (unsigned i = 0; i < values.size(); ++i) {
+        AirInst insert{};
+        insert.kind = InstKind::InsertValue;
+        insert.type_id = result;
+        insert.operands = {value, values[i]};
+        insert.indices = {i};
+        value = m.emit(f, 0, insert);
+        AirOutputMeta o{};
+        o.struct_elem_index = i;
+        o.kind = i ? AirOutputKind::VertexOutput : AirOutputKind::Position;
+        o.stage_io_tag = "user(locn" + std::to_string(i) + ")";
+        ep.outputs.push_back(o);
+    }
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = result;
+    ret.operands = {value};
+    m.emit(f, 0, ret, false);
+    NmAirStageInput input{};
+    input.attributes[0] = {NM_STAGE_FLOAT2, 0, 4, 16, 0, 4};
+    input.attributes[1] = {NM_STAGE_FLOAT, 1, 0, 4, 0, 3};
+    LoweringOptions opts{};
+    opts.stage_input = patch ? &input : nullptr;
+    auto compile = [&] { return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts); };
+    auto r = compile();
+    const auto &ref = r.reflection;
+    unsigned mask = 0;
+    for (const auto &b : r.meta.bindings) {
+        if (b.kind != NM_AIR_BIND_BUFFER_DEVICE || b.desc_set || b.desc_slot >= 31 ||
+            ((patch || b.desc_slot) && b.access != NM_AIR_ACCESS_READ)) return false;
+        mask |= 1u << b.desc_slot;
+    }
+    if (r.status || r.ir3_bytes.empty() || !ref.is_post_tess_vertex ||
+        ref.tess_patch_type != (count == 3 ? 1 : 2) || ref.tess_control_point_count != count ||
+        ref.tess_uses_cp_table != patch || mask != (patch ? 0x60000003u : 0x40000001u)) {
+        fprintf(stderr, "patch %u mask %x: %s\n", count, mask, r.error_detail.c_str());
+        return false;
+    }
+    md[kind].str = "air.unknown_patch_input";
+    if (!parse_air_metadata(m.mod, error) || m.mod.entries.size() != 1) return false;
+    ep.inputs = m.mod.entries.front().inputs;
+    if (compile().status == NM_AIR_OK) return false;
+    NmAirCompileRequest req{};
+    req.bitcode_bytes = reinterpret_cast<const uint8_t *>("BC");
+    req.bitcode_size = 2;
+    req.stage_input = &input;
+    NmAirCacheKey x{}, y{};
+    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req, &x)) return false;
+    input.attributes[0].step_function = 3;
+    return !nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req, &y) && memcmp(&x, &y, sizeof(x));
+}
+
 static bool test_stage_input(ir3_compiler *ir3, bool pair) {
     ModBuilder m;
     auto tv = m.t_void(), ty = pair ? m.t_vec(m.t_float(), 2) : m.t_int(32);
@@ -5808,6 +5943,12 @@ int main() {
     if (!test_cs_residency(gen8, false, 0)) ++failures;
     if (!test_cs_residency(gen8, true, 0)) ++failures;
     if (!test_cs_residency(gen8, true, 1024)) ++failures;
+    for (unsigned cp : {4u, 3u, 1u}) {
+        if (!test_patch_vertex(gen8, cp)) {
+            fprintf(stderr, "[FAIL] patch vertex %u\n", cp);
+            ++failures;
+        } else printf("[PASS] patch vertex %u\n", cp);
+    }
     for (bool pair : {false,true}) if (!test_stage_input(gen8, pair)) ++failures;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;

@@ -432,6 +432,10 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.vs_clip_dist1_regid);
     put_u32(b, r.vs_clip_mask);
     put_u32(b, r.cs_max_total_threads);
+    put_u8(b, r.is_post_tess_vertex);
+    put_u8(b, r.tess_patch_type);
+    put_u8(b, r.tess_control_point_count);
+    put_u8(b, r.tess_uses_cp_table);
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -484,7 +488,11 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
     ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
-         rd.get_u32(r.vs_clip_mask) && rd.get_u32(r.cs_max_total_threads);
+         rd.get_u32(r.vs_clip_mask) && rd.get_u32(r.cs_max_total_threads) &&
+         rd.get_u8(r.is_post_tess_vertex) &&
+         rd.get_u8(r.tess_patch_type) &&
+         rd.get_u8(r.tess_control_point_count) &&
+         rd.get_u8(r.tess_uses_cp_table);
     return ok;
 }
 
@@ -585,6 +593,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             put_u32(buf, a.offset);
             put_u32(buf, a.stride);
             put_u32(buf, a.axis);
+            put_u32(buf, a.step_function);
         }
     }
     put_u64(buf, req->bgr10_xr_texture_mask);
