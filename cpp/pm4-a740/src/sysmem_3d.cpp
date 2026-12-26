@@ -3286,7 +3286,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
             .unk30 = true,
             ._float = is_float,
         );
-        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
+        const uint32_t step_rate = instanced ? pl.bindings[a.buffer_index].step_function : 1u;
+        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = step_rate);
         // Match Mesa Turnip tu_shader.cc:2294: VFD_DEST_CNTL_INSTR.WRITEMASK must be the VS
         // shader input's compmask so VFD writes hardware-expanded default (0,0,0,1) components
         // when the vertex format has fewer channels than the shader input (e.g. Float2 -> float4

@@ -332,7 +332,8 @@ pub struct VertexBufferBindingSpec {
     pub buffer: NmResourceToken,
     pub offset: u64,
     pub stride: u32,
-    pub per_instance: bool,
+    /// `0` = PerVertex (or Constant with stride 0), `N >= 1` = PerInstance with stepRate = N.
+    pub instance_step_rate: u32,
 }
 
 #[derive(Debug, Clone, Copy)]

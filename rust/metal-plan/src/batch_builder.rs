@@ -4544,7 +4544,7 @@ impl CommandPlan {
                             va,
                             size_bytes: clamped_sz,
                             stride: b.stride,
-                            step_function: u32::from(b.per_instance),
+                            step_function: b.instance_step_rate,
                         };
                         vb_relocs.push((ridx, b.offset, va));
                     }
@@ -9171,7 +9171,7 @@ mod plan_arena_tests {
     /// only through the slice / iterator entry points.
     fn record(plan: &mut CommandPlan, t: &Toks, draws: u32) {
         let pso = pso(t);
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, instance_step_rate: 0 }];
         let attrs = [
             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float2, dst_regid: 0 },
             VertexAttributeSpec { buffer_index: 0, offset: 8, format: VertexFormat::Float2, dst_regid: 4 },
@@ -9288,7 +9288,7 @@ mod plan_arena_tests {
             .unwrap();
         let ops_before = plan.ops.len();
         let mark = plan.arenas.mark();
-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
+        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, instance_step_rate: 0 }];
         let res: Result<(), PlanError> = plan.run_transactional(|p| {
             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
             p.set_vertex_buffers_slice(&vb, &[], &[])?;

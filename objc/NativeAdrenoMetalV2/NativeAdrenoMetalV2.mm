@@ -10008,6 +10008,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     BOOL _hasReflectedSlotMask;
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
+    BOOL _usesCsMipViews;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _usesDescSet1;
@@ -10185,6 +10186,7 @@ struct NMV2ArgBufTable {
     uint32_t _subgroupSize;
     BOOL _usesArgbufSlots;
     BOOL _usesBufferVaTable;
+    BOOL _usesCsMipViews;
     uint32_t _dynTgSlotCount;
     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
     BOOL _hasBindingReflection;
@@ -17229,6 +17231,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             req.function_name = bundle.internNS(entrySym);
         }
         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
+        if (fn->_functionType == MTLFunctionTypeKernel) {
+            req.flags |= NM_AIR_FLAG_CS_MIP_VIEWS;
+        }
         const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
         if (singleSampleMode) {
             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
@@ -17610,6 +17615,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_hasReflectedSlotMask = YES;
         fn->_usesArgbufSlots = NO;
         fn->_usesBufferVaTable = NO;
+        fn->_usesCsMipViews = ((r.flags & NM_AIR_REFL_CS_MIP_VIEWS) != 0u);
+        if (fn->_usesCsMipViews && fn->_maxReflectedBindlessSlot < 247u) {
+            fn->_maxReflectedBindlessSlot = 247u;
+        }
         fn->_dynTgSlotCount = 0u;
         fn->_usesDescSet1 = ((req.flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0u);
         fn->_hasBindingReflection = YES;
@@ -19125,6 +19134,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
     fn->_usesArgbufSlots = src->_usesArgbufSlots;
     fn->_usesBufferVaTable = src->_usesBufferVaTable;
+    fn->_usesCsMipViews = src->_usesCsMipViews;
     fn->_dynTgSlotCount = src->_dynTgSlotCount;
     memcpy(fn->_dynTgSlots, src->_dynTgSlots, sizeof(fn->_dynTgSlots));
     fn->_usesDescSet1 = src->_usesDescSet1;
@@ -28318,6 +28328,70 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                             [NSString stringWithFormat:@"compute shadowed texture slot %u descriptor pack failed", t]);
                     }
                     return NO;
+                }
+            }
+            if (t == 0u && _pipeline->_usesCsMipViews) {
+                static constexpr uint32_t kCsMipViewBaseSlot = 232u;
+                static constexpr uint32_t kCsMipViewCount = 16u;
+                const uint32_t viewMips = tex->_hwDescMips
+                    ? tex->_hwDescMips
+                    : (uint32_t)(tex->_desc.mipmapLevelCount ? tex->_desc.mipmapLevelCount : 1);
+                const uint32_t baseW = tex->_hwDescWidth ? tex->_hwDescWidth : (uint32_t)tex->_desc.width;
+                const uint32_t baseH = tex->_hwDescHeight ? tex->_hwDescHeight : (uint32_t)tex->_desc.height;
+                const BOOL is3D = (tex->_desc.textureType == MTLTextureType3D);
+                const BOOL isCube = (tex->_desc.textureType == MTLTextureTypeCube ||
+                                     tex->_desc.textureType == MTLTextureTypeCubeArray);
+                const uint32_t baseD = is3D ? (uint32_t)(tex->_desc.depth ? tex->_desc.depth : 1) : 1u;
+                const uint32_t slices = (uint32_t)nm_v2_total_slices_for_desc(tex->_desc);
+                const uint32_t hwSamples = nm_v2_tex_hw_sample_count(tex);
+                uint32_t texType = isCube ? NM_A740_TEX_2D_ARRAY : nm_v2_map_tex_type(tex->_desc.textureType);
+                if (hwSamples == 1u && texType == NM_A740_TEX_2D_MS) {
+                    texType = NM_A740_TEX_2D;
+                }
+                const uint32_t pixFmt = tex->_nmPixelFormat
+                    ? tex->_nmPixelFormat
+                    : nm_v2_map_mtl_pixel_format((uint64_t)tex->_desc.pixelFormat);
+                for (uint32_t lvl = 0u; lvl < kCsMipViewCount; ++lvl) {
+                    uint32_t *dstSlot = slotPtr(kCsMipViewBaseSlot + lvl);
+                    memset(dstSlot, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    if (lvl >= viewMips || tex->_res.gpu_va == 0ULL) continue;
+                    if (lvl > 0u && (!tex->_hasMipLayout || tex->_layout == NM_LAYOUT_UBWC_4)) continue;
+                    const uint32_t absLvl = (uint32_t)tex->_baseMipLevel + lvl;
+                    if (tex->_hasMipLayout && absLvl >= tex->_mipLayout.mip_levels) continue;
+                    NmA740TextureDescParams mp{};
+                    mp.width = (baseW >> lvl) ? (baseW >> lvl) : 1u;
+                    mp.height = (baseH >> lvl) ? (baseH >> lvl) : 1u;
+                    mp.depth_or_layers = is3D ? ((baseD >> lvl) ? (baseD >> lvl) : 1u) : slices;
+                    if (lvl == 0u) {
+                        mp.gpu_va = tex->_res.gpu_va;
+                        mp.stride_bytes = tex->_hwDescStride ? tex->_hwDescStride : (uint32_t)tex->_bytesPerRow;
+                    } else {
+                        const uint64_t relOff =
+                            (uint64_t)tex->_mipLayout.level_offset[absLvl] -
+                            (uint64_t)tex->_mipLayout.level_offset[tex->_baseMipLevel];
+                        mp.gpu_va = tex->_res.gpu_va + relOff;
+                        mp.stride_bytes = tex->_mipLayout.level_pitch[absLvl];
+                    }
+                    mp.mip_levels = 1u;
+                    mp.sample_count = hwSamples;
+                    mp.pixel_format = pixFmt;
+                    mp.layout = tex->_layout;
+                    mp.tex_type = texType;
+                    uint32_t layerPitch = tex->_layerSizeBytes;
+                    if (is3D && tex->_hasMipLayout && mp.depth_or_layers > 0u &&
+                        tex->_mipLayout.level_size[absLvl] > 0u) {
+                        layerPitch = (uint32_t)(tex->_mipLayout.level_size[absLvl] / (uint64_t)mp.depth_or_layers);
+                    } else if (!is3D && layerPitch == 0u && tex->_hasMipLayout) {
+                        layerPitch = tex->_mipLayout.layer_size_bytes;
+                    }
+                    const BOOL needsArrayPitch =
+                        (mp.depth_or_layers > 1u) || (mp.tex_type == NM_A740_TEX_3D) ||
+                        (mp.tex_type == NM_A740_TEX_2D_ARRAY) || (mp.tex_type == NM_A740_TEX_CUBE) ||
+                        (tex->_layout != NM_LAYOUT_LINEAR);
+                    mp.array_pitch_bytes = needsArrayPitch ? layerPitch : 0u;
+                    mp.chroma_midpoint_x = 1;
+                    mp.chroma_midpoint_y = 1;
+                    (void)nm_v2_pack_texture_descriptor_ex(&mp, tex->_swizzle, 0.0f, dstSlot);
                 }
             }
             BOOL texWritable = !_pipeline->_hasBindingReflection
@@ -37894,7 +37968,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_csNumWorkgroupsConstid, fn->_csMaxWaves, fn->_csHasBarrier ? 1u : 0u,
             fn->_immConstOffsetVec4,
             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
-            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
+            (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u) | (fn->_usesCsMipViews ? 4u : 0u),
             fn->_hasBindingReflection ? 1u : 0u,
         };
         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
@@ -38036,7 +38110,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_subgroupSize = fn->_subgroupSize;
     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
+    pso->_usesCsMipViews = fn->_usesCsMipViews;
     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
+    if (pso->_usesCsMipViews && pso->_maxBindlessSlot < 247u) {
+        pso->_maxBindlessSlot = 247u;
+    }
     memcpy(pso->_reflectedSlotMask, fn->_reflectedSlotMask, sizeof(pso->_reflectedSlotMask));
     pso->_hasReflectedSlotMask = fn->_hasReflectedSlotMask;
     pso->_usedBufSlotMask =
@@ -38401,12 +38479,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
                 if (ld) {
-                    // Support PerVertex, PerInstance (stepRate==1), and Constant (stride=0, stepRate==0).
+                    // Support PerVertex, PerInstance (stepRate >= 1), and Constant (stride=0, stepRate==0).
                     if ((ld.stepFunction != MTLVertexStepFunctionPerVertex &&
                          ld.stepFunction != MTLVertexStepFunctionPerInstance &&
                          ld.stepFunction != MTLVertexStepFunctionConstant) ||
                         (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate != 0) ||
-                        (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate != 1)) {
+                        (ld.stepFunction == MTLVertexStepFunctionPerInstance &&
+                         (ld.stepRate == 0 || ld.stepRate > UINT32_MAX))) {
                         if (error) {
                             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                                    @"unsupported MTLVertexStepFunction or stepRate");
@@ -38431,7 +38510,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     }
                 }
                 bindingPerInstance[bindingCount] =
-                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
+                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
                 bindingCount += 1;
             }
             parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
