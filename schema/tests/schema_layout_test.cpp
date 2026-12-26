@@ -269,7 +269,9 @@ static void test_abi_v1_1_3d_layouts() {
     static_assert(NM_FMT_ASTC_12x12_HDR == 236, "NM_FMT_ASTC_12x12_HDR == 236");
     static_assert(NM_FMT_DEPTH24_STENCIL8 == 255, "NM_FMT_DEPTH24_STENCIL8 == 255");
     static_assert(NM_FMT_X24S8_UINT == 262, "NM_FMT_X24S8_UINT == 262");
+    static_assert(NM_FMT_BGRA10_XR_UNORM == 552, "NM_FMT_BGRA10_XR_UNORM == 552");
     static_assert(NM_FMT_BGR10_XR_UNORM == 554, "NM_FMT_BGR10_XR_UNORM == 554");
+    static_assert(NM_FMT_BGRA10_XR_SRGB == 553, "NM_FMT_BGRA10_XR_SRGB == 553");
     static_assert(NM_FMT_BGR10_XR_SRGB == 555, "NM_FMT_BGR10_XR_SRGB == 555");
 
     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)

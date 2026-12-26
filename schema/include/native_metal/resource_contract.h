@@ -250,7 +250,9 @@ enum NmPixelFormat {
     NM_FMT_YCBCR_420V             = 500,
     NM_FMT_YCBCR_420F             = 501,
     NM_FMT_YCBCR_P010             = 502,
+    NM_FMT_BGRA10_XR_UNORM         = 552,
     NM_FMT_BGR10_XR_UNORM         = 554,
+    NM_FMT_BGRA10_XR_SRGB          = 553,
     NM_FMT_BGR10_XR_SRGB          = 555,
 };
 

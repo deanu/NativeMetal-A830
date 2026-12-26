@@ -5216,6 +5216,16 @@ void test_stage_b_run4_br_bv_init_and_bgr10a2() {
     // Swizzle fields must differ between BGR10A2 (B,G,R,A) and RGB10A2 (R,G,B,A) while format matches!
     assert(bgr10_dw[0] != rgb10_dw[0]);
 
+    td.pixel_format = NM_FMT_RGBA16_UNORM;
+    td.stride_bytes = 512;
+    uint32_t words[16]{}, xr[16]{};
+    assert(nm_a740_pack_texture_descriptor(&td, words) == NM_EMIT_OK);
+    for (auto fmt : {NM_FMT_BGRA10_XR_UNORM, NM_FMT_BGRA10_XR_SRGB}) {
+        td.pixel_format = fmt;
+        assert(nm_a740_pack_texture_descriptor(&td, xr) == NM_EMIT_OK);
+        assert(memcmp(words, xr, sizeof(words)) == 0);
+    }
+
     // 2. Verify Stage B Run #4 Gen7 BR/BV preamble + 3D static init on a GMEM BGR10A2 pass:
     //    - Words 0..3 MUST be CP_SET_MODE(0) + CP_THREAD_CONTROL(CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE)
     //    - CP_THREAD_CONTROL must appear EXACTLY ONCE in the IB1 (never leaked by GMEM scratch writers!)

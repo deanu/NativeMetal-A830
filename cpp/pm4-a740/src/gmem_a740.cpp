@@ -72,6 +72,8 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
@@ -168,12 +170,14 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
         case NM_FMT_RGB10A2_UINT:      return FMT6_10_10_10_2_UINT;
         case NM_FMT_BGR10A2_UNORM:     swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_BGR10_XR_UNORM:    swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
-        case NM_FMT_BGR10_XR_SRGB:     swap = WXYZ; srgb = true; return FMT6_10_10_10_2_UNORM_DEST;
+        case NM_FMT_BGR10_XR_SRGB:     swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:     return FMT6_11_11_10_FLOAT;
         case NM_FMT_RGB9E5_FLOAT:      return FMT6_9_9_9_E5_FLOAT;
         case NM_FMT_RG32_UINT:         return FMT6_32_32_UINT;
         case NM_FMT_RG32_SINT:         return FMT6_32_32_SINT;
         case NM_FMT_RG32_FLOAT:        return FMT6_32_32_FLOAT;
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:      return FMT6_16_16_16_16_UNORM;
         case NM_FMT_RGBA16_SNORM:      return FMT6_16_16_16_16_SNORM;
         case NM_FMT_RGBA16_UINT:       return FMT6_16_16_16_16_UINT;
@@ -544,6 +548,8 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             out_dw[0] = clear_bits[0];
             out_dw[1] = clear_bits[1];
             break;
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
             out_dw[0] = u16_unorm(c[0]) | (u16_unorm(c[1]) << 16u);
             out_dw[1] = u16_unorm(c[2]) | (u16_unorm(c[3]) << 16u);
@@ -1111,6 +1117,8 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
             return R2D_FLOAT16;
         case NM_FMT_R16_UNORM:
         case NM_FMT_RG16_UNORM:
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
         case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_R32_FLOAT:

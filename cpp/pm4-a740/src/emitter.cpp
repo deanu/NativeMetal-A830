@@ -563,7 +563,6 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_BGR10_XR_SRGB:
             swap_out = WXYZ;
             ifmt_out = R2D_FLOAT16;
-            srgb_out = true;
             return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:
             ifmt_out = R2D_FLOAT16;
@@ -580,6 +579,8 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG32_FLOAT:
             ifmt_out = R2D_FLOAT32;
             return FMT6_32_32_FLOAT;
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
             ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_16_16_UNORM;
@@ -760,6 +761,8 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:

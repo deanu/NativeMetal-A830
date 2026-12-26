@@ -211,7 +211,9 @@
         "YCBCR_420V": 500,
         "YCBCR_420F": 501,
         "YCBCR_P010": 502,
+        "BGRA10_XR_UNORM": 552,
         "BGR10_XR_UNORM": 554,
+        "BGRA10_XR_SRGB": 553,
         "BGR10_XR_SRGB": 555
       }
     }
