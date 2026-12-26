@@ -277,6 +277,7 @@ struct Pass {
     uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
     uint32_t depth_fmt = NM_FMT_DEPTH32_FLOAT; // depth attachment format when depth is set
     bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
+    bool msaa = false;
 };
 
 // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
@@ -295,6 +296,14 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     uint32_t stride = tw * 4u;
     uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
     uint64_t layer_bytes = color_bytes;
+    if (k.msaa) {
+        NmA740Tiled63Layout layout{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, NM_FMT_BGRA8_UNORM, 4, 1, &layout) == NM_EMIT_OK, "4x layout");
+        stride = layout.pixel_pitch;
+        color_bytes = layout.total_bo_bytes;
+        layer_bytes = layout.layer_size;
+        p.pl.sample_count = 4;
+    }
     if (k.ubwc) {
         NmA740Ubwc4Layout u{};
         CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
@@ -325,6 +334,10 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
                                     dl.pixel_pitch));
             ress.back().layout = NM_LAYOUT_TILED_6_3;
         }
+    }
+    if (k.msaa) {
+        ress.front().layout = NM_LAYOUT_TILED_6_3;
+        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, tw * th * 4u, NM_FMT_BGRA8_UNORM, tw, th, tw * 4u));
     }
     const uint32_t vs_res = static_cast<uint32_t>(ress.size());
     ress.push_back(make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096));
@@ -375,7 +388,21 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
             rp.stencil_clear_value = 0x5Au;
         }
     }
+    NmRenderPassAttachmentDesc dst{};
+    if (k.msaa) {
+        dst = rp.colors[0];
+        dst.va = kDepthVa;
+        dst.size_bytes = dst.array_pitch_bytes = tw * th * 4u;
+        dst.stride_bytes = tw * 4u;
+        dst.load_action = NM_LOAD_ACTION_DONT_CARE;
+        dst.sample_count = 1;
+        rp.sample_count = rp.colors[0].sample_count = 4;
+        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+        rp.colors[0].flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+    }
     const uint32_t rp_off = push(&rp, sizeof(rp));
+    if (k.msaa) push(&dst, sizeof(dst));
     const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
     push(&p.mrt, sizeof(p.mrt));
     push(&p.link, sizeof(p.link));
@@ -407,14 +434,14 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
         c.pass_id = 1;
         c.resource_start = 0;
-        c.resource_count = k.depth ? 2 : 1;
+        c.resource_count = (k.depth || k.msaa) ? 2 : 1;
         c.payload_offset = rp_off;
-        c.payload_bytes = sizeof(rp);
+        c.payload_bytes = sizeof(rp) + (k.msaa ? sizeof(dst) : 0u);
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
-        if (k.depth) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+        if (k.depth || k.msaa) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
     }
     {
         NmCommandRecord c{};
@@ -1465,6 +1492,41 @@ void test_sysmem_first(uint32_t sf_mode) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
+        for (auto mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+            Pass pass{mode, 2880, 480, 18, NM_LOAD_ACTION_CLEAR};
+            pass.msaa = true;
+            std::vector<uint32_t> words;
+            const auto st = emit(NM_ADRENO830_CHIP_ID, true, make_batch(pass), &words);
+            CHECK(st == NM_EMIT_OK && !words.empty(), "4x resolve mode=%u status=%d", mode, st);
+            // Independent A8XX offsets from a6xx.xml. SYSMEM clears via a GMEM store
+            // to the 4x source before resolving through A2D to the 1x destination.
+            const auto regs = reg_writes(words);
+            auto seen = [&](uint32_t reg, uint32_t value) {
+                for (auto [r, v] : regs) if (r == reg && v == value) return true;
+                return false;
+            };
+            for (auto [r, v] : regs) {
+                CHECK(r != 0, "Gen7 placeholder leaked");
+                if (r == 0x8822) CHECK(!(v & (1u << 11)), "unexpected MRT compression");
+            }
+            for (auto r : {0x8232, 0x8233, 0x8802, 0x8803, 0xb300, 0xb301})
+                CHECK(seen(r, 2), "missing 4x register %x", r);
+            auto address = [&](uint32_t reg, uint64_t va) {
+                bool found = false;
+                for (size_t i = 0; i < regs.size(); ++i) {
+                    if (regs[i].first != reg) continue;
+                    found = true;
+                    CHECK(i + 1 < regs.size() && regs[i + 1].first == reg + 1 &&
+                          (regs[i].second | (uint64_t(regs[i + 1].second) << 32)) == va,
+                          "bad write target %x", reg);
+                }
+                CHECK(found, "missing write target %x", reg);
+            };
+            address(0x8825, kColorVa);
+            CHECK(seen(0x8823, 46080 / 64) && seen(0x8824, 22118400 / 64), "4x pitch/layer");
+            address(0x88d8, mode == NM_RENDER_MODE_GMEM ? kDepthVa : kColorVa);
+            if (mode == NM_RENDER_MODE_SYSMEM) address(0x8c18, kDepthVa);
+        }
         test_a830_fbf_table();
         test_a830_scanout_fetch();
         return g_fail != 0;
