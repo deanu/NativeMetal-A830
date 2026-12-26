@@ -453,7 +453,7 @@ static bool ptr_same_storage_base(const PointerRef &a, const PointerRef &b) {
 
 static bool collect_ptr_active_bases(const PointerRef &p,
                                      std::vector<PointerRef> &out,
-                                     size_t max_bases = 64u,
+                                     size_t max_bases = 128u,
                                      int depth = 0) {
     if (depth > 32) return false;
     if (p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff) return true;
@@ -509,6 +509,10 @@ public:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (stage == MESA_SHADER_FRAGMENT && entry_.early_fragment_tests) {
+            b_.shader->info.fs.early_fragment_tests = true;
+        }
+        meta_.max_total_threads_per_threadgroup = entry_.max_total_threads_per_threadgroup;
 
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
@@ -751,7 +755,7 @@ private:
     }
 
     PointerRef resolve_resource_array_ptr_load(const PointerRef &arr_ptr, nir_def *off, uint32_t pointee_tid) {
-        const uint32_t count = std::min<uint32_t>(std::max(1u, arr_ptr.array_length), 64u);
+        const uint32_t count = std::min<uint32_t>(std::max(1u, arr_ptr.array_length), 128u);
         uint64_t bo = 0;
         if (eval_const_u64(off, bo)) {
             const uint32_t ei = static_cast<uint32_t>(bo / 8u);
@@ -1570,7 +1574,7 @@ private:
                     handled = true;
                     const uint32_t count = std::min<uint32_t>(
                         std::max(1u, arg.array_length > 1u ? arg.array_length : (p_arr_cnt > 0u ? p_arr_cnt : 1u)),
-                        64u);
+                        128u);
                     AirArgMeta base_arg = arg;
                     base_arg.array_length = 1u;
                     const uint32_t leaf_tid = pt_is_res_arr ? p_elem_tid : (pt_is_ptr ? ptid : tid);
@@ -7948,6 +7952,10 @@ private:
         b_.shader->info.num_ubos = 0;
         b_.shader->info.num_ssbos = 0;
         b_.shader->info.shared_size = 0;
+        if (stage == MESA_SHADER_FRAGMENT && entry_.early_fragment_tests) {
+            b_.shader->info.fs.early_fragment_tests = true;
+        }
+        meta_.max_total_threads_per_threadgroup = entry_.max_total_threads_per_threadgroup;
         if (stage == MESA_SHADER_COMPUTE) {
             const bool has_fixed_ls =
                 (opts_.local_size_override[0] || opts_.local_size_override[1] || opts_.local_size_override[2]);
@@ -8924,7 +8932,7 @@ private:
                                     const uint64_t dkey = pre_alloca_key(dp);
                                     for (const auto &sp : src_bases) {
                                         if (sp.kind == PtrKind::Texture || sp.kind == PtrKind::Sampler || sp.is_resource_array_ptr) {
-                                            const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), 64u);
+                                            const uint32_t cnt = std::min<uint32_t>(std::max(1u, sp.array_length), 128u);
                                             for (uint64_t off = 0; off + 8u <= nbytes; off += 8u) {
                                                 PrePtrSummary esum;
                                                 if (sp.is_resource_array_ptr) {
@@ -9305,7 +9313,7 @@ private:
                             if (base_p.is_resource_array_ptr &&
                                 (base_p.kind == PtrKind::Texture || base_p.kind == PtrKind::Sampler ||
                                  base_p.kind == PtrKind::DeviceBuffer || base_p.kind == PtrKind::ConstantBuffer)) {
-                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 64u);
+                                const uint32_t cnt = std::min<uint32_t>(std::max(1u, base_p.array_length), 128u);
                                 const bool exact_arr_off = is_const_off && (an.ptr_templates.count(root_vid) != 0u &&
                                     an.ptr_templates[root_vid].is_resource_array_ptr);
                                 if (exact_arr_off) {

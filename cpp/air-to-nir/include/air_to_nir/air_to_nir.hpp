@@ -112,6 +112,7 @@ struct LoweredReflectionMeta {
     std::unordered_map<uint32_t, std::string> output_name_by_slot;
     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;
     uint32_t local_size[3] = {0, 0, 0};
+    uint32_t max_total_threads_per_threadgroup = 0;
     uint32_t fb_fetch_mask = 0;
     bool uses_bindless = false;
     bool cs_mip_views = false;

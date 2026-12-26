@@ -489,13 +489,20 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 }
             }
         }
-        // Check extra entry tags (e.g. air.max_total_threads_per_threadgroup / reqd_workgroup_size)
+        // Check extra entry tags (e.g. air.max_work_group_size / reqd_workgroup_size / early_fragment_tests)
         for (size_t k = 3; k < entry_md->operands.size(); ++k) {
+            std::string bare_tag;
+            if (md_is_string(mod, entry_md->operands[k], bare_tag)) {
+                if (bare_tag == "early_fragment_tests" || bare_tag == "air.early_fragment_tests") {
+                    ep.early_fragment_tests = true;
+                }
+                continue;
+            }
             const AirMetadata *extra = get_md(mod, entry_md->operands[k]);
             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
             std::string tag;
             if (md_is_string(mod, extra->operands[0], tag)) {
-                if (tag == "air.reqd_workgroup_size" && extra->operands.size() >= 4) {
+                if ((tag == "air.reqd_workgroup_size" || tag == "air.work_group_size") && extra->operands.size() >= 4) {
                     uint64_t x = 0, y = 0, z = 0;
                     if (md_is_uint(mod, extra->operands[1], x) &&
                         md_is_uint(mod, extra->operands[2], y) &&
@@ -504,11 +511,15 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                         ep.reqd_workgroup_size[1] = static_cast<uint32_t>(y);
                         ep.reqd_workgroup_size[2] = static_cast<uint32_t>(z);
                     }
-                } else if (tag == "air.max_total_threads_per_threadgroup" && extra->operands.size() >= 2) {
+                } else if ((tag == "air.max_total_threads_per_threadgroup" ||
+                            tag == "air.max_work_group_size") &&
+                           extra->operands.size() >= 2) {
                     uint64_t max_t = 0;
                     if (md_is_uint(mod, extra->operands[1], max_t) && max_t > 0 && max_t <= 1024) {
                         ep.max_total_threads_per_threadgroup = static_cast<uint32_t>(max_t);
                     }
+                } else if (tag == "early_fragment_tests" || tag == "air.early_fragment_tests") {
+                    ep.early_fragment_tests = true;
                 }
             }
         }

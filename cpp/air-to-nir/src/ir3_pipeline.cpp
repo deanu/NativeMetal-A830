@@ -1047,6 +1047,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = simd32 ? 32u : v->info.subgroup_size;
     refl.max_waves = v->info.max_waves;
+    refl.cs_max_total_threads = res.meta.max_total_threads_per_threadgroup;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];

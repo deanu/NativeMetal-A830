@@ -247,16 +247,23 @@ bool hw_vsc_disabled() {
     return disabled;
 }
 
-// Gen8 HW VSC binning (iceland 0058): on by default; NM_A830_VSC=0 or NM_A840_VSC=0 turns it off.
-bool a840_vsc_enabled() {
-    static const bool enabled = []() {
-        const char *e30 = std::getenv("NM_A830_VSC");
-        if (e30 && e30[0] == '0') return false;
+// Gen8 HW VSC binning (iceland 0058): off by default on A830 (A6XX/A7XX VSC regs hang A830);
+// NM_A830_VSC=1 opts in on A830, NM_A840_VSC=0 turns it off on A840.
+bool a840_vsc_enabled(uint32_t chip_id) {
+    const bool is_a830 = (chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID_KGSL);
+    if (is_a830) {
+        static const bool a830_on = []() {
+            const char *e30 = std::getenv("NM_A830_VSC");
+            return e30 && e30[0] == '1';
+        }();
+        return a830_on;
+    }
+    static const bool a840_on = []() {
         const char *e40 = std::getenv("NM_A840_VSC");
         if (e40 && e40[0] == '0') return false;
         return true;
     }();
-    return enabled;
+    return a840_on;
 }
 
 // Gen8 GMEM+VSC hardware LRZ (iceland 0088): on by default; NM_A830_GMEM_LRZ=0 / NM_A840_GMEM_LRZ=0
@@ -2744,6 +2751,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bool a840_compositor_pass =
                                     a840_compositor_sysmem_enabled() &&
                                     !has_scissor_cmd &&
+                                    (early_draw_count < 5u) &&
                                     !has_transient_color && !rp.has_depth_stencil && any_persistent_color;
                                 for (uint32_t k = 0; k < rp.color_count && a840_compositor_pass; ++k) {
                                     const auto &att = rp.colors[k];
@@ -2757,6 +2765,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     batch_a840_small_sysmem += 1ULL;
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 } else if (a840_sysmem_first_mode() != 0u &&
+                                           (early_draw_count < 5u) &&
                                            !has_transient_color && !has_memoryless_ds && any_persistent_color) {
                                     // Gen8 sysmem-first (A840 and A830, neither has HW VSC): keep FBF passes
                                     // in GMEM, send non-FBF persistent passes to SYSMEM. On A830, WindowServer
@@ -2796,6 +2805,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #if NM_PM4_GEN8
                             } else if ((a830_fb_sysmem_enabled() ||
                                         (a840_sysmem_first_mode() != 0u &&
+                                         (early_draw_count < 5u) &&
                                          (limits.chip_id == NM_ADRENO830_CHIP_ID ||
                                           limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
                                          plan.total_tiles > 1u &&
@@ -2918,7 +2928,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (rp.reserved <= 1u) &&
                             plan.total_tiles >= 2u &&
                             !hw_vsc_disabled() &&
-                            a840_vsc_enabled() &&
+                            a840_vsc_enabled(limits.chip_id) &&
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
                             limits.lrz_tracker &&
@@ -4015,7 +4025,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Gen8 HW VSC binning (iceland 0058): enabled behind a840_vsc_enabled()
                         // (NM_A830_VSC=0 / NM_A840_VSC=0 restores pre-VSC GMEM).
                         const bool vsc_bo_ready =
-                            (!nm::kPm4Gen8 || a840_vsc_enabled()) &&
+                            (!nm::kPm4Gen8 || a840_vsc_enabled(limits.chip_id)) &&
                             !hw_vsc_disabled() &&
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;

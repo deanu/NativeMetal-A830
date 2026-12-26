@@ -1033,8 +1033,14 @@ NM_V2_A840_FEATURE_ENV(shared_ubwc_30, "NM_A830_SHARED_UBWC")
 static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
     return nm_v2_a840_shared_ubwc_40_enabled(chip_id) && nm_v2_a840_shared_ubwc_30_enabled(chip_id);
 }
-// iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
-NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+// iceland NMF2 (Batch 2): on A830, default OFF because Adreno cannot do 8x MSAA on 64bpp
+// RGBA16Float which Metal requires when supportsTextureSampleCount:8 is YES. Opt-in via NM_A840_MSAA8=1.
+static inline BOOL nm_v2_a840_msaa8_enabled(uint32_t chip_id) {
+    if (nm_chip_is_gen8(chip_id) == 0) return NO;
+    const char *e = getenv("NM_A840_MSAA8");
+    if (e && e[0] != '\0') return (strcmp(e, "0") != 0) ? YES : NO;
+    return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
+}
 // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
 // read-once pattern (on by default on gen8, =0 restores the answers/behaviour at 24f03b2).
 NM_V2_A840_FEATURE_ENV(yuv, "NM_A840_YUV")
@@ -1171,7 +1177,7 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 // Read on every call, as upstream does (the runtime test changes it between parts).
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    if (env == nullptr || env[0] == '\0') return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+    if (env == nullptr || env[0] == '\0') return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
     return (strcmp(env, "0") != 0) ? YES : NO;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
@@ -9960,6 +9966,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     uint32_t _csWgsizeConstid;
     uint32_t _csNumWorkgroupsConstid;
     uint32_t _csMaxWaves;
+    uint32_t _csMaxTotalThreads;
     BOOL _csHasBarrier;
     // Graphics VS/FS linkage metadata (initialized to 0xFC/255 in -init so r0.x==0 is valid, #199.2).
     uint32_t _vpcStride;
@@ -10167,6 +10174,7 @@ struct NMV2ArgBufTable {
     uint32_t _wgsizeConstid;
     uint32_t _wgoffsetConstid;
     uint32_t _maxWaves;
+    uint32_t _maxTotalThreads;
     BOOL _hasBarrier;
     int32_t _constsUboIdx;
     uint32_t _constantDataOffset;
@@ -17545,6 +17553,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         fn->_csWgsizeConstid = r.cs_wgsize_constid;
         fn->_csNumWorkgroupsConstid = r.cs_num_workgroups_constid;
         fn->_csMaxWaves = r.max_waves;
+        fn->_csMaxTotalThreads = r.cs_max_total_threads;
         fn->_csHasBarrier = ((r.flags & NM_AIR_REFL_CS_HAS_BARRIER) != 0u);
 
         fn->_vfdVertexRegid = r.vs_vertex_id_regid;
@@ -19092,6 +19101,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_csWgsizeConstid = src->_csWgsizeConstid;
     fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
     fn->_csMaxWaves = src->_csMaxWaves;
+    fn->_csMaxTotalThreads = src->_csMaxTotalThreads;
     fn->_csHasBarrier = src->_csHasBarrier;
     fn->_vpcStride = src->_vpcStride;
     fn->_posLoc = src->_posLoc;
@@ -19550,16 +19560,25 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
     const NSUInteger physWidth = _threadsizeMode ? 128u : 64u;
+    NSUInteger cap = 1024u;
     if (_hasBarrier) {
         if (_maxWaves > 0u) {
-            const NSUInteger cap = (NSUInteger)_maxWaves * physWidth;
-            return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
+            const NSUInteger waveCap = (NSUInteger)_maxWaves * physWidth;
+            cap = (waveCap < 1024u) ? ((waveCap >= 64u) ? waveCap : 64u) : 1024u;
+        } else {
+            // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
+            // advertising 1024 threads, which can deadlock an A740 SP wave slot barrier.
+            cap = 256u;
         }
-        // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
-        // advertising 1024 threads, which can deadlock an A740 SP wave slot barrier.
-        return 256u;
     }
-    return 1024u;
+    if (_maxTotalThreads > 0u && _maxTotalThreads < cap) {
+        cap = (NSUInteger)_maxTotalThreads;
+    }
+    const NSUInteger width = [self threadExecutionWidth];
+    if (width > 1u && cap >= width) {
+        cap = (cap / width) * width;
+    }
+    return cap;
 }
 - (NSUInteger)threadExecutionWidth {
     if (_subgroupSize == 32u) return 32u;
@@ -27917,6 +27936,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                             @"dispatchThreadgroups without valid compiled compute PSO");
         }
         return;
+    }
+    {
+        const uint64_t tpgW = (uint64_t)threadsPerThreadgroup.width;
+        const uint64_t tpgH = (uint64_t)threadsPerThreadgroup.height;
+        const uint64_t tpgD = (uint64_t)threadsPerThreadgroup.depth;
+        const NSUInteger maxTpg = [_pipeline maxTotalThreadsPerThreadgroup];
+        if (tpgW == 0ULL || tpgH == 0ULL || tpgD == 0ULL ||
+            tpgW > (uint64_t)maxTpg || tpgH > (uint64_t)maxTpg || tpgD > (uint64_t)maxTpg ||
+            tpgW * tpgH > (uint64_t)maxTpg || tpgW * tpgH * tpgD > (uint64_t)maxTpg) {
+            NMV2_LOCK(_cmdBuf) {
+                if (!_cmdBuf->_error) {
+                    _cmdBuf->_error = nm_make_error(
+                        NM_V2_ERR_INVALID_ARG,
+                        [NSString stringWithFormat:@"threadsPerThreadgroup (%lux%lux%lu) exceeds maxTotalThreadsPerThreadgroup (%lu)",
+                                                   (unsigned long)tpgW, (unsigned long)tpgH, (unsigned long)tpgD,
+                                                   (unsigned long)maxTpg]);
+                }
+            }
+            return;
+        }
     }
     static const uint32_t sCsMaxPerCb = []() -> uint32_t {
         const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
@@ -38085,6 +38124,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_wgsizeConstid = fn->_csWgsizeConstid;
     pso->_wgoffsetConstid = fn->_csNumWorkgroupsConstid;
     pso->_maxWaves = fn->_csMaxWaves;
+    pso->_maxTotalThreads = fn->_csMaxTotalThreads;
     pso->_hasBarrier = fn->_csHasBarrier;
     pso->_constsUboIdx = fn->_constsUboIdx;
     pso->_constantDataOffset = fn->_constantDataOffset;
