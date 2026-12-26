@@ -108,6 +108,7 @@ int g_fail = 0;
 
 constexpr uint64_t kAsGen = 7;
 constexpr uint64_t kColorVa = 0x0000000110000000ULL;
+constexpr uint64_t kResolveVa = 0x000000011C000000ULL;
 constexpr uint64_t kDepthVa = 0x0000000114000000ULL;
 constexpr uint64_t kLrzVa = 0x0000000119000000ULL;
 constexpr uint64_t kVsVa = 0x0000000118000000ULL;
@@ -329,7 +330,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
             ress.back().layout = NM_LAYOUT_UBWC_4;
             ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
         } else {
-            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
+            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, k.msaa ? 4 : 1, 1, &dl) == NM_EMIT_OK, "depth layout");
             ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, depth_fmt, tw, th,
                                     dl.pixel_pitch));
             ress.back().layout = NM_LAYOUT_TILED_6_3;
@@ -337,7 +338,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     }
     if (k.msaa) {
         ress.front().layout = NM_LAYOUT_TILED_6_3;
-        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, tw * th * 4u, NM_FMT_BGRA8_UNORM, tw, th, tw * 4u));
+        ress.push_back(make_res(5, NM_RES_TEXTURE_2D, kResolveVa, tw * th * 4u, NM_FMT_BGRA8_UNORM, tw, th, tw * 4u));
     }
     const uint32_t vs_res = static_cast<uint32_t>(ress.size());
     ress.push_back(make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096));
@@ -378,8 +379,10 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         rp.depth_stencil.load_action = k.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
         rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
-        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
-            // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
+        if (k.msaa) rp.depth_stencil.sample_count = 4;
+        if ((depth_fmt == NM_FMT_DEPTH24_STENCIL8 || depth_fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+             depth_fmt == NM_FMT_STENCIL8) && !k.depth_load) {
+            // Explicit stencil actions for packed and separate planes.
             rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
                 ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
                  << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
@@ -391,7 +394,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     NmRenderPassAttachmentDesc dst{};
     if (k.msaa) {
         dst = rp.colors[0];
-        dst.va = kDepthVa;
+        dst.va = kResolveVa;
         dst.size_bytes = dst.array_pitch_bytes = tw * th * 4u;
         dst.stride_bytes = tw * 4u;
         dst.load_action = NM_LOAD_ACTION_DONT_CARE;
@@ -424,6 +427,10 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
     dss.depth_test_enable = 1;
     dss.depth_write_enable = 1;
     dss.depth_compare_func = NM_COMPARE_LESS;
+    if (k.depth_fmt == NM_FMT_STENCIL8) {
+        dss.depth_test_enable = dss.depth_write_enable = 0;
+        dss.stencil_enable = 1;
+    }
     const uint32_t dss_off = k.depth ? push(&dss, sizeof(dss)) : 0u;
 
     std::vector<NmCommandRecord> cmds;
@@ -434,14 +441,15 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
         c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
         c.pass_id = 1;
         c.resource_start = 0;
-        c.resource_count = (k.depth || k.msaa) ? 2 : 1;
+        c.resource_count = vs_res;
         c.payload_offset = rp_off;
         c.payload_bytes = sizeof(rp) + (k.msaa ? sizeof(dst) : 0u);
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
-        if (k.depth || k.msaa) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+        if (k.depth) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+        if (k.msaa) rels.push_back(NmRelocEntry{0, vs_res - 1u, 0, kResolveVa, 2, 0});
     }
     {
         NmCommandRecord c{};
@@ -1488,13 +1496,13 @@ void test_sysmem_first(uint32_t sf_mode) {
     }
 }
 
-} // namespace
-
-int main(int argc, char **argv) {
-    if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
-        for (auto mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+void test_a830_msaa() {
+    for (auto mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+        for (auto fmt : {NM_FMT_NONE, NM_FMT_STENCIL8, NM_FMT_DEPTH32_FLOAT_STENCIL8}) {
             Pass pass{mode, 2880, 480, 18, NM_LOAD_ACTION_CLEAR};
             pass.msaa = true;
+            pass.depth = fmt != NM_FMT_NONE;
+            pass.depth_fmt = fmt;
             std::vector<uint32_t> words;
             const auto st = emit(NM_ADRENO830_CHIP_ID, true, make_batch(pass), &words);
             CHECK(st == NM_EMIT_OK && !words.empty(), "4x resolve mode=%u status=%d", mode, st);
@@ -1524,9 +1532,25 @@ int main(int argc, char **argv) {
             };
             address(0x8825, kColorVa);
             CHECK(seen(0x8823, 46080 / 64) && seen(0x8824, 22118400 / 64), "4x pitch/layer");
-            address(0x88d8, mode == NM_RENDER_MODE_GMEM ? kDepthVa : kColorVa);
-            if (mode == NM_RENDER_MODE_SYSMEM) address(0x8c18, kDepthVa);
+            if (pass.depth) {
+                address(0x8875, kDepthVa);
+                address(0x8884, kDepthVa + (fmt == NM_FMT_STENCIL8 ? 0u : 22118400u));
+            }
+            if (!pass.depth) address(0x88d8, mode == NM_RENDER_MODE_GMEM ? kResolveVa : kColorVa);
+            if (mode == NM_RENDER_MODE_SYSMEM) address(0x8c18, kResolveVa);
         }
+    }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "a830-msaa") == 0) {
+        test_a830_msaa();
+        return g_fail != 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
+        test_a830_msaa();
         test_a830_fbf_table();
         test_a830_scanout_fetch();
         return g_fail != 0;
@@ -1538,7 +1562,7 @@ int main(int argc, char **argv) {
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
-                     "usage: %s a830-fbf|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                     "usage: %s a830-msaa|a830-fbf|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
                      "fbd-all|fbd-spm|first-off|first-2 [batch-dir]\n",
                      argv[0]);
         return 2;
