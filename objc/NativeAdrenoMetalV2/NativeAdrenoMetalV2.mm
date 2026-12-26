@@ -10205,11 +10205,21 @@ struct NMV2ArgBufTable {
     MTLLinkedFunctions *_linkedFunctionsDescriptor;
     NSArray *_preloadedLibraries;
     NSMutableDictionary<NSNumber *, id> *_tpgSpecCache;
+    NSMutableDictionary<NSString *, id> *_variantSpecCache;
     NMV2Lock _lock;
     BOOL _isTpgSpecialized;
+    BOOL _hasStageIn;
+    uint32_t _stageInRegionBufSlot;
+    uint32_t _csRequiredThreads;
+#if NM_V2_HAS_AIR_COMPILER
+    NmAirStageInput _stageInLayout;
+#endif
 }
 @property(readonly, nullable) NSString *label;
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
+- (NMV2ComputePipelineState *)_specializedVariantWithCubicMask:(uint32_t)cubicMask
+                                                     bgr10Mask:(uint64_t)bgr10Mask
+                                               requiredThreads:(uint32_t)reqThreads;
 @end
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 32;
@@ -10331,6 +10341,7 @@ static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
     uint32_t _lodCacheCount;
     uint32_t _lodCacheNext;
     uint32_t _tier2SmpSlot;
+    BOOL _isCubic;
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -11235,6 +11246,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
+    MTLRegion _stageInRegion;
+    BOOL _hasStageInRegion;
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -11412,6 +11425,16 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
     return [obj isKindOfClass:sCls] ? (NMV2RenderPipelineState *)obj : nil;
 }
 
+struct NmV2AirSpecOpts {
+    uint32_t cubicSamplerMask = 0u;
+#if NM_V2_HAS_AIR_COMPILER
+    const NmAirStageInput *stageInput = nullptr;
+#endif
+    uint64_t bgr10XrTextureMask = 0ULL;
+    uint32_t bgr10XrRenderMask = 0u;
+    uint32_t csRequiredThreads = 0u;
+};
+
 // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
 @interface NMV2DeviceMethods : NSObject
 - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -11419,6 +11442,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                           specOpts:(const NmV2AirSpecOpts *)specOpts
                                                               error:(NSError **)error;
 @end
 
@@ -17187,7 +17211,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           uint32_t rasterSampleCount = 1u,
                                           const uint32_t *localSizeOverride = nullptr,
                                           NSArray *preloadedLibraries = nil,
-                                          uint32_t extraAirFlags = 0u) {
+                                          uint32_t extraAirFlags = 0u,
+                                          const NmV2AirSpecOpts *specOpts = nullptr) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -17308,6 +17333,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         req.func_constant_count = (uint32_t)fcBuf.size();
         req.linked_functions = bundle.linkedFuncs.empty() ? nullptr : bundle.linkedFuncs.data();
         req.linked_function_count = (uint32_t)bundle.linkedFuncs.size();
+        if (specOpts) {
+            req.cubic_sampler_mask = specOpts->cubicSamplerMask;
+            req.stage_input = specOpts->stageInput;
+            req.bgr10_xr_texture_mask = specOpts->bgr10XrTextureMask;
+            req.bgr10_xr_render_mask = specOpts->bgr10XrRenderMask;
+            req.cs_required_threads = specOpts->csRequiredThreads;
+        }
         req.stitched_functions = bundle.stitchedGraphs.empty() ? nullptr : bundle.stitchedGraphs.data();
         req.stitched_function_count = (uint32_t)bundle.stitchedGraphs.size();
 
@@ -17754,8 +17786,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             }
             noteReflectedSlot(is.desc_slot);
             NmA740SamplerDescParams sp{};
-            sp.min_filter = is.min_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
-            sp.mag_filter = is.mag_filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+            sp.min_filter = (is.min_filter == 1u) ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+            sp.mag_filter = (is.mag_filter == 1u) ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
             sp.mip_filter = is.mip_filter;
             sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
             sp.addr_s = nm_v2_map_air_inline_addr(is.address_s);
@@ -19722,6 +19754,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                     preloadedLibraries:_preloadedLibraries
                                                                  label:_label
                                                      localSizeOverride:ls
+                                                              specOpts:nullptr
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -19748,6 +19781,54 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         return result;
     }
     return self;
+}
+- (NMV2ComputePipelineState *)_specializedVariantWithCubicMask:(uint32_t)cubicMask
+                                                     bgr10Mask:(uint64_t)bgr10Mask
+                                               requiredThreads:(uint32_t)reqThreads {
+    if (!_hasAirCompiled || !_function) return nil;
+    NSString *key = [NSString stringWithFormat:@"c%x:b%llx:t%u", cubicMask, (unsigned long long)bgr10Mask, reqThreads];
+    NMV2_LOCK(self) {
+        id cached = _variantSpecCache[key];
+        if (cached) {
+            return [cached isKindOfClass:[NMV2ComputePipelineState class]]
+                ? (NMV2ComputePipelineState *)cached
+                : nil;
+        }
+        if (_variantSpecCache.count >= 16u) {
+            return nil;
+        }
+    }
+    id<MTLDevice> dev = _device;
+    if (!dev) return nil;
+    NmV2AirSpecOpts opts{};
+    opts.cubicSamplerMask = cubicMask;
+    opts.bgr10XrTextureMask = bgr10Mask;
+    opts.csRequiredThreads = reqThreads ? reqThreads : _csRequiredThreads;
+#if NM_V2_HAS_AIR_COMPILER
+    if (_hasStageIn) {
+        opts.stageInput = &_stageInLayout;
+    }
+#endif
+    NSError *specErr = nil;
+    id<MTLComputePipelineState> specPso =
+        [(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:_function
+                                                       linkedFunctions:_linkedFunctionsDescriptor
+                                                    preloadedLibraries:_preloadedLibraries
+                                                                 label:_label
+                                                     localSizeOverride:nullptr
+                                                              specOpts:&opts
+                                                                 error:&specErr];
+    NMV2ComputePipelineState *result =
+        [specPso isKindOfClass:[NMV2ComputePipelineState class]]
+            ? (NMV2ComputePipelineState *)specPso
+            : nil;
+    NMV2_LOCK(self) {
+        if (!_variantSpecCache) {
+            _variantSpecCache = [[NSMutableDictionary alloc] initWithCapacity:4];
+        }
+        _variantSpecCache[key] = result ? (id)result : (id)[NSNull null];
+    }
+    return result;
 }
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
@@ -27437,7 +27518,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _csBindlessDirty = YES;
     }
 }
-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
+- (void)setStageInRegion:(MTLRegion)region {
+    _stageInRegion = region;
+    _hasStageInRegion = YES;
+}
 - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
     (void)indirectBuffer; (void)offset;
 }
@@ -28061,14 +28145,66 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         }
         return;
     }
+    NMV2ComputePipelineState *origPipe = _pipeline;
+    BOOL swappedSpecPipe = NO;
     {
         const uint64_t tpgW = (uint64_t)threadsPerThreadgroup.width;
         const uint64_t tpgH = (uint64_t)threadsPerThreadgroup.height;
         const uint64_t tpgD = (uint64_t)threadsPerThreadgroup.depth;
+        const uint64_t tpgTotal = (tpgW <= 1024ULL && tpgH <= 1024ULL && tpgD <= 1024ULL)
+            ? (tpgW * tpgH * tpgD) : 0ULL;
+        uint32_t cubicMask = 0u;
+        for (uint32_t si = 0u; si < 16u && si < kNMV2MaxSamplerSlots; ++si) {
+            if (_boundSamplers[si] && _boundSamplers[si]->_isCubic) {
+                cubicMask |= (1u << si);
+            }
+        }
+        uint64_t bgr10Mask = 0ULL;
+        if (_csTexMaskLo != 0ULL) {
+            uint64_t m = _csTexMaskLo;
+            while (m) {
+                const uint32_t ti = (uint32_t)__builtin_ctzll(m);
+                m &= (m - 1ULL);
+                if (_boundTextures[ti] && _boundTextures[ti]->_nmPixelFormat == NM_FMT_BGR10_XR_UNORM) {
+                    bgr10Mask |= (1ULL << ti);
+                }
+            }
+        }
+        const NSUInteger baseMaxTpg = [origPipe maxTotalThreadsPerThreadgroup];
+        uint32_t needReqThreads = 0u;
+        if (tpgTotal > (uint64_t)baseMaxTpg && tpgTotal <= 1024ULL &&
+            origPipe->_hasBarrier && origPipe->_csRequiredThreads == 0u) {
+            needReqThreads = 1024u;
+        }
+        if (cubicMask != 0u || bgr10Mask != 0ULL || needReqThreads != 0u) {
+            NMV2ComputePipelineState *varPipe =
+                [origPipe _specializedVariantWithCubicMask:cubicMask
+                                                 bgr10Mask:bgr10Mask
+                                           requiredThreads:needReqThreads];
+            if (!varPipe && needReqThreads == 1024u && tpgTotal < 1024ULL) {
+                varPipe = [origPipe _specializedVariantWithCubicMask:cubicMask
+                                                           bgr10Mask:bgr10Mask
+                                                     requiredThreads:(uint32_t)tpgTotal];
+            }
+            if (varPipe != nil && varPipe != origPipe) {
+                swappedSpecPipe = YES;
+                _pipeline = varPipe;
+                _computePipelineDirty = YES;
+                _csBindlessDirty = YES;
+                _hasLastDpWords = NO;
+                nm_v2_cb_retain_fast(_cmdBuf, varPipe);
+            }
+        }
         const NSUInteger maxTpg = [_pipeline maxTotalThreadsPerThreadgroup];
         if (tpgW == 0ULL || tpgH == 0ULL || tpgD == 0ULL ||
             tpgW > (uint64_t)maxTpg || tpgH > (uint64_t)maxTpg || tpgD > (uint64_t)maxTpg ||
             tpgW * tpgH > (uint64_t)maxTpg || tpgW * tpgH * tpgD > (uint64_t)maxTpg) {
+            if (swappedSpecPipe) {
+                _pipeline = origPipe;
+                _computePipelineDirty = YES;
+                _csBindlessDirty = YES;
+                _hasLastDpWords = NO;
+            }
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) {
                     _cmdBuf->_error = nm_make_error(
@@ -28081,16 +28217,35 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return;
         }
     }
+    if (_pipeline->_hasStageIn && _pipeline->_stageInRegionBufSlot < kNMV2MaxComputeBufferSlots) {
+        const uint32_t gridW = (nonUniformThreads.width > 0)
+            ? (uint32_t)nonUniformThreads.width
+            : (uint32_t)(threadgroupsPerGrid.width * threadsPerThreadgroup.width);
+        const uint32_t gridH = (nonUniformThreads.height > 0)
+            ? (uint32_t)nonUniformThreads.height
+            : (uint32_t)(threadgroupsPerGrid.height * threadsPerThreadgroup.height);
+        const uint32_t reg[4] = {
+            _hasStageInRegion ? (uint32_t)_stageInRegion.origin.x : 0u,
+            _hasStageInRegion ? (uint32_t)_stageInRegion.origin.y : 0u,
+            _hasStageInRegion ? (uint32_t)_stageInRegion.size.width : (gridW ? gridW : 1u),
+            _hasStageInRegion ? (uint32_t)_stageInRegion.size.height : (gridH ? gridH : 1u),
+        };
+        [self setBytes:reg length:sizeof(reg) atIndex:_pipeline->_stageInRegionBufSlot];
+    }
     static const uint32_t sCsMaxPerCb = []() -> uint32_t {
         const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
         return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
     }();
     if (sCsMaxPerCb > 0u && _cmdBuf->_diagDispatchCount >= sCsMaxPerCb) {
+        if (swappedSpecPipe) {
+            _pipeline = origPipe;
+            _computePipelineDirty = YES;
+            _csBindlessDirty = YES;
+            _hasLastDpWords = NO;
+        }
         return;
     }
-    NMV2ComputePipelineState *origPipe = _pipeline;
-    BOOL swappedSpecPipe = NO;
-    if (!origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
+    if (!swappedSpecPipe && !origPipe->_isTpgSpecialized && origPipe->_pvtmemSizePerItem != 0u &&
         origPipe->_hasAirCompiled && origPipe->_function) {
         NMV2ComputePipelineState *activePipe =
             [origPipe _specializedPipelineForThreadsPerThreadgroup:threadsPerThreadgroup];
@@ -38377,6 +38532,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                    preloadedLibraries:preloadedLibraries
                                                 label:label
                                     localSizeOverride:nullptr
+                                             specOpts:nullptr
                                                 error:error];
 }
 
@@ -38385,6 +38541,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                  preloadedLibraries:(NSArray *)preloadedLibraries
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                           specOpts:(const NmV2AirSpecOpts *)specOpts
                                                               error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
@@ -38414,13 +38571,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_glirData && fn->_glirData.length > 0) ||
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
+    const BOOL hasSpecOpts = (specOpts != nullptr) &&
+        (specOpts->cubicSamplerMask != 0u ||
+         specOpts->bgr10XrTextureMask != 0ULL ||
+         specOpts->bgr10XrRenderMask != 0u ||
+         specOpts->csRequiredThreads != 0u ||
+         specOpts->stageInput != nullptr);
     const BOOL needsCloneCompile =
-        hasAirSource && (hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
+        hasAirSource && (hasLocalOverride || hasSpecOpts || (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
                                            hasLocalOverride ? localSizeOverride : nullptr,
-                                           preloadedLibraries)) {
+                                           preloadedLibraries, 0u, specOpts)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -38496,6 +38659,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (immLen > 0u && fn->_immWordsData.bytes) {
             CC_SHA256_Update(&ctx, fn->_immWordsData.bytes, (CC_LONG)immLen);
         }
+        const uint32_t specExtra[6] = {
+            fn->_csMaxTotalThreads,
+            specOpts ? specOpts->cubicSamplerMask : 0u,
+            specOpts ? (uint32_t)(specOpts->bgr10XrTextureMask & 0xFFFFFFFFULL) : 0u,
+            specOpts ? (uint32_t)(specOpts->bgr10XrTextureMask >> 32) : 0u,
+            specOpts ? specOpts->csRequiredThreads : 0u,
+            (specOpts && specOpts->stageInput) ? (0x80000000u | specOpts->stageInput->region_buffer) : 0u,
+        };
+        CC_SHA256_Update(&ctx, specExtra, (CC_LONG)sizeof(specExtra));
         CC_SHA256_Final(specHash, &ctx);
     }
     uint8_t cacheDigest[16]{};
@@ -38643,6 +38815,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
+    pso->_csRequiredThreads = specOpts ? specOpts->csRequiredThreads : 0u;
+#if NM_V2_HAS_AIR_COMPILER
+    if (specOpts && specOpts->stageInput) {
+        pso->_hasStageIn = YES;
+        pso->_stageInRegionBufSlot = specOpts->stageInput->region_buffer;
+        pso->_stageInLayout = *specOpts->stageInput;
+    }
+#endif
     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
     NMV2_LOCK(st) {
         if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
@@ -38716,10 +38896,62 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute pipeline descriptor is nil");
         return nil;
     }
+    NmV2AirSpecOpts descOpts{};
+    BOOL useDescOpts = NO;
+    if (descriptor.maxTotalThreadsPerThreadgroup > 0) {
+        descOpts.csRequiredThreads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+        useDescOpts = YES;
+    }
+#if NM_V2_HAS_AIR_COMPILER
+    NmAirStageInput stageInput{};
+    if (descriptor.stageInputDescriptor) {
+        MTLStageInputOutputDescriptor *sid = descriptor.stageInputDescriptor;
+        uint32_t usedBufMask = 0u;
+        BOOL anyStageAttr = NO;
+        for (NSUInteger a = 0; a < 31; ++a) {
+            MTLAttributeDescriptor *ad = sid.attributes[a];
+            if (!ad || ad.format == MTLAttributeFormatInvalid) continue;
+            uint32_t fmt = 0u;
+            if (ad.format == MTLAttributeFormatUShort2Normalized) {
+                fmt = NM_STAGE_USHORT2_UNORM;
+            } else if (ad.format == MTLAttributeFormatUChar) {
+                fmt = NM_STAGE_UCHAR;
+            } else {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported compute stage_in attribute format");
+                return nil;
+            }
+            const NSUInteger bi = ad.bufferIndex;
+            if (bi >= 31) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute stage_in bufferIndex out of range");
+                return nil;
+            }
+            MTLBufferLayoutDescriptor *bl = sid.layouts[bi];
+            const uint32_t axis = (bl && bl.stepFunction == MTLStepFunctionThreadPositionInGridY) ? 1u : 0u;
+            stageInput.attributes[a].format = fmt;
+            stageInput.attributes[a].buffer_index = (uint32_t)bi;
+            stageInput.attributes[a].offset = (uint32_t)ad.offset;
+            stageInput.attributes[a].stride = bl ? (uint32_t)bl.stride : 0u;
+            stageInput.attributes[a].axis = axis;
+            usedBufMask |= (1u << (uint32_t)bi);
+            anyStageAttr = YES;
+        }
+        if (anyStageAttr) {
+            uint32_t freeSlot = 30u;
+            while (freeSlot > 0u && (usedBufMask & (1u << freeSlot)) != 0u) {
+                --freeSlot;
+            }
+            stageInput.region_buffer = freeSlot;
+            descOpts.stageInput = &stageInput;
+            useDescOpts = YES;
+        }
+    }
+#endif
     id<MTLComputePipelineState> pso = [self _newComputePipelineStateWithFunction:descriptor.computeFunction
                                                                  linkedFunctions:descriptor.linkedFunctions
                                                               preloadedLibraries:descriptor.preloadedLibraries
                                                                            label:descriptor.label
+                                                               localSizeOverride:nullptr
+                                                                        specOpts:(useDescOpts ? &descOpts : nullptr)
                                                                            error:error];
     if (pso && reflection) *reflection = ((NMV2ComputePipelineState *)pso).reflection;
     return pso;
@@ -38841,12 +39073,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (!synthesizedEmptyDepthFs) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_device_chip_id(self));
-        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+        uint32_t bgr10XrRenderMask = 0u;
+        for (NSUInteger ci = 0; ci < 8; ++ci) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[ci];
+            if (ca && (uint64_t)ca.pixelFormat == 554ULL /* MTLPixelFormatBGR10_XR */) {
+                bgr10XrRenderMask |= (1u << (uint32_t)ci);
+            }
+        }
+        NmV2AirSpecOpts fsSpecOpts{};
+        fsSpecOpts.bgr10XrRenderMask = bgr10XrRenderMask;
+        const NmV2AirSpecOpts *fsSpecPtr = (bgr10XrRenderMask != 0u) ? &fsSpecOpts : nullptr;
+        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u || bgr10XrRenderMask != 0u);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             fsCompileSamples = pipelineSamples;
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+                                               NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded,
+                                               0u, fsSpecPtr)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs linked/msaa compile failed fs=%s samp=%u err=%s)",
                                 fsFn->_name.UTF8String ?: "", pipelineSamples,
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -38890,10 +39133,20 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             vsFn = safeVs;
         }
         if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
+            uint32_t trimBgr10Mask = 0u;
+            for (NSUInteger ci = 0; ci < 8; ++ci) {
+                MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[ci];
+                if (ca && (uint64_t)ca.pixelFormat == 554ULL) {
+                    trimBgr10Mask |= (1u << (uint32_t)ci);
+                }
+            }
+            NmV2AirSpecOpts trimFsOpts{};
+            trimFsOpts.bgr10XrRenderMask = trimBgr10Mask;
             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
                                                error, fsCompileSamples, nullptr, fsPreloaded,
-                                               NM_AIR_FLAG_SAFE_CONSTLEN)) {
+                                               NM_AIR_FLAG_SAFE_CONSTLEN,
+                                               (trimBgr10Mask != 0u) ? &trimFsOpts : nullptr)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39817,7 +40070,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     sp.lod_max_clamp = 1000.0f;
     if (descriptor) {
         // MTLSamplerMinMagFilter has Nearest = 0 and Linear = 1; 2 is the SPI cubic filter.
-        if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
+        if ((NSUInteger)descriptor.minFilter == 2u && (NSUInteger)descriptor.magFilter == 2u) {
+            s->_isCubic = YES;
+        } else if ((NSUInteger)descriptor.minFilter == 2u || (NSUInteger)descriptor.magFilter == 2u) {
             NM_V2_NOTE_UNSUPPORTED("cubic filtering approximated by nearest");
         }
         sp.min_filter = (descriptor.minFilter == MTLSamplerMinMagFilterLinear)
