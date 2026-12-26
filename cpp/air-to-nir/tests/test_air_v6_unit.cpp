@@ -5314,6 +5314,107 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     return true;
 }
 
+// userland/bench/metal/Benchmark.mm:123-129. Model the unrolled float4
+// fragment with dynamic UV, constant-buffer step.xy and nine implicit LOD taps.
+static bool test_blur(ir3_compiler *ir3) {
+    ModBuilder m;
+    const auto u = m.t_int(32), bit = m.t_int(1), fp = m.t_float();
+    const auto xy = m.t_vec(fp, 2), rgba = m.t_vec(fp, 4), offset = m.t_vec(u, 2);
+    const auto tp = m.t_ptr(m.t_opaque("struct._texture_2d_t"), 1);
+    const auto sp = m.t_ptr(m.t_opaque("struct._sampler_t"), 2);
+    const auto ptr = m.t_ptr(xy, 2);
+    const auto z = m.add_const_int(u, 0), no = m.add_const_int(bit, 0);
+    const auto zero = m.add_const_float(fp, 0), off = m.add_const_agg(offset, {z,z});
+    // AIR sampler fields in air_to_nir.cpp:2495-2504, normalized, linear min/mag.
+    auto wide = m.t_int(64), arr = m.t_arr(wide, 2);
+    auto init = m.add_const_agg(arr, {m.add_const_int(wide, 0x007bff0000080a00ull), m.add_const_int(wide, 0)});
+    auto smooth = m.add_global("__air_sampler_state", arr, 2, init + 1);
+    m.mod.inline_sampler_global_idx[smooth] = 0;
+    auto sample = m.add_func("air.sample_texture_2d.v4f32", m.t_fn(rgba,{tp,sp,xy,bit,offset,bit,fp,fp,u}), true);
+    auto f = m.add_func("blur", m.t_fn(rgba,{tp,xy,ptr}), false);
+    const float weights[] = {.227027f, .1945946f, .1216216f, .054054f, .016216f};
+    uint32_t w[5], scale[5];
+    for (int i = 0; i < 5; ++i) {
+        auto a = m.add_const_float(fp, weights[i]), b = m.add_const_float(fp, float(i));
+        w[i] = m.add_const_agg(rgba, {a,a,a,a});
+        scale[i] = m.add_const_agg(xy, {b,b});
+    }
+    m.begin_func_body(f, 1);
+    const auto args = m.mod.functions[f].arg_value_ids;
+    AirInst ld{};
+    ld.kind = InstKind::Load;
+    ld.type_id = xy;
+    ld.operands = {args[2]};
+    auto step = m.emit(f, 0, ld);
+    auto tap = [&](uint32_t uv) {
+        AirInst c{};
+        c.kind = InstKind::Call;
+        c.type_id = rgba;
+        c.callee_val_id = m.mod.functions[sample].value_id;
+        c.operands = {args[0],smooth,uv,no,off,no,zero,zero,z};
+        return m.emit(f, 0, c);
+    };
+    auto op = [&](uint32_t type, unsigned opcode, uint32_t a, uint32_t b) {
+        AirInst inst{};
+        inst.kind = InstKind::BinOp;
+        inst.type_id = type;
+        inst.opcode = opcode;
+        inst.operands = {a,b};
+        return m.emit(f, 0, inst);
+    };
+    auto sum = op(rgba, 2, tap(args[1]), w[0]);
+    for (int i = 1; i < 5; ++i) {
+        auto d = op(xy, 2, step, scale[i]);
+        auto a = tap(op(xy, 0, args[1], d));
+        auto b = tap(op(xy, 1, args[1], d));
+        sum = op(rgba, 0, sum, op(rgba, 2, op(rgba, 0, a, b), w[i]));
+    }
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = rgba;
+    ret.operands = {sum};
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Fragment;
+    ep.func_name = "blur";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    AirArgMeta tex{}, input{};
+    tex.kind = AirArgKind::Texture;
+    tex.has_location_index = true;
+    tex.tex_dim = 2;
+    tex.access = NM_AIR_ACCESS_READ;
+    input.arg_index = 1;
+    input.kind = AirArgKind::FragmentInput;
+    input.stage_io_tag = "user(place)";
+    auto buf = make_buf_arg(2, 0, 2, 16, 16);
+    buf.access = NM_AIR_ACCESS_READ;
+    ep.inputs = {tex, input, buf};
+    AirOutputMeta rt{};
+    rt.kind = AirOutputKind::RenderTarget;
+    ep.outputs = {rt};
+    LoweringOptions opts{};
+    opts.fs_desc_set_1 = true;
+    opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    const auto &v = r.reflection;
+    unsigned taps = v.num_sampler_prefetch, instructions = 0;
+    const auto &isa = r.disasm_text;
+    for (size_t pos = 0; pos < isa.size();) {
+        const size_t end = isa.find('\n', pos);
+        auto line = isa.substr(pos, end - pos);
+        if (line == "end") { ++instructions; break; }
+        if (line.find("sam.base") != std::string::npos && line.find("r63.x") == std::string::npos) ++taps;
+        if (!line.empty() && line.front() != ';' && line.front() != '@' && line.back() != ':') ++instructions;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    fprintf(stderr, "blur full=%u half=%u private=%u waves=%u subgroup=%u bytes=%u prefetch=%u taps=%u instructions=%u %s\n",
+        v.full_reg_footprint, v.half_reg_footprint, v.pvtmem_size_bytes, v.max_waves,
+        v.subgroup_size, v.binary_bytes, v.num_sampler_prefetch, taps, instructions, r.error_detail.c_str());
+    return r.status == NM_AIR_OK && taps == 9 && v.pvtmem_size_bytes == 0 &&
+           v.full_reg_footprint <= 12 && !v.half_reg_footprint && v.max_waves >= 16 && v.subgroup_size == 32;
+}
+
 static bool test_sample_levels(ir3_compiler *ir3, const char *name, bool fragment, bool malformed = false) {
     ModBuilder m;
     const auto tv = m.t_void(), u = m.t_int(32), bit = m.t_int(1), fp = m.t_float();
@@ -5719,6 +5820,7 @@ int main() {
     for (const char *grad : {"air.sample_texture_2d_grad.v4f32", "air.sample_texture_2d.grad.v4f32"})
         if (!test_sample_levels(gen8, grad, false)) ++failures;
     if (!test_sample_levels(gen8, "air.sample_texture_2d_grad.v4f32", false, true)) ++failures;
+    if (!test_blur(gen8)) ++failures;
     if (!test_sample_levels(gen8, "air.sample_texture_2d.v4f32", true)) ++failures;
     for (bool fp : {false, true})
         if (!test_image_fence(gen8, fp)) ++failures;
