@@ -11,3 +11,4 @@ metal-plan = { path = "../metal-plan" }
 
 [features]
 a830-direct = ["native-metal-schema/a830"]
+gpu-abi-v16 = ["native-metal-schema/a830"]

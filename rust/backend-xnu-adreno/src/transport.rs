@@ -63,6 +63,11 @@ pub trait XnuAdrenoTransport: Send {
         false
     }
 
+    /// Upstream v0.16.0+ `Sm8750Gpu/core/` `gpu_abi.h` (open type `0x4133`, 12 direct methods).
+    fn gpu_abi_v16(&self) -> bool {
+        false
+    }
+
     /// Maps a BO's CPU view (`IOConnectMapMemory64` using token returned by `BoCpuMap`).
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError>;
 
@@ -88,7 +93,7 @@ pub trait XnuAdrenoTransport: Send {
 // ============================================================================
 // Real macOS / XNU IOKit Transport (`AGXAccelerator` open type 0x4147)
 // ============================================================================
-#[cfg(any(target_os = "macos", all(test, feature = "a830-direct")))]
+#[cfg(any(target_os = "macos", all(test, feature = "a830-direct", not(feature = "gpu-abi-v16"))))]
 pub mod iokit {
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{fence, Ordering};
@@ -183,8 +188,75 @@ pub mod iokit {
         unsafe { mach_task_self_ }
     }
 
+    fn direct_call_v16(
+        connect: IoConnect,
+        selector: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        if selector >= crate::gpu_abi_v16::method::COUNT {
+            return Err(XnuAdrenoError::UnsupportedMethod(selector));
+        }
+        let mut len = output.len();
+        let (out, count) = if output.is_empty() {
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            (output.as_mut_ptr(), &mut len as *mut usize)
+        };
+        let data = if input.is_empty() {
+            core::ptr::null()
+        } else {
+            input.as_ptr()
+        };
+        // SAFETY: IOKit borrows input/output slices synchronously for the duration of the call.
+        let status = unsafe {
+            IOConnectCallStructMethod(connect, selector, data, input.len(), out, count)
+        };
+        if status != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: selector,
+                status,
+            });
+        }
+        if len != output.len() {
+            return Err(XnuAdrenoError::AbiMismatch(
+                "unexpected gpu_abi.h reply length",
+            ));
+        }
+        Ok(len)
+    }
+
+    /// Lock-free `GpuMethodWait` on a v0.16.0+ (`0x4133`) IOKit connection.
+    pub fn wait_v16_raw(
+        connect: IoConnect,
+        queue_handle: u64,
+        value: u64,
+        timeout_ns: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        let wait = crate::gpu_abi_v16::GpuWait {
+            deadline: crate::gpu_abi_v16::deadline_from_timeout_ns(timeout_ns),
+            count: 1,
+            flags: 0,
+        };
+        let pt = crate::gpu_abi_v16::GpuPoint {
+            handle: queue_handle,
+            value,
+        };
+        let mut wire = [0u8; 32];
+        wire[0..16].copy_from_slice(as_bytes(&wait));
+        wire[16..32].copy_from_slice(as_bytes(&pt));
+        direct_call_v16(
+            connect,
+            crate::gpu_abi_v16::method::WAIT,
+            &wire,
+            &mut [],
+        )
+        .map(|_| ())
+    }
+
     enum TransportChannel {
         Direct,
+        GpuAbiV16,
         Tunnel { selector: u32 },
         Mailbox { base: *mut u32, seq: u32, poisoned: bool },
     }
@@ -245,12 +317,17 @@ pub mod iokit {
             if accelerator_service == 0 {
                 return Err(XnuAdrenoError::InvalidArgument("null accelerator io_service_t"));
             }
+            let open_type = if cfg!(feature = "gpu-abi-v16") {
+                crate::gpu_abi_v16::GPU_OPEN_TYPE
+            } else {
+                NATIVE_ADRENO_PLUGIN_OPEN_TYPE
+            };
             let mut connect: IoConnect = 0;
             let kr = unsafe {
                 IOServiceOpen(
                     accelerator_service,
                     mach_task_self(),
-                    NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+                    open_type,
                     &mut connect,
                 )
             };
@@ -258,6 +335,9 @@ pub mod iokit {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
 
+            if cfg!(feature = "gpu-abi-v16") {
+                return Ok(Self { connect, channel: TransportChannel::GpuAbiV16 });
+            }
             // The A830 dispatch table contains real methods, never send NTNL probes to it.
             if cfg!(feature = "a830-direct") {
                 return Ok(Self { connect, channel: TransportChannel::Direct });
@@ -342,6 +422,7 @@ pub mod iokit {
         pub const fn wait_fence_handle(&self) -> Option<(IoConnect, u32)> {
             match self.channel {
                 TransportChannel::Direct => Some((self.connect, method::WAIT_FENCE)),
+                TransportChannel::GpuAbiV16 => Some((self.connect, crate::gpu_abi_v16::method::WAIT)),
                 TransportChannel::Tunnel { selector } => Some((self.connect, selector)),
                 TransportChannel::Mailbox { .. } => None,
             }
@@ -450,6 +531,10 @@ pub mod iokit {
             matches!(self.channel, TransportChannel::Direct)
         }
 
+        fn gpu_abi_v16(&self) -> bool {
+            matches!(self.channel, TransportChannel::GpuAbiV16)
+        }
+
         fn supports_submit(&self) -> bool {
             !self.is_mailbox()
         }
@@ -462,6 +547,7 @@ pub mod iokit {
         ) -> Result<usize, XnuAdrenoError> {
             match &mut self.channel {
                 TransportChannel::Direct => direct_call(self.connect, abi_method, input, output),
+                TransportChannel::GpuAbiV16 => direct_call_v16(self.connect, abi_method, input, output),
                 TransportChannel::Mailbox { base, seq, poisoned } => {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
