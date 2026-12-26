@@ -23630,7 +23630,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NM_V2_NOTE_UNSUPPORTED("accelerationStructureCommandEncoder");
     return nil;
 }
-- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
     (void)descriptor;
     NM_V2_NOTE_UNSUPPORTED("accelerationStructureCommandEncoderWithDescriptor:");
     return nil;
