@@ -4979,6 +4979,97 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_ptr_expected_cmpxchg(ir3_compiler *ir3) {
+    // air.atomic.{global,local}.cmpxchg.weak.i32 with pointer expected_ptr
+    // (VFX particle_compute_bounding_box_simd): loads *expected, runs CAS, stores old back to
+    // *expected, returns old (i32) or ok (i1), and marks DeviceBuffer binding writable!
+    {
+        auto run_cas_test = [&](bool is_local, bool ret_i1) -> bool {
+            ModBuilder mb;
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti1 = mb.t_int(1);
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tp_atomic = mb.t_ptr(ti32, is_local ? 3u : 1u);
+            const uint32_t tp_local = mb.t_ptr(ti32, 0u);
+            const uint32_t tp_out = mb.t_ptr(ti32, 1u);
+            const uint32_t cas_ret_t = ret_i1 ? ti1 : ti32;
+            const uint32_t cas_fn_t = mb.t_fn(cas_ret_t, {tp_atomic, tp_local, ti32, ti32, ti32, ti32, ti32, ti1});
+            const uint32_t fn_cas = mb.add_func(
+                is_local ? "air.atomic.local.cmpxchg.weak.i32" : "air.atomic.global.cmpxchg.weak.i32",
+                cas_fn_t, true);
+            const uint32_t main_t = mb.t_fn(tv, {tp_atomic, tp_out});
+            const uint32_t fidx = mb.add_func(is_local ? "v35_cas_local_cs" : "v35_cas_global_cs", main_t, false);
+
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            const uint32_t c2 = mb.add_const_int(ti32, 2);
+            const uint32_t c7 = mb.add_const_int(ti32, 7);
+            const uint32_t c9 = mb.add_const_int(ti32, 9);
+            const uint32_t cfalse = mb.add_const_int(ti1, 0);
+
+            mb.begin_func_body(fidx, 1);
+            const auto &args = mb.mod.functions[fidx].arg_value_ids;
+            AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_local; al.aux_type_id = ti32; al.alignment = 4;
+            const uint32_t exp_slot = mb.emit(fidx, 0, al);
+            AirInst st_exp{}; st_exp.kind = InstKind::Store; st_exp.type_id = tv; st_exp.operands = {exp_slot, c7}; st_exp.alignment = 4;
+            mb.emit(fidx, 0, st_exp, false);
+            AirInst call{}; call.kind = InstKind::Call; call.type_id = cas_ret_t;
+            call.callee_val_id = mb.mod.functions[fn_cas].value_id;
+            call.operands = {args[0], exp_slot, c9, c0, c0, c2, c0, cfalse};
+            const uint32_t rv = mb.emit(fidx, 0, call);
+            uint32_t rv32 = rv;
+            if (ret_i1) {
+                AirInst z{}; z.kind = InstKind::Cast; z.opcode = 1; z.type_id = ti32; z.operands = {rv};
+                rv32 = mb.emit(fidx, 0, z);
+            }
+            AirInst ld_exp{}; ld_exp.kind = InstKind::Load; ld_exp.type_id = ti32; ld_exp.operands = {exp_slot}; ld_exp.alignment = 4;
+            const uint32_t updated_exp = mb.emit(fidx, 0, ld_exp);
+            AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 0; sum.type_id = ti32; sum.operands = {rv32, updated_exp};
+            const uint32_t outv = mb.emit(fidx, 0, sum);
+            AirInst st_out{}; st_out.kind = InstKind::Store; st_out.type_id = tv; st_out.operands = {args[1], outv}; st_out.alignment = 4;
+            mb.emit(fidx, 0, st_out, false);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Compute;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = mb.mod.functions[fidx].name;
+            AirArgMeta b0 = make_buf_arg(0, 0, is_local ? 3u : 1u, is_local ? 64u : 0u, 4);
+            if (!is_local) b0.access = NM_AIR_ACCESS_READ; // Verify atomic promotes binding to WRITE!
+            ep.inputs = {b0, make_buf_arg(1, 1, 1, 0, 4)};
+
+            LoweringOptions opts{};
+            opts.capture_disasm = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+                res.disasm_text.find("cmpxchg") == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] v35 cmpxchg(local=%d,i1=%d) failed: st=%d err=%s\n%s\n",
+                             (int)is_local, (int)ret_i1, res.status, res.error_detail.c_str(),
+                             res.disasm_text.c_str());
+                return false;
+            }
+            if (!is_local) {
+                bool slot0_writable = false;
+                for (const auto &b : res.meta.bindings) {
+                    if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index == 0u &&
+                        (b.access & NM_AIR_ACCESS_WRITE) != 0u) {
+                        slot0_writable = true;
+                    }
+                }
+                if (!slot0_writable) {
+                    std::fprintf(stderr, "[FAIL] v35 global cmpxchg did not promote slot 0 binding to WRITE\n");
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!run_cas_test(false, false) || !run_cas_test(true, true) ||
+            !run_cas_test(true, false) || !run_cas_test(false, true)) return false;
+    }
+
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5001,6 +5092,7 @@ int main() {
     glsl_type_singleton_init_or_ref();
 
     int failures = 0;
+    if (!test_ptr_expected_cmpxchg(ir3)) ++failures;
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
