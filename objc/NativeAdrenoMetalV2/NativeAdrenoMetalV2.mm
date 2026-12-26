@@ -11300,13 +11300,15 @@ struct NMV2SingleSampleResolveCopy {
             NMV2TransientBO *bo;
             uint64_t offset;
             size_t length;
-        } entries[2]{};
+            uint64_t slotMask[4];
+            bool sparse;
+        } entries[4]{};
         unsigned next = 0;
 
         bool lookup(const void *data, size_t length,
                     __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
             for (const auto &e : entries) {
-                if (e.length == length && e.bo &&
+                if (!e.sparse && e.length == length && e.bo &&
                     !memcmp((const uint8_t *)e.bo->_res.cpu_ptr + e.offset, data, length)) {
                     *bo = e.bo;
                     *offset = e.offset;
@@ -11315,9 +11317,43 @@ struct NMV2SingleSampleResolveCopy {
             }
             return false;
         }
+        bool lookupMasked(const void *data, size_t length, const uint64_t mask[4],
+                          __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
+            const uint8_t *src = (const uint8_t *)data;
+            for (const auto &e : entries) {
+                if (!e.sparse || e.length != length || !e.bo ||
+                    memcmp(e.slotMask, mask, sizeof(e.slotMask)) != 0) {
+                    continue;
+                }
+                const uint8_t *dst = (const uint8_t *)e.bo->_res.cpu_ptr + e.offset;
+                bool match = true;
+                for (uint32_t w = 0u; w < 4u && match; ++w) {
+                    uint64_t bits = mask[w];
+                    while (bits != 0ULL) {
+                        const uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                        bits &= (bits - 1ULL);
+                        const size_t off = (size_t)((w << 6u) | b) * (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                        if (memcmp(dst + off, src + off, NM_A740_BINDLESS_DESC_BYTES) != 0) {
+                            match = false;
+                            break;
+                        }
+                    }
+                }
+                if (match) {
+                    *bo = e.bo;
+                    *offset = e.offset;
+                    return true;
+                }
+            }
+            return false;
+        }
         void remember(NMV2TransientBO *bo, uint64_t offset, size_t length) {
-            entries[next] = {bo, offset, length};
-            next ^= 1u;
+            entries[next] = {bo, offset, length, {}, false};
+            next = (next + 1u) & 3u;
+        }
+        void rememberMasked(NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
+            entries[next] = {bo, offset, length, {mask[0], mask[1], mask[2], mask[3]}, true};
+            next = (next + 1u) & 3u;
         }
     } _fragmentDataCache, _tableCache[2];
     uint32_t _fsDirtyBufMask;
@@ -31278,11 +31314,13 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
-            // Pack small reflected tables locally. Compare the complete zero-padded
-            // image, never object identities (views and offsets may have changed).
-            alignas(64) uint8_t scratch[4096];
+            // Pack reflected tables locally (up to full 16 KiB table so textured shaders with
+            // slot 160 read-sampler still hit the cache). Compare descriptor contents, never
+            // object identities (views and offsets may have changed).
+            alignas(64) uint8_t scratch[NM_A740_BINDLESS_TABLE_BYTES];
             const bool cacheable = hasRefl && !usesArgbuf && poolBytes <= sizeof(scratch) &&
                 !nm_v2_disable_bindless_skip() && !nm_v2_desc_page_align_enabled();
+            const bool sparseCache = cacheable && !zeroInitFull;
             auto allocateTable = [&](BOOL zero) -> uint8_t * {
                 (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zero, &descPool, &descPoolOff);
                 if (!descPool || !descPool->_res.cpu_ptr) {
@@ -31293,7 +31331,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             };
             uint8_t *poolBase = cacheable ? scratch : allocateTable(zeroInitFull);
             if (!poolBase) return NO;
-            if (cacheable) memset(scratch, 0, poolBytes);
+            if (cacheable && !sparseCache) memset(scratch, 0, poolBytes);
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
             };
@@ -31579,7 +31617,35 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 }
             }
 
-            if (cacheable && !_tableCache[bindlessSlot].lookup(scratch, poolBytes, &descPool, &descPoolOff)) {
+            if (sparseCache) {
+                const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                uint64_t effMask[4] = {};
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    uint64_t m = reflSlotMask[w] | writtenSlotMask[w];
+                    const size_t baseSlot = (size_t)(w << 6u);
+                    if (baseSlot >= totalSliceSlots) {
+                        m = 0ULL;
+                    } else if (baseSlot + 64u > totalSliceSlots) {
+                        const uint32_t rem = (uint32_t)(totalSliceSlots - baseSlot);
+                        m &= (rem >= 64u) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                    }
+                    effMask[w] = m;
+                }
+                if (!_tableCache[bindlessSlot].lookupMasked(scratch, poolBytes, effMask, &descPool, &descPoolOff)) {
+                    uint8_t *dst = allocateTable(YES);
+                    if (!dst) return NO;
+                    for (uint32_t w = 0u; w < 4u; ++w) {
+                        uint64_t bits = effMask[w];
+                        while (bits != 0ULL) {
+                            const uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                            bits &= (bits - 1ULL);
+                            const size_t off = (size_t)((w << 6u) | b) * (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                            memcpy(dst + off, scratch + off, NM_A740_BINDLESS_DESC_BYTES);
+                        }
+                    }
+                    _tableCache[bindlessSlot].rememberMasked(descPool, descPoolOff, poolBytes, effMask);
+                }
+            } else if (cacheable && !_tableCache[bindlessSlot].lookup(scratch, poolBytes, &descPool, &descPoolOff)) {
                 uint8_t *dst = allocateTable(NO);
                 if (!dst) return NO;
                 memcpy(dst, scratch, poolBytes);
