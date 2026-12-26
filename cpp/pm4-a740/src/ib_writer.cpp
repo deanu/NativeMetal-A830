@@ -2034,7 +2034,12 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
-    const enum a6xx_threadsize ts = state.thread128 ? THREAD128 : THREAD64;
+    // Turnip tu6_emit_cs_config: on A830 (no double threadsize) the
+    // physical 64-lane wave is selected by SP_PS_WAVE_CNTL below. The
+    // three CS fields instead take THREAD128, even for Metal SIMD32.
+    const bool a830 = NM_PM4_GEN8 && (chip_id() == NM_ADRENO830_CHIP_ID ||
+                                      chip_id() == NM_ADRENO830_CHIP_ID_KGSL);
+    const enum a6xx_threadsize ts = (a830 || state.thread128) ? THREAD128 : THREAD64;
     enum a6xx_const_ram_mode ram_mode = CONSTLEN_128;
     if (state.constlen_vec4s > 256) {
         ram_mode = CONSTLEN_512;
