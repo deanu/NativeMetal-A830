@@ -17,9 +17,11 @@
 #define NMB_STRIP(f) ptrauth_strip((void *)(f), ptrauth_key_function_pointer)
 #define NMB_SIGN(f) ptrauth_sign_unauthenticated(NMB_STRIP(f), ptrauth_key_function_pointer, 0)
 
-// ---- Rust -> C: indirect branch stripping trampolines (used by scripts/rust-pac-rewrite.py) ----
-// D2-P0.1: Copy into AAPCS64 intra-procedure scratch register x16 (IP0) before `xpaci` so we
-// NEVER mutate callee-saved x19..x29 (or any caller-retained signed pointer register) in place!
+// ---- Rust -> C: indirect branch stripping trampolines (used by rust-pac-rewrite.py) ----
+// D2-P0.1: `blr` uses `nmb_pac_call_xN` (copy into AAPCS64 volatile scratch x16 before `xpaci`)
+// so callee-saved x19..x29 holding a signed fn pointer stay signed across calls.
+// `br` (including intra-function jump tables where x16 may hold a live register value!) uses
+// `nmb_pac_br_xN` (`xpaci xN; br xN`) so x16 and all other live registers are NEVER clobbered.
 #define NMB_CALL(n)                                                                           \
     __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x##n(void) {        \
         __asm__ volatile("mov x16, x" #n "\n\txpaci x16\n\tbr x16");                          \
@@ -28,9 +30,16 @@
     __attribute__((naked, used, visibility("default"))) void nmb_pac_call_x16(void) {         \
         __asm__ volatile("xpaci x16\n\tbr x16");                                              \
     }
+#define NMB_BR(n)                                                                             \
+    __attribute__((naked, used, visibility("default"))) void nmb_pac_br_x##n(void) {          \
+        __asm__ volatile("xpaci x" #n "\n\tbr x" #n);                                         \
+    }
 NMB_CALL(0)  NMB_CALL(1)  NMB_CALL(2)  NMB_CALL(3)  NMB_CALL(4)  NMB_CALL(5)  NMB_CALL(6)  NMB_CALL(7)  NMB_CALL(8)  NMB_CALL(9)
 NMB_CALL(10) NMB_CALL(11) NMB_CALL(12) NMB_CALL(13) NMB_CALL(14) NMB_CALL(15) NMB_CALL_X16 NMB_CALL(17) NMB_CALL(18) NMB_CALL(19)
 NMB_CALL(20) NMB_CALL(21) NMB_CALL(22) NMB_CALL(23) NMB_CALL(24) NMB_CALL(25) NMB_CALL(26) NMB_CALL(27) NMB_CALL(28) NMB_CALL(29)
+NMB_BR(0)  NMB_BR(1)  NMB_BR(2)  NMB_BR(3)  NMB_BR(4)  NMB_BR(5)  NMB_BR(6)  NMB_BR(7)  NMB_BR(8)  NMB_BR(9)
+NMB_BR(10) NMB_BR(11) NMB_BR(12) NMB_BR(13) NMB_BR(14) NMB_BR(15) NMB_BR(16) NMB_BR(17) NMB_BR(18) NMB_BR(19)
+NMB_BR(20) NMB_BR(21) NMB_BR(22) NMB_BR(23) NMB_BR(24) NMB_BR(25) NMB_BR(26) NMB_BR(27) NMB_BR(28) NMB_BR(29)
 
 // ---- Explicit helper for ObjC++ -> Rust completion / retirement callbacks (Contract 4) ----
 void *nmb_pac_sign_fn(void *fn) {
