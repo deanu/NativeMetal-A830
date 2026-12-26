@@ -223,6 +223,7 @@ typedef struct NmAirCompileRequest {
      * Supports linked stitched callees (direct or VFT) and standalone stitched entry functions. */
     const NmAirStitchGraph          *stitched_functions;
     uint32_t                         stitched_function_count;
+    uint32_t cubic_sampler_mask;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):

@@ -574,6 +574,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     if (chip_id == NM_AIR_CHIP_ADRENO_840 && nm_air_a840_imm_preamble_enabled()) {
         put_lstr(buf, "iceland-imm-preamble");
     }
+    put_u32(buf, req->cubic_sampler_mask);
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u8(buf, is_standalone_stitch ? 1u : 0u);

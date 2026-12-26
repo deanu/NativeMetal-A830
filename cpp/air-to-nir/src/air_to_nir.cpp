@@ -5122,7 +5122,7 @@ private:
                 }
             }
 
-            auto emit_sample_tex = [&](nir_texop emit_op, nir_def *emit_lod, nir_def *emit_bias,
+            auto emit_tap = [&](nir_def *uv, nir_texop emit_op, nir_def *emit_lod, nir_def *emit_bias,
                                        nir_def *emit_min_lod) -> nir_def * {
                 if ((emit_op == nir_texop_tex || emit_op == nir_texop_txb) &&
                     entry_.stage != AirStage::Fragment) {
@@ -5136,7 +5136,7 @@ private:
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr)));
                     srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(smp_ptr)));
                 }
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(uv, ccomps)));
                 if (cmp_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_comparator, cmp_val));
                 if (offset_val) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_offset, offset_val));
                 if (emit_lod) srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, emit_lod));
@@ -5168,6 +5168,58 @@ private:
                     return nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_clamped_") ? 0 : 1);
                 }
                 return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+            };
+
+            bool cubic = smp_ptr.metal_index < 32 &&
+                         (opts_.cubic_sampler_mask & (1u << smp_ptr.metal_index));
+            if (smp_ptr.kind == PtrKind::InlineSampler) {
+                const auto &si = meta_.inline_samplers.at(smp_ptr.metal_index);
+                cubic = si.min_filter == 2 && si.mag_filter == 2 && !si.unnormalized_coords;
+            }
+            auto emit_sample_tex = [&](nir_texop mode, nir_def *lod, nir_def *bias, nir_def *minimum) {
+                if (!cubic || is_grad || !dfp || dim != GLSL_SAMPLER_DIM_2D || is_array ||
+                    !starts_with(name, "air.sample_texture_") || cmp_val)
+                    return emit_tap(coord, mode, lod, bias, minimum);
+
+                // Normalized, single-level Catmull-Rom. Sample exact centers so
+                // the descriptor still handles border, clamp and repeat.
+                auto *b = &b_;
+                auto *size = nir_tex_instr_create(b->shader, opts_.bindless ? 2 : 1);
+                size->op = nir_texop_txs;
+                size->sampler_dim = dim;
+                size->dest_type = nir_type_uint32;
+                size->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+                if (opts_.bindless)
+                    size->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(stex_ptr));
+                else
+                    size->texture_index = stex_ptr.metal_index;
+                nir_def_init(&size->instr, &size->def, 2, 32);
+                nir_builder_instr_insert(b, &size->instr);
+                auto *extent = nir_u2f32(b, &size->def);
+                auto *pos = nir_fadd_imm(b, nir_fmul(b, resize_vec(coord, 2), extent), -0.5);
+                auto *base = nir_ffloor(b, pos);
+                auto *f = nir_ffract(b, pos);
+                auto *g = nir_fsub(b, nir_imm_float(b, 1), f);
+                auto outer = [&](nir_def *x, nir_def *y) {
+                    return nir_fmul_imm(b, nir_fmul(b, x, nir_fmul(b, y, y)), -0.5);
+                };
+                auto inner = [&](nir_def *x) {
+                    return nir_fadd_imm(b, nir_fmul(b, nir_fmul(b, x, x),
+                        nir_fadd_imm(b, nir_fmul_imm(b, x, 1.5), -2.5)), 1);
+                };
+                nir_def *w[] = {outer(f,g), inner(f), inner(g), outer(g,f)};
+                nir_def *sum = nullptr;
+                for (int y = 0; y < 4; ++y) {
+                    for (int x = 0; x < 4; ++x) {
+                        auto *center = nir_fadd(b, base, nir_imm_vec2(b, x - 0.5, y - 0.5));
+                        auto *tap = emit_tap(nir_fdiv(b, center, extent), nir_texop_txl,
+                                             nir_imm_float(b, 0), nullptr, nullptr);
+                        auto *weight = nir_fmul(b, nir_channel(b, w[x], 0), nir_channel(b, w[y], 1));
+                        auto *term = nir_fmul(b, nir_f2f32(b, tap), weight);
+                        sum = sum ? nir_fadd(b, sum, term) : term;
+                    }
+                }
+                return nir_f2fN(b, sum, dbs);
             };
 
             nir_def *color_res = nullptr;

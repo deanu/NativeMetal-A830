@@ -47,6 +47,7 @@ struct LoweringOptions {
     bool allow_fp16 = true;
     bool bindless = true;
     bool fs_desc_set_1 = false;
+    uint32_t cubic_sampler_mask = 0;
     bool single_sample = false;
     bool cs_mip_views = false;
     bool tier2_argbuf = false;

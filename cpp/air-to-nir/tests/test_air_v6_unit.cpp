@@ -450,6 +450,10 @@ bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
         std::fprintf(stderr, "[FAIL] B1-P0.4 tex3way_phi_fs: st=%d err=%s\n", res.status, res.error_detail.c_str());
         return false;
     }
+    opts.cubic_sampler_mask = 1;
+    auto spline = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (spline.status != NM_AIR_OK || spline.nir_text.find("ffloor") == std::string::npos ||
+        spline.nir_text.size() <= res.nir_text.size()) return false;
     // Both tex0 and tex1 must be sampled inside guarded CF (not collapsed to unconditional sam or dead-dropped!)
     const bool has_if = (res.nir_text.find("if ") != std::string::npos);
     const bool has_tex = (res.nir_text.find("tex ") != std::string::npos);
@@ -1217,6 +1221,10 @@ bool test_v8_sample_lod_bias_and_inline_smp_dedup(struct ir3_compiler *ir3) {
                      res.status, res.meta.inline_samplers.size(), res.error_detail.c_str(), res.disasm_text.c_str());
         return false;
     }
+    mb.mod.constants[mb.mod.values[cw0].index].int_val |= (2ull << 9) | (2ull << 11);
+    auto spline = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (spline.status != NM_AIR_OK || spline.nir_text.find("ffloor") == std::string::npos)
+        return false;
     std::printf("[PASS] v8 BUG #1+#5: level()->saml + bias()->samb + cross-module inline samplers allocated distinct slots 176 & 177\n");
     return true;
 }
@@ -5338,9 +5346,13 @@ static bool test_sample_levels(ir3_compiler *ir3, const char *name, bool fragmen
     if (malformed) return r.status == NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
     const auto &n = r.nir_text;
     auto has = [&](const char *s) { return n.find(s) != std::string::npos; };
+    const auto &isa = r.disasm_text;
+    const bool gradient = isa.find("samgq") != std::string::npos ||
+        (isa.find("samgp0") != std::string::npos && isa.find("samgp1") != std::string::npos &&
+         isa.find("samgp2") != std::string::npos && isa.find("samgp3") != std::string::npos);
     bool valid = fragment ? has("txb") && has("min_lod") && (r.reflection.flags & NM_AIR_REFL_NEED_PIXLOD)
                           : has("txd") && has("ddx") && has("ddy") &&
-                            has("3dc00000") && has("3d400000") && r.disasm_text.find("samgq") != std::string::npos;
+                            has("3dc00000") && has("3d400000") && gradient;
     if (r.status != NM_AIR_OK || !valid) {
         std::fprintf(stderr, "[FAIL] %s flags=%x %s\n%s\n%s\n", name, r.reflection.flags,
                      r.error_detail.c_str(), n.c_str(), r.disasm_text.c_str());
