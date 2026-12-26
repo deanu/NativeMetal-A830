@@ -482,8 +482,8 @@ public:
     AirToNirLowerer(struct ir3_compiler *compiler,
                     const AirModule &mod,
                     const AirEntryPointMeta &entry,
-                    const LoweringOptions &opts)
-        : compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
+                    const LoweringOptions &opts, bool simd32)
+        : simd32_(simd32), compiler_(compiler), cur_mod_(&mod), entry_(entry), opts_(opts),
           cur_func_constants_(&opts.func_constants) {}
 
     NirBuildOutput run() {
@@ -623,6 +623,7 @@ public:
     }
 
 private:
+    const bool simd32_;
     struct ir3_compiler *compiler_;
     const AirModule *cur_mod_;
     const AirEntryPointMeta &entry_;
@@ -1301,6 +1302,65 @@ private:
         return nullptr;
     }
 
+    // DP base_group holds the exact dispatchThreads grid, or zero for
+    // dispatchThreadgroups. Only the edge groups have a smaller extent.
+    nir_def *local_extent() {
+        nir_def *full = nir_load_workgroup_size(&b_);
+        nir_def *grid = nir_load_base_workgroup_id(&b_, 32);
+        nir_def *origin = nir_imul(&b_, nir_load_workgroup_id(&b_), full);
+        return nir_bcsel(&b_, nir_ieq_imm(&b_, grid, 0), full,
+                         nir_umin(&b_, full, nir_isub(&b_, grid, origin)));
+    }
+
+    nir_def *local_index() {
+        // A tail in X changes the row stride, even for full rows in Y.
+        nir_def *s = local_extent();
+        nir_def *id = nir_load_local_invocation_id(&b_);
+        nir_def *row = nir_iadd(&b_, nir_channel(&b_, id, 1),
+            nir_imul(&b_, nir_channel(&b_, id, 2), nir_channel(&b_, s, 1)));
+        return nir_iadd(&b_, nir_channel(&b_, id, 0), nir_imul(&b_, row, nir_channel(&b_, s, 0)));
+    }
+
+    nir_def *simd_count(bool dispatch) {
+        nir_def *s = dispatch ? nir_load_workgroup_size(&b_) : local_extent();
+        nir_def *xy = nir_imul(&b_, nir_channel(&b_, s, 0), nir_channel(&b_, s, 1));
+        nir_def *n = nir_imul(&b_, xy, nir_channel(&b_, s, 2));
+        return nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 31), 5);
+    }
+
+    nir_def *wave_lane() {
+        if (simd32_ && entry_.stage == AirStage::Compute)
+            return nir_iand_imm(&b_, local_index(), 63);
+        return nir_load_subgroup_invocation(&b_);
+    }
+
+    nir_def *simd_lane() {
+        nir_def *id = wave_lane();
+        return simd32_ ? nir_iand_imm(&b_, id, 31) : id;
+    }
+
+    nir_def *simd_width() {
+        return simd32_ ? nir_imm_int(&b_, 32) : nir_load_subgroup_size(&b_);
+    }
+
+    nir_def *physical_lane(nir_def *lane) {
+        if (!simd32_) return lane;
+        nir_def *base = nir_iand_imm(&b_, wave_lane(), 32);
+        return nir_ior(&b_, base, nir_iand_imm(&b_, lane, 31));
+    }
+
+    nir_def *simd_mask(nir_def *predicate) {
+        nir_def *words = _nir_build_ballot(&b_, 2, 32, predicate);
+        return nir_bcsel(&b_, nir_ult_imm(&b_, wave_lane(), 32),
+                         nir_channel(&b_, words, 0), nir_channel(&b_, words, 1));
+    }
+
+    nir_def *first_member(nir_def *value) {
+        if (!simd32_) return _nir_build_read_first_invocation(&b_, value);
+        nir_def *lane = nir_find_lsb(&b_, simd_mask(nir_imm_true(&b_)));
+        return _nir_build_shuffle(&b_, value, physical_lane(lane));
+    }
+
     nir_def *make_tex_bindless_handle(const PointerRef &p) {
         if (p.kind == PtrKind::GlobalAddr) {
             return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
@@ -1854,6 +1914,9 @@ private:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
                 break;
             case AirArgKind::ThreadsPerThreadgroup:
+                av.ssa = cast_sysval_to_type(simd32_ ? local_extent() : nir_load_workgroup_size(&b_), tid);
+                break;
+            case AirArgKind::DispatchThreadsPerThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_size(&b_), tid);
                 break;
             case AirArgKind::ThreadgroupsPerGrid:
@@ -1864,19 +1927,24 @@ private:
                 break;
             case AirArgKind::ThreadIndexInSimdgroup:
                 meta_.uses_subgroups = true;
-                av.ssa = cast_sysval_to_type(nir_load_subgroup_invocation(&b_), tid);
+                av.ssa = cast_sysval_to_type(simd_lane(), tid);
                 break;
             case AirArgKind::SimdgroupIndexInThreadgroup:
                 meta_.uses_subgroups = true;
-                av.ssa = cast_sysval_to_type(nir_load_subgroup_id(&b_), tid);
+                av.ssa = cast_sysval_to_type(simd32_
+                    ? nir_ushr_imm(&b_, local_index(), 5)
+                    : nir_load_subgroup_id(&b_), tid);
                 break;
             case AirArgKind::ThreadsPerSimdgroup:
                 meta_.uses_subgroups = true;
-                av.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), tid);
+                av.ssa = cast_sysval_to_type(simd_width(), tid);
                 break;
+            case AirArgKind::DispatchSimdgroupsPerThreadgroup:
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
-                av.ssa = cast_sysval_to_type(nir_load_num_subgroups(&b_), tid);
+                av.ssa = cast_sysval_to_type(simd32_
+                    ? simd_count(arg.kind == AirArgKind::DispatchSimdgroupsPerThreadgroup)
+                    : nir_load_num_subgroups(&b_), tid);
                 break;
             case AirArgKind::ThreadIndexInQuadgroup:
                 meta_.uses_subgroups = true;
@@ -6081,7 +6149,7 @@ private:
             else if (contains(op, "_xor."))     rop = nir_op_ixor;
             struct _nir_reduce_indices ridx{};
             ridx.reduction_op = static_cast<unsigned>(rop);
-            ridx.cluster_size = is_quad ? 4u : 0u;
+            ridx.cluster_size = is_quad ? 4u : (simd32_ ? 32u : 0u);
             out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_reduce(&b_, c, ridx); });
             return true;
         }
@@ -6097,22 +6165,34 @@ private:
             const bool is_fp = contains(op, "f32") || contains(op, "f16");
             const nir_op rop = is_prod ? (is_fp ? nir_op_fmul : nir_op_imul)
                                        : (is_fp ? nir_op_fadd : nir_op_iadd);
-            if (is_inc) {
-                struct _nir_inclusive_scan_indices sidx{};
-                sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_inclusive_scan(&b_, c, sidx); });
-            } else {
-                struct _nir_exclusive_scan_indices sidx{};
-                sidx.reduction_op = static_cast<unsigned>(rop);
-                out.ssa = apply_per_comp(v, [&](nir_def *c) { return _nir_build_exclusive_scan(&b_, c, sidx); });
-            }
+            // IR3 has clustered reductions but no clustered prefix scan.
+            // Restrict the execution mask for each scan, including partial waves.
+            auto scan = [&](nir_def *c) {
+                if (is_inc) {
+                    struct _nir_inclusive_scan_indices idx{};
+                    idx.reduction_op = static_cast<unsigned>(rop);
+                    return _nir_build_inclusive_scan(&b_, c, idx);
+                }
+                struct _nir_exclusive_scan_indices idx{};
+                idx.reduction_op = static_cast<unsigned>(rop);
+                return _nir_build_exclusive_scan(&b_, c, idx);
+            };
+            out.ssa = apply_per_comp(v, [&](nir_def *c) {
+                if (!simd32_) return scan(c);
+                auto *half = nir_push_if(&b_, nir_ult_imm(&b_, wave_lane(), 32));
+                nir_def *lo = scan(c);
+                nir_push_else(&b_, half);
+                nir_def *hi = scan(c);
+                nir_pop_if(&b_, half);
+                return nir_if_phi(&b_, lo, hi);
+            });
             return true;
         }
         // 3. Subgroup shuffles & broadcasts
         if (starts_with(op, "air.simd_shuffle.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, lane); });
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, physical_lane(lane)); });
             return true;
         }
         if (starts_with(op, "air.simd_shuffle_down.") && a0() && a1()) {
@@ -6133,39 +6213,56 @@ private:
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle_xor(&b_, c, mask); });
             return true;
         }
+        if ((starts_with(op, "air.simd_shuffle_and_fill_down.") ||
+             starts_with(op, "air.simd_shuffle_and_fill_up.")) && a0() && a1() && a2()) {
+            meta_.uses_subgroups = true;
+            const bool down = starts_with(op, "air.simd_shuffle_and_fill_down.");
+            nir_def *delta = as_u32(a2());
+            nir_def *pos = down ? nir_iadd(&b_, simd_lane(), delta) : nir_isub(&b_, simd_lane(), delta);
+            nir_def *width = simd_width();
+            nir_def *target = physical_lane(nir_iand(&b_, pos, nir_iadd_imm(&b_, width, -1)));
+            auto read = [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); };
+            // Both shuffles must see the same active lanes, before choosing the fill.
+            out.ssa = nir_bcsel(&b_, nir_ult(&b_, pos, width),
+                                apply_per_comp(a0(), read), apply_per_comp(a1(), read));
+            return true;
+        }
         if ((starts_with(op, "air.simd_shuffle_rotate_down.") || starts_with(op, "air.simd_shuffle_rotate_up.")) &&
             a0() && a1()) {
             meta_.uses_subgroups = true;
             const bool is_down = starts_with(op, "air.simd_shuffle_rotate_down.");
-            nir_def *inv = nir_load_subgroup_invocation(&b_);
-            nir_def *sz_m1 = nir_iadd_imm(&b_, nir_load_subgroup_size(&b_), -1);
+            nir_def *inv = simd_lane();
+            nir_def *sz_m1 = nir_iadd_imm(&b_, simd_width(), -1);
             nir_def *d = as_u32(a1());
             nir_def *target = nir_iand(&b_, is_down ? nir_iadd(&b_, inv, d) : nir_isub(&b_, inv, d), sz_m1);
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); });
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, physical_lane(target)); });
             return true;
         }
         if (starts_with(op, "air.simd_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
             nir_def *lane = as_u32(a1());
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_invocation(&b_, c, lane); });
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
+                return simd32_ ? _nir_build_shuffle(&b_, c, physical_lane(lane))
+                               : _nir_build_read_invocation(&b_, c, lane);
+            });
             return true;
         }
         if (starts_with(op, "air.simd_broadcast_first.") && a0()) {
             meta_.uses_subgroups = true;
-            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_read_first_invocation(&b_, c); });
+            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return first_member(c); });
             return true;
         }
         // 4. Subgroup votes, ballot, active_threads_mask, elect
         if (op == "air.simd_all" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_all(&b_, 1, cond);
+            out.ssa = simd32_ ? nir_ieq_imm(&b_, simd_mask(nir_inot(&b_, cond)), 0) : _nir_build_vote_all(&b_, 1, cond);
             return true;
         }
         if (op == "air.simd_any" && a0()) {
             meta_.uses_subgroups = true;
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_vote_any(&b_, 1, cond);
+            out.ssa = simd32_ ? nir_ine_imm(&b_, simd_mask(cond), 0) : _nir_build_vote_any(&b_, 1, cond);
             return true;
         }
         if (starts_with(op, "air.simd_ballot") && a0()) {
@@ -6173,19 +6270,22 @@ private:
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             nir_def *cond = (a0()->bit_size == 1) ? a0() : nir_ine_imm(&b_, a0(), 0);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, cond);
+            out.ssa = simd32_ ? nir_u2uN(&b_, simd_mask(cond), dbs)
+                              : _nir_build_ballot(&b_, 1, dbs, cond);
             return true;
         }
         if (starts_with(op, "air.simd_active_threads_mask")) {
             meta_.uses_subgroups = true;
             uint32_t dnc = 1, dbs = 64; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
-            out.ssa = _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
+            out.ssa = simd32_ ? nir_u2uN(&b_, simd_mask(nir_imm_true(&b_)), dbs)
+                              : _nir_build_ballot(&b_, 1, dbs, nir_imm_true(&b_));
             return true;
         }
         if (op == "air.simd_is_first") {
             meta_.uses_subgroups = true;
-            out.ssa = _nir_build_elect(&b_, 1);
+            out.ssa = simd32_ ? nir_ieq(&b_, simd_lane(), nir_find_lsb(&b_, simd_mask(nir_imm_true(&b_))))
+                              : _nir_build_elect(&b_, 1);
             return true;
         }
         if (op == "air.simd_is_helper_thread") {
@@ -6205,11 +6305,13 @@ private:
             for (unsigned ci = 0; ci < nc; ++ci) {
                 nir_def *c = nir_channel(&b_, v, ci);
                 if (c->bit_size == 1) c = nir_b2i32(&b_, c);
-                nir_def *first = _nir_build_read_first_invocation(&b_, c);
+                nir_def *first = first_member(c);
                 nir_def *eq = nir_ieq(&b_, c, first);
                 all_eq = all_eq ? nir_iand(&b_, all_eq, eq) : eq;
             }
-            nir_def *voted = _nir_build_vote_all(&b_, 1, all_eq ? all_eq : nir_imm_true(&b_));
+            if (!all_eq) all_eq = nir_imm_true(&b_);
+            nir_def *voted = simd32_ ? nir_ieq_imm(&b_, simd_mask(nir_inot(&b_, all_eq)), 0)
+                                     : _nir_build_vote_all(&b_, 1, all_eq);
             uint32_t dnc = 1, dbs = 1; bool dfp = false;
             get_vec_info(inst.type_id, dnc, dbs, dfp);
             out.ssa = (dbs == 1) ? voted : nir_b2iN(&b_, voted, dbs);
@@ -6217,7 +6319,7 @@ private:
         }
         if (starts_with(op, "air.get_simdgroup_size")) {
             meta_.uses_subgroups = true;
-            out.ssa = cast_sysval_to_type(nir_load_subgroup_size(&b_), inst.type_id);
+            out.ssa = cast_sysval_to_type(simd_width(), inst.type_id);
             return true;
         }
         // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
@@ -11399,8 +11501,8 @@ private:
 NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
-                                const LoweringOptions &opts) {
-    AirToNirLowerer lowerer(compiler, mod, entry, opts);
+                                const LoweringOptions &opts, bool simd32) {
+    AirToNirLowerer lowerer(compiler, mod, entry, opts, simd32);
     return lowerer.run();
 }
 

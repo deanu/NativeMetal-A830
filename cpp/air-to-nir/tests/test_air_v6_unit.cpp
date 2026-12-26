@@ -5116,6 +5116,149 @@ static bool test_quad_integer_builtins(ir3_compiler *ir3) {
     return false;
 }
 
+// Run conformance regressions on the actual Gen8 compiler, separately from
+// the older A740 fixtures. Preserve both the NIR and final ISA in failures.
+static bool test_fill_shuffle(ir3_compiler *ir3, bool half) {
+    ModBuilder m;
+    const auto tv = m.t_void(), scalar = half ? m.t_half() : m.t_float();
+    const auto p = m.t_ptr(scalar, 1), u16 = m.t_int(16);
+    const auto shift = m.add_const_int(u16, 3);
+    const auto sig = m.t_fn(scalar, {scalar, scalar, u16});
+    const auto down = m.add_func(half ? "air.simd_shuffle_and_fill_down.f16" :
+                                      "air.simd_shuffle_and_fill_down.f32", sig, true);
+    const auto up = m.add_func(half ? "air.simd_shuffle_and_fill_up.f16" :
+                                    "air.simd_shuffle_and_fill_up.f32", sig, true);
+    const auto f = m.add_func("fill_cs", m.t_fn(tv, {p,p}), false);
+    m.begin_func_body(f, 1);
+    const auto &args = m.mod.functions[f].arg_value_ids;
+    AirInst load{};
+    load.kind = InstKind::Load;
+    load.type_id = scalar;
+    load.operands = {args[0]};
+    const auto x = m.emit(f, 0, load);
+    load.operands = {args[1]};
+    const auto y = m.emit(f, 0, load);
+    AirInst c{};
+    c.kind = InstKind::Call;
+    c.type_id = scalar;
+    c.callee_val_id = m.mod.functions[down].value_id;
+    c.operands = {x,y,shift};
+    const auto d = m.emit(f, 0, c);
+    c.callee_val_id = m.mod.functions[up].value_id;
+    c.operands = {d,x,shift};
+    AirInst st{};
+    st.kind = InstKind::Store;
+    st.type_id = tv;
+    st.operands = {args[0], m.emit(f, 0, c)};
+    m.emit(f, 0, st, false);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = m.mod.functions[f].value_id;
+    ep.func_name = "fill_cs";
+    ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1)};
+    LoweringOptions opts{};
+    opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    if (r.status == NM_AIR_OK && r.disasm_text.find("shfl") != std::string::npos) return true;
+    std::fprintf(stderr, "[FAIL] fill_shuffle half=%d %s\n%s\n", half, r.error_detail.c_str(), r.disasm_text.c_str());
+    return false;
+}
+
+static bool test_simd32(ir3_compiler *ir3, bool fragment) {
+    ModBuilder m;
+    const auto tv = m.t_void(), u = m.t_int(32), wide = m.t_int(64), p = m.t_ptr(u, 1);
+    const auto delta = m.add_const_int(u, 3);
+    auto decl = [&](const char *name, uint32_t result, std::vector<uint32_t> args) {
+        return m.add_func(name, m.t_fn(result, args), true);
+    };
+    auto sum = decl("air.simd_sum.u.i32", u, {u});
+    auto scan = decl("air.simd_prefix_exclusive_sum.u.i32", u, {u});
+    auto down = decl("air.simd_shuffle_and_fill_down.i32", u, {u,u,u});
+    auto up = decl("air.simd_shuffle_and_fill_up.i32", u, {u,u,u});
+    auto active = decl("air.simd_active_threads_mask", wide, {});
+    auto first = decl("air.simd_broadcast_first.i32", u, {u});
+    auto ballot = decl("air.simd_ballot", wide, {u});
+    auto fn = fragment ? m.t_fn(u, {u,u}) : m.t_fn(tv, {u,u,p,u,u,u});
+    auto f = m.add_func("metal_simd32", fn, false);
+    m.begin_func_body(f, 1);
+    const auto &args = m.mod.functions[f].arg_value_ids;
+    auto call = [&](unsigned callee, unsigned type, std::vector<uint32_t> inputs) {
+        AirInst c{};
+        c.kind = InstKind::Call;
+        c.type_id = type;
+        c.callee_val_id = m.mod.functions[callee].value_id;
+        c.operands = inputs;
+        return m.emit(f, 0, c);
+    };
+    auto add = [&](unsigned x, unsigned y) {
+        AirInst inst{};
+        inst.kind = InstKind::BinOp;
+        inst.type_id = u;
+        inst.operands = {x,y};
+        return m.emit(f, 0, inst);
+    };
+    AirInst trunc{};
+    trunc.kind = InstKind::Cast;
+    trunc.type_id = u;
+    trunc.opcode = 0;
+    trunc.operands = {fragment ? call(active, wide, {}) : call(ballot, wide, {args[0]})};
+    auto bits = m.emit(f, 0, trunc);
+    auto v = add(call(sum, u, {args[0]}), args[1]);
+    v = add(v, call(first, u, {bits}));
+    AirEntryPointMeta ep{};
+    ep.stage = fragment ? AirStage::Fragment : AirStage::Compute;
+    ep.func_val_id = m.mod.functions[f].value_id;
+    ep.func_name = "metal_simd32";
+    ep.inputs = {make_sys_arg(0, AirArgKind::ThreadIndexInSimdgroup),
+                 make_sys_arg(1, AirArgKind::ThreadsPerSimdgroup)};
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = fragment ? u : tv;
+    if (fragment) {
+        AirOutputMeta color{};
+        color.kind = AirOutputKind::RenderTarget;
+        ep.outputs = {color};
+        ret.operands = {v};
+    } else {
+        ep.inputs.push_back(make_buf_arg(2, 0, 1));
+        ep.inputs.push_back(make_sys_arg(3, AirArgKind::SimdgroupIndexInThreadgroup));
+        ep.inputs.push_back(make_sys_arg(4, AirArgKind::SimdgroupsPerThreadgroup));
+        ep.inputs.push_back(make_sys_arg(5, AirArgKind::DispatchSimdgroupsPerThreadgroup));
+        v = call(scan, u, {add(v, args[3])});
+        v = call(down, u, {v, args[4], delta});
+        v = call(up, u, {v, args[5], delta});
+        AirInst store{};
+        store.kind = InstKind::Store;
+        store.type_id = tv;
+        store.operands = {args[2], v};
+        m.emit(f, 0, store, false);
+    }
+    m.emit(f, 0, ret, false);
+    LoweringOptions opts{};
+    opts.capture_nir = opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    const auto flags = r.reflection.flags;
+    if (std::getenv("NM_TEST_DUMP_SIMD32"))
+        std::printf("%s\n%s\n", r.nir_text.c_str(), r.disasm_text.c_str());
+    if (r.status != NM_AIR_OK || r.ir3_bytes.empty() || r.reflection.subgroup_size != 32 ||
+        (flags & NM_AIR_REFL_DOUBLE_THREADSIZE) || !(flags & NM_AIR_REFL_USES_SUBGROUPS) ||
+        (!fragment && !(flags & NM_AIR_REFL_CS_FORCE_LINEAR)) ||
+        r.nir_text.find("cluster_size=32") == std::string::npos ||
+        r.nir_text.find("ballot") == std::string::npos ||
+        r.disasm_text.find("shfl") == std::string::npos ||
+        (!fragment && r.nir_text.find("exclusive_scan") == r.nir_text.rfind("exclusive_scan"))) {
+        std::fprintf(stderr, "[FAIL] SIMD32 fs=%d flags=%x %s\n%s\n%s\n", fragment, flags,
+                     r.error_detail.c_str(), r.nir_text.c_str(), r.disasm_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] M13 SIMD32 %s flags=%x IR3=%zu\n", fragment ? "FS" : "CS", flags, r.ir3_bytes.size());
+    return true;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5138,6 +5281,20 @@ int main() {
     glsl_type_singleton_init_or_ref();
 
     int failures = 0;
+    fd_dev_id gen8_id{};
+    gen8_id.chip_id = NM_AIR_CHIP_ADRENO_830;
+    auto *gen8_info = fd_dev_info_raw(&gen8_id);
+    if (!gen8_info || gen8_info->threadsize_base != 64) return 1;
+    auto gen8_opts = opts;
+    gen8_opts.storage_16bit = gen8_info->props.storage_16bit;
+    gen8_opts.push_ubo_with_preamble = false;
+    auto *gen8 = ir3_compiler_create(nullptr, &gen8_id, gen8_info, &gen8_opts);
+    if (!gen8) return 1;
+    if (!test_fill_shuffle(gen8, false)) ++failures;
+    if (!test_fill_shuffle(gen8, true)) ++failures;
+    if (!test_simd32(gen8, false)) ++failures;
+    if (!test_simd32(gen8, true)) ++failures;
+    ir3_compiler_destroy(gen8);
     if (!test_quad_integer_builtins(ir3)) ++failures;
     if (!test_ptr_expected_cmpxchg(ir3)) ++failures;
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
