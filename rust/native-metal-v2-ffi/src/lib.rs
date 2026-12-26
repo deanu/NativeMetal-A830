@@ -2891,6 +2891,14 @@ fn resource_create_view_impl(
         flags: 0,
     };
     let view_align = 1u32 << view_va.trailing_zeros().min(12);
+    let mut view_visibility = parent_desc.visibility;
+    if view_layout == ImageLayout::Ubwc4 as u16
+        && parent_kind == ResourceKind::ExternalIoSurface as u16
+    {
+        view_visibility.capability_flags |=
+            native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND
+                | native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE;
+    }
     let view_desc = NmResourceDescriptor {
         token: view_tok,
         gpu_addr: NmGpuAddress {
@@ -2900,7 +2908,7 @@ fn resource_create_view_impl(
             align_bytes: view_align,
             flags: 0,
         },
-        visibility: parent_desc.visibility,
+        visibility: view_visibility,
         layout: view_layout,
         pixel_format,
         width,

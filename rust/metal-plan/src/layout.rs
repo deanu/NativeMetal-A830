@@ -1209,13 +1209,20 @@ pub fn decide_render_mode(
 
 /// Checks whether UBWC 4.0 layout is valid AND approved by the platform backend.
 pub fn ubwc_eligible(desc: &NmResourceDescriptor, allow_ubwc_flag: bool) -> bool {
-    if !allow_ubwc_flag {
+    let is_approved_external_ubwc =
+        (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+            && (desc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE) != 0
+            && (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) != 0
+            && desc.layout == ImageLayout::Ubwc4 as u16;
+    if !allow_ubwc_flag && !is_approved_external_ubwc {
         return false;
     }
     if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0 {
         return false;
     }
-    if (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+    if (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+        && !is_approved_external_ubwc
+    {
         return false;
     }
     if desc.width < ADRENO740_UBWC_MIN_WIDTH {
