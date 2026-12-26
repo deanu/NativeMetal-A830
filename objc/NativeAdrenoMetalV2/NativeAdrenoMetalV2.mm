@@ -10102,6 +10102,7 @@ struct NMV2ArgBufTable {
 @end
 
 #include "PipelineKey.h"
+#include "DescriptorPair.h"
 
 struct NMV2XRMasks {
     uint64_t packed = 0, words = 0, srgb = 0;
@@ -10195,6 +10196,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
 @public
     MTLRenderPipelineDescriptor *_xrDescriptor;
     NMV2XRMasks _xrInputs;
+    uint32_t _xrOutputs;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NMV2Function *_vertexFunction;
@@ -11028,6 +11030,8 @@ struct NMV2RenderSlotTable {
     uint64_t _cbDescLocalCur;
     uint64_t _cbDescLocalEnd;
     uint32_t _cbDescLocalRefills;
+    NMV2DescriptorPair _largeDesc;
+    __unsafe_unretained NMV2TransientBO *_largeDescChunk;
     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
     NSCondition *_waitCond;
     dispatch_queue_t _resolvedCallbackQueue;
@@ -11241,6 +11245,7 @@ struct NMV2SingleSampleResolveCopy {
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
     NMV2RenderPipelineState *_requestedPipeline;
+    uint64_t _xrFragmentSlots;
     NMV2DepthStencilState *_depthStencil;
     // All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` avoids 476 ARC store/release
@@ -22369,6 +22374,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
     if (!st || !st->_dev) return NO;
+    const bool large = !nm_v2_desc_page_align_enabled() && sliceBytes > 4096 &&
+                       sliceBytes <= NM_A740_BINDLESS_TABLE_BYTES;
     size_t reqBytes = sliceBytes;
     if (!nm_v2_desc_page_align_enabled() && sliceBytes <= 4096u) {
         os_unfair_lock_lock(&cb->_cbArenaLocalLock);
@@ -22377,6 +22384,21 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         const size_t targetBlock = (refills == 0u) ? 4096u : 16384u;
         if (targetBlock <= maxChunkBytes && targetBlock > reqBytes) {
             reqBytes = targetBlock;
+        }
+    } else if (large) {
+        os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+        reqBytes = cb->_largeDesc.request(sliceBytes, maxChunkBytes);
+        if (!reqBytes) {
+            fastChunk = cb->_largeDescChunk;
+            fastOff = cb->_largeDesc.offset;
+            cb->_descArenaOffset += sliceBytes;
+        }
+        os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
+        if (!reqBytes) {
+            if (zeroInit) memset((uint8_t *)fastChunk->_res.cpu_ptr + fastOff, 0, poolBytes);
+            if (outChunk) *outChunk = fastChunk;
+            if (outOffset) *outOffset = fastOff;
+            return YES;
         }
     }
     uint64_t off = 0ULL;
@@ -22398,10 +22420,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         os_unfair_lock_lock(&cb->_cbArenaLocalLock);
         cb->_descArenaOffset += (uint64_t)sliceBytes;
         if (reqBytes > sliceBytes && !cb->_committedFlag && !cb->_finished) {
-            cb->_cbDescLocalChunk = chunk;
-            cb->_cbDescLocalCur = off + (uint64_t)sliceBytes;
-            cb->_cbDescLocalEnd = off + (uint64_t)reqBytes;
-            cb->_cbDescLocalRefills += 1u;
+            if (large) {
+                cb->_largeDescChunk = chunk;
+                cb->_largeDesc.offset = off + sliceBytes;
+                cb->_largeDesc.available = sliceBytes;
+            } else {
+                cb->_cbDescLocalChunk = chunk;
+                cb->_cbDescLocalCur = off + (uint64_t)sliceBytes;
+                cb->_cbDescLocalEnd = off + (uint64_t)reqBytes;
+                cb->_cbDescLocalRefills += 1u;
+            }
         }
         os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
     }
@@ -22849,6 +22877,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDataLocalChunk = nil;
         _cbDataLocalCur = 0ULL;
         _cbDataLocalEnd = 0ULL;
+        _largeDesc = {};
+        _largeDescChunk = nil;
         _cbDescLocalChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
@@ -23000,6 +23030,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _cbDataLocalChunk = nil;
         _cbDataLocalCur = 0ULL;
         _cbDataLocalEnd = 0ULL;
+        _largeDesc = {};
+        _largeDescChunk = nil;
         _cbDescLocalChunk = nil;
         _cbDescLocalCur = 0ULL;
         _cbDescLocalEnd = 0ULL;
@@ -30776,6 +30808,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     if (!texture) {
         if (!_slots->fragmentTextures[index]) return;
         _slots->fragmentTextures[index] = nil;
+        if (index < 64) _xrFragmentSlots &= ~(1ULL << index);
         if (index < 64u) _fsTexMaskLo &= ~(1ULL << index);
         else _fsTexMaskHi &= ~(1ULL << (index - 64u));
         _fsBindlessDirty = YES;
@@ -30789,6 +30822,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     }
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
+    if (index < 64) {
+        const uint64_t bit = 1ULL << index;
+        if (nm_v2_is_xr10_format(t->_nmPixelFormat)) _xrFragmentSlots |= bit;
+        else _xrFragmentSlots &= ~bit;
+    }
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
     else _fsTexMaskHi |= (1ULL << (index - 64u));
     nm_v2_cb_retain_fast(_cmdBuf, t);
@@ -30899,9 +30937,10 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         return NO;
     }
 
-    if (_requestedPipeline && (_fsBindlessDirty || _pipelineStateDirty)) {
+    if (_requestedPipeline && (_fsBindlessDirty || _pipelineStateDirty) &&
+        (_xrFragmentSlots || _requestedPipeline->_xrOutputs || _pipeline != _requestedPipeline)) {
         NMV2XRMasks inputs{};
-        for (uint64_t m = _fsTexMaskLo; m; m &= m - 1) {
+        for (uint64_t m = _xrFragmentSlots; m; m &= m - 1) {
             const unsigned i = __builtin_ctzll(m);
             if (auto tex = _slots->fragmentTextures[i]) inputs.add(tex->_nmPixelFormat, i);
         }
@@ -32725,6 +32764,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     _vsTexMaskLo = 0ULL;
     _vsTexMaskHi = 0ULL;
     _fsTexMaskLo = 0ULL;
+    _xrFragmentSlots = 0;
+    _requestedPipeline = nil;
     _fsTexMaskHi = 0ULL;
     _vsSampMask = 0u;
     _fsSampMask = 0u;
@@ -40144,6 +40185,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
     pso->_xrDescriptor = [descriptor copy];
     pso->_xrInputs = inputs;
+#if NM_V2_HAS_AIR_COMPILER
+    pso->_xrOutputs = (uint32_t)(outputs.packed | outputs.words);
+#endif
     pso->_device = (id<MTLDevice>)self;
     pso->_backendBox = st->_backendBox;
     pso->_vertexFunction = vsFn;
