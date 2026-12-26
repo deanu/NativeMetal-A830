@@ -2730,8 +2730,28 @@ fn resource_create_view_impl(
                 1,
             )
             .is_some_and(|p| p.pixel_pitch == stride_bytes && view_size_bytes >= u64::from(p.layer_size));
+        let tiled63_mip_ok = parent_desc.layout == ImageLayout::Tiled6_3 as u16
+            && parent_samples == 1
+            && parent_desc.pixel_format == pixel_format
+            && (byte_offset & 63) == 0
+            && view_size_bytes > 0
+            && width > 0
+            && width <= parent_desc.width
+            && height > 0
+            && height <= parent_desc.height
+            && (width < parent_desc.width || height < parent_desc.height)
+            && byte_offset
+                .checked_add(view_size_bytes)
+                .is_some_and(|e| e <= parent_desc.gpu_addr.size_bytes)
+            && metal_plan::compute_tiled63_layout(width, height, pixel_format, 1, 1).is_some_and(
+                |t| {
+                    let raw_sz = u64::from(t.pixel_height_aligned) * u64::from(stride_bytes);
+                    t.pixel_pitch == stride_bytes && view_size_bytes >= raw_sz
+                },
+            );
         if view_layout != parent_desc.layout
             || (!d32fs8_plane_ok
+                && !tiled63_mip_ok
                 && ((!full_surface_ok && !tiled63_slice_ok)
                     || width != parent_desc.width
                     || height != parent_desc.height
@@ -5154,11 +5174,11 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers(
 }
 
 /// Vertex bindings and attributes copied from the FFI arrays into fixed-size storage (at most
-/// 16 of each), so recording them needs no heap list.
+/// 32 of each), so recording them needs no heap list.
 struct VertexInput {
-    bindings: [VertexBufferBindingSpec; 16],
-    sizes: [u64; 16],
-    attrs: [VertexAttributeSpec; 16],
+    bindings: [VertexBufferBindingSpec; 32],
+    sizes: [u64; 32],
+    attrs: [VertexAttributeSpec; 32],
     binding_count: usize,
     has_sizes: bool,
     attr_count: usize,
@@ -5172,8 +5192,8 @@ impl VertexInput {
         attrs: *const NmV2VertexAttrDesc,
         attr_count: u32,
     ) -> Result<Self, i32> {
-        if binding_count > 16
-            || attr_count > 16
+        if binding_count > 32
+            || attr_count > 32
             || (binding_count > 0 && bindings.is_null())
             || (attr_count > 0 && attrs.is_null())
         {
@@ -5185,14 +5205,14 @@ impl VertexInput {
                 offset: 0,
                 stride: 0,
                 instance_step_rate: 0,
-            }; 16],
-            sizes: [0; 16],
+            }; 32],
+            sizes: [0; 32],
             attrs: [VertexAttributeSpec {
                 buffer_index: 0,
                 offset: 0,
                 format: VertexFormat::Float4,
                 dst_regid: 0,
-            }; 16],
+            }; 32],
             binding_count: binding_count as usize,
             has_sizes: !binding_sizes.is_null(),
             attr_count: attr_count as usize,
@@ -5255,7 +5275,7 @@ pub extern "C" fn nm_v2_batch_set_vertex_buffers_ex(
     attr_count: u32,
 ) -> i32 {
     guard_ffi(|| {
-        if batch.is_null() || binding_count > 16 || attr_count > 16 {
+        if batch.is_null() || binding_count > 32 || attr_count > 32 {
             return NM_V2_ERR_INVALID_ARG;
         }
         if (binding_count > 0 && bindings.is_null()) || (attr_count > 0 && attrs.is_null()) {
@@ -8071,8 +8091,8 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
         };
 
         let vb_args = if (f & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) != 0 {
-            if bnd.vertex_binding_count > 16
-                || bnd.vertex_attr_count > 16
+            if bnd.vertex_binding_count > 32
+                || bnd.vertex_attr_count > 32
                 || (bnd.vertex_binding_count > 0 && bnd.vertex_bindings.is_null())
                 || (bnd.vertex_attr_count > 0 && bnd.vertex_attrs.is_null())
             {

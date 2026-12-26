@@ -3243,7 +3243,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
     if constexpr (!nm::kPm4Gen8) {
         (void)vs_sideband_cnt;
     }
-    if (pl.binding_count > 16 || pl.attr_count > 16) {
+    if (pl.binding_count > 32 || pl.attr_count > 32) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     // Validate all bindings and attributes before emitting any PM4 words.
@@ -3259,7 +3259,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         uint32_t step_val;
         uint32_t dest_reg;
         uint32_t dest_val;
-    } attrs[16]{};
+    } attrs[32]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
@@ -3332,7 +3332,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (st != NM_EMIT_OK) return st;
     }
 
-    uint32_t dest_vals[16]{};
+    uint32_t dest_vals[32]{};
     for (uint32_t i = 0; i < pl.attr_count; ++i) {
         const uint32_t fi[2] = {attrs[i].instr_val, attrs[i].step_val};
         st = writer.emit_pkt4(attrs[i].instr_reg, fi, 2);

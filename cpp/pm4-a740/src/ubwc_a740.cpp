@@ -531,7 +531,8 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
                                               uint32_t sample_count,
                                               uint32_t layers,
                                               NmA740Tiled63Layout *out_layout) {
-    if (bo_va == 0 || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0u) {
+    const uint64_t req_base_align = (layers > 1u) ? NM_A740_UBWC_BASE_ALIGN : 64u;
+    if (bo_va == 0 || (bo_va & (req_base_align - 1u)) != 0u) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     NmA740Tiled63Layout tmp{};
@@ -544,9 +545,9 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
     if (stride_bytes < dst->pixel_pitch || (stride_bytes % dst->pitch_align_bytes) != 0u) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
-    uint64_t effective_layer = align_up_u64(
-        static_cast<uint64_t>(dst->pixel_height_aligned) * static_cast<uint64_t>(stride_bytes),
-        NM_A740_UBWC_BASE_ALIGN);
+    const uint64_t raw_layer_bytes =
+        static_cast<uint64_t>(dst->pixel_height_aligned) * static_cast<uint64_t>(stride_bytes);
+    uint64_t effective_layer = align_up_u64(raw_layer_bytes, NM_A740_UBWC_BASE_ALIGN);
     if (pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
         NmA740Tiled63Layout st_layout{};
         NmEmitStatus sst = nm_a740_compute_tiled63_layout(
@@ -562,7 +563,11 @@ NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va,
     dst->pixel_pitch = stride_bytes;
     dst->layer_size = static_cast<uint32_t>(effective_layer);
     dst->total_bo_bytes = effective_layer * static_cast<uint64_t>(layers ? layers : 1u);
-    if (check_size && size_bytes < dst->total_bo_bytes) {
+    const uint64_t min_required_bytes =
+        (layers <= 1u && pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)
+            ? raw_layer_bytes
+            : dst->total_bo_bytes;
+    if (check_size && size_bytes < min_required_bytes) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
     return NM_EMIT_OK;

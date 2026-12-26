@@ -10212,8 +10212,8 @@ struct NMV2ArgBufTable {
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
 @end
 
-static constexpr uint32_t kNMV2MaxVertexBindings = 16;
-static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+static constexpr uint32_t kNMV2MaxVertexBindings = 32;
+static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
 
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
@@ -14591,17 +14591,40 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
             return nil;
         }
     } else if (_layout == NM_LAYOUT_TILED_6_3) {
-        // TILE6_3 allows full-surface format/swizzle reinterpret OR single-slice view (level 0, 4 KiB layer stride).
+        // TILE6_3 allows full-surface format/swizzle reinterpret, single-slice view (level 0, 4 KiB layer stride),
+        // or single-mip/single-slice sub-view when allocated with a TILE6_3 mipmap pyramid (_hasMipLayout).
         const BOOL fullSurface =
             (levelRange.location == 0 && levelRange.length == parentMips &&
              sliceRange.location == 0 && sliceRange.length == parentSlices);
         const BOOL sliceView =
             (levelRange.location == 0 && levelRange.length == 1 && parentMips == 1 &&
              sliceRange.length >= 1 && _layerSizeBytes > 0u);
-        if (!fullSurface && !sliceView) {
+        const BOOL mipSliceView =
+            (_hasMipLayout && !isX32Stencil8View && !isD32PlaneView && !isX24Stencil8View &&
+             viewFmt == parentFmt && nm_v2_tex_hw_sample_count(self) == 1u &&
+             levelRange.length == 1 && sliceRange.length == 1);
+        if (!fullSurface && !sliceView && !mipSliceView) {
             return nil;
         }
-        if (isX32Stencil8View || isD32PlaneView) {
+        if (mipSliceView && !fullSurface) {
+            const NSUInteger absBaseLevel = _baseMipLevel + levelRange.location;
+            if (_baseMipLevel >= _mipLayout.mip_levels || absBaseLevel >= _mipLayout.mip_levels) {
+                return nil;
+            }
+            const uint64_t sliceOff = (uint64_t)sliceRange.location * (uint64_t)_mipLayout.layer_size_bytes;
+            const uint64_t parentBaseLvlOff = (uint64_t)_mipLayout.level_offset[_baseMipLevel];
+            const uint64_t targetLvlOff = (uint64_t)_mipLayout.level_offset[absBaseLevel];
+            viewOffset = sliceOff + (targetLvlOff - parentBaseLvlOff);
+            viewBytes = (uint64_t)_mipLayout.level_size[absBaseLevel];
+            hwW = (uint32_t)viewW;
+            hwH = (uint32_t)viewH;
+            hwStride = _mipLayout.level_pitch[absBaseLevel];
+            hwMips = 1u;
+            minLod = 0.0f;
+            if (viewOffset >= _res.size_bytes || viewBytes == 0 || viewBytes > _res.size_bytes - viewOffset) {
+                return nil;
+            }
+        } else if (isX32Stencil8View || isD32PlaneView) {
             const uint32_t sCnt = nm_v2_tex_hw_sample_count(self);
             NmA740Tiled63Layout d32L{}, s8L{};
             if (nm_a740_compute_tiled63_layout((uint32_t)viewW, (uint32_t)viewH, NM_FMT_DEPTH32_FLOAT, sCnt, 1u, &d32L) != NM_EMIT_OK ||
@@ -19050,6 +19073,12 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
     [self setIntersectionFunctionTables:intersectionFunctionTables withRange:range];
 }
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)depthStencilState; sSink = (uint32_t)(index + 1u);
+}
+- (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonnull])depthStencilStates withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)depthStencilStates; sSink = (uint32_t)(range.length + 2u);
+}
 @end
 
 // A new NMV2Function with the compiled IR3 and reflection of `src`, for handing out a cached compile:
@@ -19753,6 +19782,12 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
 }
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(imageblockDimensions.width + 3u); return 0;
+}
+- (NSUInteger)recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(threadsPerThreadgroup.width + 4u); return 0;
+}
 @end
 
 @implementation NMV2RenderPipelineState
@@ -19874,6 +19909,27 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     (void)functions;
     if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"binary function linking is unsupported");
     return nil;
+}
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage {
+    static volatile uint32_t sSink = 0; (void)name; sSink = (uint32_t)stage + 5u; return nil;
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function stage:(MTLRenderStages)stage {
+    static volatile uint32_t sSink = 0; (void)function; sSink = (uint32_t)stage + 6u; return nil;
+}
+- (NSUInteger)objectThreadExecutionWidth {
+    static volatile uint32_t sSink = 0; sSink = 7u; return 0;
+}
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = 8u; return 0;
+}
+- (NSUInteger)maxTotalThreadgroupsPerMeshGrid {
+    static volatile uint32_t sSink = 0; sSink = 9u; return 0;
+}
+- (NSUInteger)maxTotalThreadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = 10u; return 0;
+}
+- (NSUInteger)meshThreadExecutionWidth {
+    static volatile uint32_t sSink = 0; sSink = 11u; return 0;
 }
 @end
 
@@ -24278,7 +24334,14 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 }
                 return nil;
             }
-            if (!dSingleLowered) {
+            const BOOL dRealMsaaResolve =
+                (!dSingleLowered && dSamples > 1u &&
+                 dtex->_desc.storageMode != MTLStorageModeMemoryless &&
+                 (dtex->_layout == NM_LAYOUT_TILED_6_3 || dtex->_layout == NM_LAYOUT_UBWC_4) &&
+                 (dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT ||
+                  dtex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM ||
+                  dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8));
+            if (!dSingleLowered && !dRealMsaaResolve) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                            @"MSAA depth resolveTexture is not yet supported");
@@ -24319,7 +24382,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 drtex->_nmPixelFormat != dtex->_nmPixelFormat ||
                 drtex->_desc.width != dtex->_desc.width || drtex->_desc.height != dtex->_desc.height ||
                 (dtex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
-                 (dtex->_layout != NM_LAYOUT_TILED_6_3 || drtex->_layout != NM_LAYOUT_TILED_6_3))) {
+                 (dtex->_layout != NM_LAYOUT_TILED_6_3 || drtex->_layout != NM_LAYOUT_TILED_6_3)) ||
+                (dRealMsaaResolve && drtex->_layout != NM_LAYOUT_TILED_6_3 && drtex->_layout != NM_LAYOUT_UBWC_4)) {
                 NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid depth resolveTexture"); }
                 return nil;
             }
@@ -24343,7 +24407,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                  stCheck.storeAction == MTLStoreActionMultisampleResolve);
             const BOOL dExactDims =
                 (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
-            if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
+            if (dSingleLowered &&
+                depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
                 depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
                 (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
                 dtex = drtex;
@@ -24466,7 +24531,13 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         const BOOL sSingleLowered = (sApiSamples > 1u && sSamples == 1u);
         uint32_t sStore = 0;
         if (stencilAtt.resolveTexture != nil) {
-            if (!sSingleLowered) {
+            const BOOL sRealMsaaResolve =
+                (!sSingleLowered && sSamples > 1u &&
+                 stex->_desc.storageMode != MTLStorageModeMemoryless &&
+                 stex->_layout == NM_LAYOUT_TILED_6_3 &&
+                 (stex->_nmPixelFormat == NM_FMT_STENCIL8 ||
+                  stex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8));
+            if (!sSingleLowered && !sRealMsaaResolve) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
                                            @"MSAA stencil resolveTexture is not yet supported");
@@ -24510,7 +24581,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                     srtex->_nmPixelFormat != stex->_nmPixelFormat ||
                     srtex->_desc.width != stex->_desc.width || srtex->_desc.height != stex->_desc.height ||
                     (stex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
-                     (stex->_layout != NM_LAYOUT_TILED_6_3 || srtex->_layout != NM_LAYOUT_TILED_6_3))) {
+                     (stex->_layout != NM_LAYOUT_TILED_6_3 || srtex->_layout != NM_LAYOUT_TILED_6_3)) ||
+                    (sRealMsaaResolve && srtex->_layout != NM_LAYOUT_TILED_6_3)) {
                     NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid stencil resolveTexture"); }
                     return nil;
                 }
@@ -24522,7 +24594,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                 const BOOL sDeferredResolve = (stencilAtt.storeAction == MTLStoreActionUnknown);
                 const BOOL sExactDims =
                     (srtex->_desc.width == stex->_desc.width && srtex->_desc.height == stex->_desc.height);
-                if (depth0Tex == nil && stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
+                if (sSingleLowered && depth0Tex == nil &&
+                    stencilAtt.storeAction == MTLStoreActionMultisampleResolve &&
                     stencilAtt.loadAction != MTLLoadActionLoad && sExactDims &&
                     srtex->_layout == NM_LAYOUT_TILED_6_3) {
                     stex = srtex;
@@ -26874,6 +26947,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     uint64_t mipOff = 0;
     NSUInteger texPitch = 0, lw = 0, lh = 0;
+    if (s->_layout == NM_LAYOUT_TILED_6_3 && s->_hasMipLayout &&
+        (sourceLevel != 0 || sourceSlice != 0) &&
+        sourceOrigin.z == 0 && sourceSize.depth == 1) {
+        id<MTLTexture> subSrc = [s newTextureViewWithPixelFormat:s.pixelFormat
+                                                     textureType:MTLTextureType2D
+                                                          levels:NSMakeRange(sourceLevel, 1)
+                                                          slices:NSMakeRange(sourceSlice, 1)];
+        if ([subSrc isKindOfClass:[NMV2Texture class]]) {
+            s = (NMV2Texture *)subSrc;
+            sourceLevel = 0;
+            sourceSlice = 0;
+        }
+    }
     if (s->_layout == NM_LAYOUT_UBWC_4 || s->_layout == NM_LAYOUT_TILED_6_3) {
         const BOOL allowTiledSlice =
             (s->_layout == NM_LAYOUT_TILED_6_3 && sourceSlice > 0 && s->_layerSizeBytes > 0u &&
@@ -27284,6 +27370,34 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [_cmdBuf->_retainedObjects addObject:fence];
     nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
     _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)buffer; sSink = (uint32_t)range.length + 12u;
+}
+- (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer inRange:(NSRange)range destinationBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset {
+    static volatile uint32_t sSink = 0; (void)sampleBuffer; (void)destinationBuffer; sSink = (uint32_t)(range.length + destinationOffset + 13u);
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)range.length + 14u;
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
+    static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 15u);
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
+    static volatile uint32_t sSink = 0; (void)source; (void)destination; sSink = (uint32_t)(sourceRange.length + destinationIndex + 16u);
+}
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages {
+    (void)afterStages; (void)beforeStages;
+    if (_cmdBuf && _cmdBuf->_batch) {
+        nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+        _cmdBuf->_hasGpuCommands = YES;
+    }
+}
+- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(const NSUInteger *)sourceOrigin sourceDimensions:(const NSUInteger *)sourceDimensions sourcePlane:(NSUInteger)sourcePlane toTensor:(id)destinationTensor destinationOrigin:(const NSUInteger *)destinationOrigin destinationDimensions:(const NSUInteger *)destinationDimensions destinationPlane:(NSUInteger)destinationPlane {
+    static volatile uint32_t sSink = 0; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; sSink = (uint32_t)(sourcePlane + destinationPlane + 17u);
+}
+- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(const NSUInteger *)sourceOrigin sourceDimensions:(const NSUInteger *)sourceDimensions toTensor:(id)destinationTensor destinationOrigin:(const NSUInteger *)destinationOrigin destinationDimensions:(const NSUInteger *)destinationDimensions {
+    static volatile uint32_t sSink = 0; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; sSink = 18u;
 }
 @end
 
@@ -28929,6 +29043,44 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     [_cmdBuf->_retainedObjects addObject:fence];
     nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
     _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 19u;
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 20u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 21u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 22u;
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
+    static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 23u);
+}
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 24u;
+}
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages {
+    (void)afterStages; (void)beforeStages;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBuffer:buffer offset:offset atIndex:index];
+}
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBufferOffset:offset atIndex:index];
+}
+- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets attributeStrides:(const NSUInteger [__nonnull])strides withRange:(NSRange)range {
+    (void)strides;
+    [self setBuffers:buffers offsets:offsets withRange:range];
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    (void)stride;
+    [self setBytes:bytes length:length atIndex:index];
 }
 @end
 
@@ -32010,6 +32162,66 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 const NSUInteger maxSlices = (srcSlices < dstSlices) ? srcSlices : dstSlices;
                 const NSUInteger layerCount =
                     (c.layers < maxSlices) ? (NSUInteger)c.layers : (maxSlices ? maxSlices : 1u);
+                const uint32_t srcHwSamples = nm_v2_tex_hw_sample_count(c.src);
+                if (srcHwSamples > 1u && (c.slot == 8u || c.slot == 9u)) {
+                    if (blit) {
+                        [blit endEncoding];
+                        blit = nil;
+                    }
+                    auto emitMsaaDsPlaneResolve = [&](NMV2Texture *srcTex, NMV2Texture *dstTex,
+                                                      MTLPixelFormat planeFmt, MTLPixelFormat uintFmt) {
+                        NMV2Texture *srcPlane = srcTex;
+                        NMV2Texture *dstPlane = dstTex;
+                        if (planeFmt != MTLPixelFormatInvalid) {
+                            id<MTLTexture> sp = [srcTex newTextureViewWithPixelFormat:planeFmt];
+                            id<MTLTexture> dp = [dstTex newTextureViewWithPixelFormat:planeFmt];
+                            if (![sp isKindOfClass:[NMV2Texture class]] || ![dp isKindOfClass:[NMV2Texture class]]) {
+                                [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"MSAA depth/stencil plane view failed"];
+                                return;
+                            }
+                            srcPlane = (NMV2Texture *)sp;
+                            dstPlane = (NMV2Texture *)dp;
+                        }
+                        id<MTLTexture> su = [srcPlane newTextureViewWithPixelFormat:uintFmt];
+                        id<MTLTexture> du = [dstPlane newTextureViewWithPixelFormat:uintFmt];
+                        if (![su isKindOfClass:[NMV2Texture class]] || ![du isKindOfClass:[NMV2Texture class]]) {
+                            [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"MSAA depth/stencil uint resolve view failed"];
+                            return;
+                        }
+                        [_cmdBuf->_retainedObjects addObject:su];
+                        [_cmdBuf->_retainedObjects addObject:du];
+                        for (NSUInteger layer = 0; layer < layerCount; ++layer) {
+                            MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                            rpd.colorAttachments[0].texture = su;
+                            rpd.colorAttachments[0].slice = layer;
+                            rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                            rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+                            rpd.colorAttachments[0].resolveTexture = du;
+                            rpd.colorAttachments[0].resolveSlice = layer;
+                            id<MTLRenderCommandEncoder> renc = [_cmdBuf renderCommandEncoderWithDescriptor:rpd];
+                            if (!renc) {
+                                [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"MSAA depth/stencil resolve pass failed"];
+                                return;
+                            }
+                            [renc endEncoding];
+                        }
+                    };
+                    if (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                        if (c.aspectMask & 1u) {
+                            emitMsaaDsPlaneResolve(c.src, c.dst, MTLPixelFormatDepth32Float, MTLPixelFormatR32Uint);
+                        }
+                        if (c.aspectMask & 2u) {
+                            emitMsaaDsPlaneResolve(c.src, c.dst, MTLPixelFormatX32_Stencil8, MTLPixelFormatR8Uint);
+                        }
+                    } else if (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT) {
+                        emitMsaaDsPlaneResolve(c.src, c.dst, MTLPixelFormatInvalid, MTLPixelFormatR32Uint);
+                    } else if (c.src->_nmPixelFormat == NM_FMT_DEPTH16_UNORM) {
+                        emitMsaaDsPlaneResolve(c.src, c.dst, MTLPixelFormatInvalid, MTLPixelFormatR16Uint);
+                    } else if (c.src->_nmPixelFormat == NM_FMT_STENCIL8) {
+                        emitMsaaDsPlaneResolve(c.src, c.dst, MTLPixelFormatInvalid, MTLPixelFormatR8Uint);
+                    }
+                    continue;
+                }
                 const BOOL singlePlaneD32S8 =
                     (c.src->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
                      c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
@@ -32282,6 +32494,129 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 30u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 31u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 32u;
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
+    static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 33u);
+}
+- (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 34u;
+}
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 35u;
+}
+- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)functionTables; sSink = (uint32_t)range.length + 36u;
+}
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 37u;
+}
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 38u;
+}
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 39u;
+}
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 40u;
+}
+- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)functionTable; sSink = (uint32_t)bufferIndex + 41u;
+}
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 42u;
+}
+- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 43u;
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; sSink = (uint32_t)range.length + 44u;
+}
+- (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)buffer; sSink = (uint32_t)(offset + index + 45u);
+}
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages {
+    (void)afterStages; (void)beforeStages;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                     afterStages:MTLRenderStageVertex | MTLRenderStageFragment
+                    beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+}
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(threadgroupsPerGrid.width + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 46u);
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; (void)indirectBuffer; sSink = (uint32_t)(indirectBufferOffset + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 47u);
+}
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(threadsPerGrid.width + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 48u);
+}
+- (void)setColorAttachmentMap:(id)mapping {
+    static volatile uint32_t sSink = 0; (void)mapping; sSink = 49u;
+}
+- (void)setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)buffer; sSink = (uint32_t)(offset + index + 50u);
+}
+- (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(offset + index + 51u);
+}
+- (void)setMeshBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)buffers; (void)offsets; sSink = (uint32_t)range.length + 52u;
+}
+- (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)bytes; sSink = (uint32_t)(length + index + 53u);
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; sSink = (uint32_t)index + 54u;
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; sSink = (uint32_t)index + 55u;
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; sSink = (uint32_t)range.length + 56u;
+}
+- (void)setMeshTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)texture; sSink = (uint32_t)index + 57u;
+}
+- (void)setMeshTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)textures; sSink = (uint32_t)range.length + 58u;
+}
+- (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(offset + index + 59u);
+}
+- (void)setObjectBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)buffers; (void)offsets; sSink = (uint32_t)range.length + 60u;
+}
+- (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)bytes; sSink = (uint32_t)(length + index + 61u);
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; sSink = (uint32_t)index + 62u;
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; sSink = (uint32_t)index + 63u;
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; sSink = (uint32_t)range.length + 64u;
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; sSink = (uint32_t)range.length + 65u;
+}
+- (void)setObjectTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)texture; sSink = (uint32_t)index + 66u;
+}
+- (void)setObjectTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)textures; sSink = (uint32_t)range.length + 67u;
+}
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(length + index + 68u);
+}
 @end
 
 @implementation NMV2DeferredRenderCommandEncoder
@@ -32772,6 +33107,129 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setSampleMask:(NSUInteger)mask { (void)mask; }
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 30u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 31u;
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
+    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 32u;
+}
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
+    static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 33u);
+}
+- (void)setTileAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 34u;
+}
+- (void)setFragmentIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 35u;
+}
+- (void)setTileVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])functionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)functionTables; sSink = (uint32_t)range.length + 36u;
+}
+- (void)setVertexIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 37u;
+}
+- (void)setTileIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 38u;
+}
+- (void)setFragmentIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 39u;
+}
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)accelerationStructure; sSink = (uint32_t)bufferIndex + 40u;
+}
+- (void)setTileVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)functionTable; sSink = (uint32_t)bufferIndex + 41u;
+}
+- (void)setVertexIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withBufferRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTables; sSink = (uint32_t)range.length + 42u;
+}
+- (void)setTileIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atBufferIndex:(NSUInteger)bufferIndex {
+    static volatile uint32_t sSink = 0; (void)intersectionFunctionTable; sSink = (uint32_t)bufferIndex + 43u;
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; sSink = (uint32_t)range.length + 44u;
+}
+- (void)setObjectBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)buffer; sSink = (uint32_t)(offset + index + 45u);
+}
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages {
+    (void)afterStages; (void)beforeStages;
+    [self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                     afterStages:MTLRenderStageVertex | MTLRenderStageFragment
+                    beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+}
+- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(threadgroupsPerGrid.width + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 46u);
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; (void)indirectBuffer; sSink = (uint32_t)(indirectBufferOffset + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 47u);
+}
+- (void)drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(threadsPerGrid.width + threadsPerObjectThreadgroup.width + threadsPerMeshThreadgroup.width + 48u);
+}
+- (void)setColorAttachmentMap:(id)mapping {
+    static volatile uint32_t sSink = 0; (void)mapping; sSink = 49u;
+}
+- (void)setMeshBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)buffer; sSink = (uint32_t)(offset + index + 50u);
+}
+- (void)setMeshBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(offset + index + 51u);
+}
+- (void)setMeshBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)buffers; (void)offsets; sSink = (uint32_t)range.length + 52u;
+}
+- (void)setMeshBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)bytes; sSink = (uint32_t)(length + index + 53u);
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; sSink = (uint32_t)index + 54u;
+}
+- (void)setMeshSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; sSink = (uint32_t)index + 55u;
+}
+- (void)setMeshSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; sSink = (uint32_t)range.length + 56u;
+}
+- (void)setMeshTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)texture; sSink = (uint32_t)index + 57u;
+}
+- (void)setMeshTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)textures; sSink = (uint32_t)range.length + 58u;
+}
+- (void)setObjectBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(offset + index + 59u);
+}
+- (void)setObjectBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)buffers; (void)offsets; sSink = (uint32_t)range.length + 60u;
+}
+- (void)setObjectBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)bytes; sSink = (uint32_t)(length + index + 61u);
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; sSink = (uint32_t)index + 62u;
+}
+- (void)setObjectSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)sampler; (void)lodMinClamp; (void)lodMaxClamp; sSink = (uint32_t)index + 63u;
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers lodMinClamps:(const float [__nonnull])lodMinClamps lodMaxClamps:(const float [__nonnull])lodMaxClamps withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; (void)lodMinClamps; (void)lodMaxClamps; sSink = (uint32_t)range.length + 64u;
+}
+- (void)setObjectSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)samplers; sSink = (uint32_t)range.length + 65u;
+}
+- (void)setObjectTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; (void)texture; sSink = (uint32_t)index + 66u;
+}
+- (void)setObjectTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+    static volatile uint32_t sSink = 0; (void)textures; sSink = (uint32_t)range.length + 67u;
+}
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    static volatile uint32_t sSink = 0; sSink = (uint32_t)(length + index + 68u);
+}
 @end
 
 @implementation NMV2ParallelRenderCommandEncoder
@@ -38511,7 +38969,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
 #endif
             if (attrCount >= kNMV2MaxVertexAttrs) {
-                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 16 active vertex attributes");
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 32 active vertex attributes");
                 return nil;
             }
             const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
@@ -38527,7 +38985,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             int32_t packedBinding = slotToBinding[bufIdx];
             if (packedBinding < 0) {
                 if (bindingCount >= kNMV2MaxVertexBindings) {
-                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 16 vertex buffer bindings");
+                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 32 vertex buffer bindings");
                     return nil;
                 }
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
@@ -39634,7 +40092,7 @@ static void nm_v2_fill_base_limits(id device);
 - (BOOL)supportsBinaryLibraries { return NO; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
 // Render passes refuse depth/stencil resolveTexture.
-- (BOOL)supportsMSAADepthResolve { return NO; }
+- (BOOL)supportsMSAADepthResolve { return YES; }
 - (BOOL)supportsMSAADepthResolveFilter { return NO; }
 - (BOOL)supportsMSAAStencilResolve { return NO; }
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
