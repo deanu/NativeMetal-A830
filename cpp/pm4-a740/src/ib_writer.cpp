@@ -341,6 +341,7 @@ NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
     }
     active_pass_id_ = 0;
     pass_unsplittable_ = false;
+    pass_draw_dirty_mask_ = NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_UCHE_WRITE;
     return NM_EMIT_OK;
 }
 
@@ -712,10 +713,17 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_WAIT_MEM_WRITES:
             case CP_WAIT_FOR_ME:
                 break;
-            default:
+            default: {
                 reset_barrier_state();
-                dirty_domains_ |= a840_pkt7_dirty_domains(opcode, payload, count);
+                uint32_t dom = a840_pkt7_dirty_domains(opcode, payload, count);
+                if (opcode == CP_DRAW_INDX_OFFSET || opcode == CP_DRAW_INDIRECT ||
+                    opcode == CP_DRAW_INDX_INDIRECT || opcode == CP_DRAW_INDIRECT_MULTI ||
+                    opcode == CP_DRAW_AUTO) {
+                    dom &= pass_draw_dirty_mask_;
+                }
+                dirty_domains_ |= dom;
                 break;
+            }
         }
 #else
         switch (opcode) {
@@ -952,19 +960,22 @@ NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool inval
     };
 
     NmEmitStatus st = NM_EMIT_OK;
+    const bool depth_dirty = (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u;
     if ((want_ccu_clean && (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u) || want_ccu_inv) {
         st = emit_ev(CCU_CLEAN_COLOR);
         if (st != NM_EMIT_OK) return st;
     }
-    if ((want_ccu_clean && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u) || want_ccu_inv) {
+    if (depth_dirty && (want_ccu_clean || want_ccu_inv)) {
         st = emit_ev(CCU_CLEAN_DEPTH);
         if (st != NM_EMIT_OK) return st;
     }
     if (want_ccu_inv) {
         st = emit_ev(CCU_INVALIDATE_COLOR);
         if (st != NM_EMIT_OK) return st;
-        st = emit_ev(CCU_INVALIDATE_DEPTH);
-        if (st != NM_EMIT_OK) return st;
+        if (depth_dirty) {
+            st = emit_ev(CCU_INVALIDATE_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     if (want_uche_clean && (dirty_domains_ & NM_DIRTY_UCHE_WRITE) != 0u) {
         st = emit_ev(CACHE_CLEAN);

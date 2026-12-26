@@ -4911,6 +4911,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                            sys_fb_raster_order, sep_stencil_ptr,
                                                            sys_clear_render_area, reuse);
                     if (st != NM_EMIT_OK) return st;
+                    // Narrow Gen8 draw dirty domains to what this SYSMEM pass can actually write:
+                    // color-only passes with zero shader UAV writes avoid redundant CCU_CLEAN_DEPTH,
+                    // CCU_INVALIDATE_DEPTH, and L2-evicting CACHE_CLEAN on pass-end.
+                    if constexpr (nm::kPm4Gen8) {
+                        uint32_t draw_mask = IbWriter::NM_DIRTY_CCU_COLOR;
+                        if (rp.has_depth_stencil || sep_stencil_ptr != nullptr) {
+                            draw_mask |= IbWriter::NM_DIRTY_CCU_DEPTH;
+                        }
+                        bool has_uche_write = !cur_pass_oq.slots.empty();
+                        if (!has_uche_write) {
+                            for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
+                                const uint16_t op = commands[j].opcode;
+                                if (op == NM_CMD_END_PASS || op == NM_CMD_BEGIN_PASS) break;
+                                if (op == NM_CMD_BIND_RENDER_PIPELINE) continue;
+                                if (op == NM_CMD_WRITE_TIMESTAMP ||
+                                    (op == NM_CMD_SET_VISIBILITY_RESULT &&
+                                     commands[j].inline_args[0] != NM_VISIBILITY_RESULT_DISABLED)) {
+                                    has_uche_write = true;
+                                    break;
+                                }
+                                for (const auto &rel : relocs_by_cmd[j]) {
+                                    if ((rel.access_flags & 2u) != 0u) {
+                                        has_uche_write = true;
+                                        break;
+                                    }
+                                }
+                                if (has_uche_write) break;
+                            }
+                        }
+                        if (has_uche_write) {
+                            draw_mask |= IbWriter::NM_DIRTY_UCHE_WRITE;
+                        }
+                        writer.set_pass_draw_dirty_mask(draw_mask);
+                    }
                     if (!cur_pass_oq.slots.empty()) {
                         st = emit_oq_init(writer, limits.oq_scratch_va,
                                           static_cast<uint32_t>(cur_pass_oq.slots.size()), true);
