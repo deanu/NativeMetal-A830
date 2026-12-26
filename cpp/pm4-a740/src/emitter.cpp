@@ -2155,6 +2155,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         });
     };
 
+    // The planner owns synchronization. Only reuse register state between
+    // direct dispatches separated by descriptor-base writes alone. In
+    // particular, serial hazards and explicit barriers always break the run.
+    const bool reuse_cs_grid = nm::kPm4Gen8 &&
+        (limits.chip_id == NM_ADRENO830_CHIP_ID || limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL);
+    const NmCommandRecord *last_direct_cs = nullptr;
+    uint32_t last_cs_segment = 0;
     uint32_t batch_cs_dispatch_idx = 0u;
     static const int32_t env_cs_dispatch_max = []() -> int32_t {
         const char *v = getenv("NATIVE_METAL_CS_DISPATCH_MAX");
@@ -2185,6 +2192,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     };
     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
         const auto &cmd = commands[ci];
+        if (cmd.opcode != NM_CMD_DISPATCH_COMPUTE && cmd.opcode != NM_CMD_SET_COMPUTE_BINDLESS)
+            last_direct_cs = nullptr;
         const uint32_t prior_mrt = previous_mrt_segment;
         if (cmd.opcode != NM_CMD_BARRIER) previous_mrt_segment = 0;
         if (cmd.opcode == NM_CMD_BEGIN_PASS) r5_pass = false;
@@ -5334,8 +5343,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 st = attach_cmd_refs();
                 if (st != NM_EMIT_OK) return st;
-                st = writer.emit_disable_all_draw_states();
-                if (st != NM_EMIT_OK) return st;
+                const bool same_grid = reuse_cs_grid && last_direct_cs &&
+                    last_cs_segment == writer.segment_count() &&
+                    std::memcmp(last_direct_cs->inline_args, cmd.inline_args, 4 * sizeof(uint64_t)) == 0;
+                if (!same_grid) {
+                    st = writer.emit_disable_all_draw_states();
+                    if (st != NM_EMIT_OK) return st;
+                }
 
                 if (const_vec4s > 0) {
                     const auto ls0 = CP_LOAD_STATE6_0(
@@ -5401,35 +5415,39 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
                 if (st != NM_EMIT_OK) return st;
 
-                // SP_CS_NDRANGE_0..6 (A7XX: 0xa9d4..0xa9da)
-                const auto nd0 = SP_CS_NDRANGE_0(
-                    NM_PM4_CHIP,
-                    .kerneldim = 3,
-                    .localsizex = lx - 1,
-                    .localsizey = ly - 1,
-                    .localsizez = lz - 1,
-                );
-                const uint32_t ndrange[7] = {
-                    static_cast<uint32_t>(nd0.value),
-                    static_cast<uint32_t>(gsx), // GLOBALSIZE_X
-                    0,                          // GLOBALOFF_X
-                    static_cast<uint32_t>(gsy), // GLOBALSIZE_Y
-                    0,                          // GLOBALOFF_Y
-                    static_cast<uint32_t>(gsz), // GLOBALSIZE_Z
-                    0,                          // GLOBALOFF_Z
-                };
-                st = writer.emit_pkt4(nd0.reg, ndrange, 7);
-                if (st != NM_EMIT_OK) return st;
+                if (!same_grid) {
+                    // SP_CS_NDRANGE_0..6 (A7XX: 0xa9d4..0xa9da)
+                    const auto nd0 = SP_CS_NDRANGE_0(
+                        NM_PM4_CHIP,
+                        .kerneldim = 3,
+                        .localsizex = lx - 1,
+                        .localsizey = ly - 1,
+                        .localsizez = lz - 1,
+                    );
+                    const uint32_t ndrange[7] = {
+                        static_cast<uint32_t>(nd0.value),
+                        static_cast<uint32_t>(gsx), // GLOBALSIZE_X
+                        0,                          // GLOBALOFF_X
+                        static_cast<uint32_t>(gsy), // GLOBALSIZE_Y
+                        0,                          // GLOBALOFF_Y
+                        static_cast<uint32_t>(gsz), // GLOBALSIZE_Z
+                        0,                          // GLOBALOFF_Z
+                    };
+                    st = writer.emit_pkt4(nd0.reg, ndrange, 7);
+                    if (st != NM_EMIT_OK) return st;
 
-                // SP_CS_NDRANGE_7 (A7XX: 0xa9df): last workgroup size for unaligned dispatchThreads.
-                const auto nd7 = SP_CS_NDRANGE_7(
-                    NM_PM4_CHIP,
-                    .localsizex = llx - 1,
-                    .localsizey = lly - 1,
-                    .localsizez = llz - 1,
-                );
-                st = writer.emit_reg32(nd7);
-                if (st != NM_EMIT_OK) return st;
+                    // SP_CS_NDRANGE_7 (A7XX: 0xa9df): last workgroup size for unaligned dispatchThreads.
+                    const auto nd7 = SP_CS_NDRANGE_7(
+                        NM_PM4_CHIP,
+                        .localsizex = llx - 1,
+                        .localsizey = lly - 1,
+                        .localsizez = llz - 1,
+                    );
+                    st = writer.emit_reg32(nd7);
+                    if (st != NM_EMIT_OK) return st;
+                    last_direct_cs = &cmd;
+                    last_cs_segment = writer.segment_count();
+                }
 
                 const uint32_t my_cs_idx = batch_cs_dispatch_idx++;
                 if ((env_cs_dispatch_max >= 0 && static_cast<int32_t>(my_cs_idx) >= env_cs_dispatch_max) ||
