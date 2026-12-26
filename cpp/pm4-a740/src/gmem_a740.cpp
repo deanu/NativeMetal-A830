@@ -685,6 +685,15 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
         const bool stencil_io = (s_load == NM_LOAD_ACTION_LOAD || s_store == NM_STORE_ACTION_STORE);
         const bool ds_needs_io = depth_io || stencil_io;
         if (!ds_needs_io) {
+            // A bound Gen8 multisample plane still programs RB_STENCIL_BUFFER_BASE.
+            // A truncated D32S8 slice otherwise silently turns into separate_stencil
+            // with base zero. Keep genuinely GMEM-only (no VA) attachments legal.
+            if (nm::kPm4Gen8 && eff_samples > 1u && att.va && att.layout == NM_LAYOUT_TILED_6_3) {
+                NmA740Tiled63Layout backing{};
+                return nm_a740_validate_tiled63_surface(
+                    att.va, att.size_bytes, 1u, att.width, att.height, att.stride_bytes,
+                    att.pixel_format, eff_samples, 1u, &backing) == NM_EMIT_OK;
+            }
             if ((att.va & 0x3FULL) != 0 || (att.stride_bytes & 0x3Fu) != 0) return false;
             return true;
         }
