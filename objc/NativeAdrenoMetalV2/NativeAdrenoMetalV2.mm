@@ -66,6 +66,9 @@ static inline NmEmitStatus nm_v2_pack_texture_descriptor_ex(const NmA740TextureD
                                                             float minLodClamp, uint32_t out[16]) {
     return nm_chip_pack_texture_descriptor_ex(nm_v2_desc_chip(), p, swz, minLodClamp, out);
 }
+static inline NmEmitStatus nm_v2_pack_null_texture_descriptor(uint32_t out[16]) {
+    return nm_chip_pack_null_texture_descriptor(nm_v2_desc_chip(), out);
+}
 static inline NmEmitStatus nm_v2_pack_sampler_descriptor(const NmA740SamplerDescParams *p, uint32_t out[16]) {
     return nm_chip_pack_sampler_descriptor(nm_v2_desc_chip(), p, out);
 }
@@ -8089,14 +8092,16 @@ nmv2_ios_root_unlocked:
     for (size_t i = 0; i < _inFlightDirectLeases.size(); ++i) {
         if (_inFlightDirectLeases[i].leaseId == leaseId) {
             if (!fenceRetired) {
-                if (nm_v2_is_window_server_proc()) {
+                if (nm_v2_is_window_server_proc() || _usesGpuAbiV16) {
                     // WindowServer never tears down its MTLDevice and reuses its display scanout
-                    // IOSurfaces on every frame. Permanently quarantining those ranges after a
-                    // cross-process GPU recovery traps WindowServer in a 120 Hz "Flushing display
-                    // space to aid GPU restart recovery" flicker loop until reboot. The kernel has
-                    // already reset/retired the old GPU ring on recovery, so release the lease cleanly.
-                    nm_v2_oslog_err("WindowServer direct lease %llu ended without fence retire; skipping permanent range quarantine",
-                                    (unsigned long long)leaseId);
+                    // IOSurfaces on every frame; on Sm8750Gpu v0.16.0 (_usesGpuAbiV16), kernel GPU
+                    // recovery always executes a full GBIF halt + GMU force-off + ring reset, so no
+                    // stale DMA from the killed ring can survive recovery. Skip permanent range
+                    // quarantine so apps (WorkBuddy/Electron, WindowServer) recover cleanly on the
+                    // next frame instead of getting permanently bricked until restart.
+                    nm_v2_oslog_err("direct lease %llu ended without fence retire; skipping permanent range quarantine (ws=%d v16=%d)",
+                                    (unsigned long long)leaseId, nm_v2_is_window_server_proc() ? 1 : 0,
+                                    _usesGpuAbiV16 ? 1 : 0);
                 } else {
                     // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
                     // ranges against future shadow imports/uploads/writebacks until device teardown!
@@ -8503,7 +8508,14 @@ nmv2_ios_root_unlocked:
             !_tier2TexHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
+        // Fill all texture slots (especially reserved slot 0) with a valid chip-appropriate null
+        // texture descriptor so nil/unbound Tier-2 slots never expose FMT6_NONE (0) to TPL1.
+        uint32_t nullTex[16]{};
+        (void)nm_v2_pack_null_texture_descriptor(nullTex);
+        uint8_t *texBase = (uint8_t *)_tier2TexHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxTexSlots; ++s) {
+            memcpy(texBase + (uint64_t)s * 64ULL, nullTex, 64u);
+        }
         _tier2TexNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
@@ -8515,7 +8527,14 @@ nmv2_ios_root_unlocked:
             !_tier2SmpHeap.cpu_ptr) {
             return NO;
         }
-        memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
+        // Fill all sampler slots (especially reserved slot 0) with a valid default sampler descriptor.
+        uint32_t nullSmp[16]{};
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_v2_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+        uint8_t *smpBase = (uint8_t *)_tier2SmpHeap.cpu_ptr;
+        for (uint32_t s = 0u; s < kTier2MaxSmpSlots; ++s) {
+            memcpy(smpBase + (uint64_t)s * 64ULL, nullSmp, 64u);
+        }
         _tier2SmpNextSlot = 1u;
         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
@@ -8528,21 +8547,42 @@ nmv2_ios_root_unlocked:
     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
     uint64_t submitted = 0ULL, completed = 0ULL;
     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+    BOOL texZeroed = NO;
+    uint32_t nullTex[16]{};
+    if (!_tier2TexRetireQueue.empty()) {
+        (void)nm_v2_pack_null_texture_descriptor(nullTex);
+    }
     while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2TexRetireQueue.front().second;
         _tier2TexRetireQueue.pop_front();
         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+            texZeroed = YES;
             _tier2TexFreeSlots.push_back(s);
         }
+    }
+    if (texZeroed) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+    }
+    BOOL smpZeroed = NO;
+    uint32_t nullSmp[16]{};
+    if (!_tier2SmpRetireQueue.empty()) {
+        const NmA740SamplerDescParams nullSmpParams{};
+        (void)nm_v2_pack_sampler_descriptor(&nullSmpParams, nullSmp);
     }
     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
         const uint32_t s = _tier2SmpRetireQueue.front().second;
         _tier2SmpRetireQueue.pop_front();
         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
-            memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+            memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
+            smpZeroed = YES;
             _tier2SmpFreeSlots.push_back(s);
         }
+    }
+    if (smpZeroed) {
+        nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                        _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
     }
 }
 - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
@@ -8577,7 +8617,11 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2TexRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullTex[16]{};
+                (void)nm_v2_pack_null_texture_descriptor(nullTex);
+                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
                 _tier2TexFreeSlots.push_back(slot);
             }
         }
@@ -8615,7 +8659,12 @@ nmv2_ios_root_unlocked:
             if (hasFence && submitted > completed) {
                 _tier2SmpRetireQueue.push_back({submitted, slot});
             } else {
-                memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+                uint32_t nullSmp[16]{};
+                const NmA740SamplerDescParams nullSmpParams{};
+                (void)nm_v2_pack_sampler_descriptor(&nullSmpParams, nullSmp);
+                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
+                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
                 _tier2SmpFreeSlots.push_back(slot);
             }
         }
@@ -13616,7 +13665,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
 }
 - (uint64_t)gpuHandle {
-    NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+    // MTLTextureSPI: gpuHandle is the Tier-2 bindless resource handle (identical to gpuResourceID._impl),
+    // matching Apple Metal and NMV2SamplerState. Returning _res.gpu_va feeds a 48-bit GPU VA into
+    // SP_GFX_BINDLESS_BASE[2] indexing and wedges TPL1 on out-of-bounds descriptor fetch.
+    return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
@@ -31921,9 +31973,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                     t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
             tier2JustBound = YES;
+            _tier2HeapsBound = YES;
         }
-        // On Tier-1 devices (Gen8), mark checked once per encoder so we never re-probe on every draw.
-        _tier2HeapsBound = YES;
     }
 
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
@@ -34570,6 +34621,10 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport {
+    const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+    if (e && e[0] != '\0') {
+        return (e[0] == '0') ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+    }
     return (nm_v2_device_chip_id(self) == NM_ADRENO840_CHIP_ID) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
 }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }

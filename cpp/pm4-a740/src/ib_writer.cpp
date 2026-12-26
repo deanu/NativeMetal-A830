@@ -299,9 +299,36 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 }
             }
             if (restored_any_bl) {
-                st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                if (NM_PM4_GEN8 && (chip_id() == NM_ADRENO830_CHIP_ID ||
+                                    chip_id() == NM_ADRENO830_CHIP_ID_KGSL)) {
+                    st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+                } else {
+                    st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                }
                 if (st != NM_EMIT_OK) return st;
             }
+        }
+        bool restored_gfx_bl = false;
+        for (uint32_t s = 0; s < 8u; ++s) {
+            if (gfx_bindless_va_[s] != 0ULL) {
+                if (gfx_bindless_tokens_[s].id != 0ULL) {
+                    st = add_bo_ref(gfx_bindless_tokens_[s]);
+                    if (st != NM_EMIT_OK) return st;
+                }
+                const auto bl_desc = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<NM_PM4_CHIP>(
+                    s, {
+                           .desc_size = BINDLESS_DESCRIPTOR_64B,
+                           .qword = gfx_bindless_va_[s],
+                       });
+                st = emit_reg64(bl_desc, 0);
+                if (st != NM_EMIT_OK) return st;
+                restored_gfx_bl = true;
+            }
+        }
+        if (restored_gfx_bl) {
+            batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
+            st = emit_graphics_bindless_update(*this);
+            if (st != NM_EMIT_OK) return st;
         }
     }
     return NM_EMIT_OK;
@@ -352,7 +379,16 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
 
     // A single command that cannot even fit into a brand-new segment fails explicitly.
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
-    const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
+    bool has_gfx_bl = false;
+    for (uint32_t s = 0; s < 8u; ++s) {
+        if (gfx_bindless_va_[s] != 0ULL) {
+            has_gfx_bl = true;
+            break;
+        }
+    }
+    const uint32_t fresh_overhead =
+        (compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u)) +
+        (has_gfx_bl ? 26u : 0u);
     const uint32_t post_ovh = post_barrier_reserve_dwords();
     const uint64_t min_fresh_bo = segment_bo_dwords(
         static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh,
@@ -646,6 +682,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
     if (slot < 8u) {
         compute_state_.bindless_va[slot] = va;
         compute_state_.bindless_tokens[slot] = token;
+    }
+}
+
+void IbWriter::set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
+    if (slot < 8u) {
+        gfx_bindless_va_[slot] = va;
+        gfx_bindless_tokens_[slot] = token;
     }
 }
 

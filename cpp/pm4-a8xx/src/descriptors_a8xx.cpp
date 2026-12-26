@@ -192,6 +192,25 @@ NmEmitStatus nm_a8xx_pack_texture_descriptor(const NmA740TextureDescParams *para
     return nm_a8xx_pack_texture_descriptor_ex(params, nullptr, 0.0f, out_dwords);
 }
 
+NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    if (!out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
+    // Match Mesa Turnip null_descriptor for A8XX: legal FMT6_8_8_8_8_UNORM + TILE6_LINEAR +
+    // A6XX_TEX_BUFFER with WIDTH=0/HEIGHT=0/BASE=0 and all-ZERO swizzle so nil/unbound
+    // Tier-2 texture slots never expose FMT6_NONE (0) to TPL1.
+    out_dwords[1] = A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER);
+    out_dwords[2] = A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
+    out_dwords[3] =
+        A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_8_8_8_UNORM) |
+        A8XX_TEX_MEMOBJ_3_SWAP(WZYX) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_X(A8XX_SWIZ_ZERO) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_Y(A8XX_SWIZ_ZERO) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_Z(A8XX_SWIZ_ZERO) |
+        A8XX_TEX_MEMOBJ_3_SWIZ_W(A8XX_SWIZ_ZERO);
+    out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR);
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]) {
     if (!params) return NM_EMIT_ERR_INVALID_ARGUMENT;
     // Same fields, same enum values (NM_A740_* == NM_A830_*: static_asserts below).

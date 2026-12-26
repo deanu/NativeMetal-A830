@@ -43,6 +43,7 @@ NmEmitStatus nm_a8xx_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
                                                 float min_lod_clamp,
                                                 uint32_t out_dwords[16]);
 NmEmitStatus nm_a8xx_pack_texture_descriptor(const NmA740TextureDescParams *params, uint32_t out_dwords[16]);
+NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]);
 
 /* A8XX sampler / UBO / SSBO descriptors (pm4-a830 packers). */
 NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]);
@@ -70,6 +71,10 @@ static inline NmEmitStatus nm_chip_pack_texture_descriptor(uint32_t chip_id, con
                                                            uint32_t out_dwords[16]) {
     return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_texture_descriptor(params, out_dwords)
                                     : nm_a740_pack_texture_descriptor(params, out_dwords);
+}
+static inline NmEmitStatus nm_chip_pack_null_texture_descriptor(uint32_t chip_id, uint32_t out_dwords[16]) {
+    return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_null_texture_descriptor(out_dwords)
+                                    : nm_a740_pack_null_texture_descriptor(out_dwords);
 }
 static inline NmEmitStatus nm_chip_pack_sampler_descriptor(uint32_t chip_id, const NmA740SamplerDescParams *params,
                                                            uint32_t out_dwords[16]) {
