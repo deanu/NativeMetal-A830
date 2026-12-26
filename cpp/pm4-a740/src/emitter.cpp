@@ -4745,7 +4745,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         if (sys_end < hdr.command_count) {
                             bool sys_has_fb_fetch_barrier = false;
+                            uint32_t sys_fb_mask = 0u;
                             for (uint32_t j = ci + 1u; j < sys_end; ++j) {
+                                sys_fb_mask |= bind_fb_fetch_mask(commands[j]);
                                 if (commands[j].opcode == NM_CMD_BARRIER) {
                                     sys_has_any_barrier = true;
                                     if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
@@ -4753,7 +4755,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                 }
                             }
-                            const uint32_t sys_fb_mask = scan_pass_fb_fetch_mask(ci, sys_end);
                             // A barrier-only FBF pass (a fragment->fragment render-target barrier with no
                             // reflected [[color(n)]]) has mask 0 but still reads its attachment. The GMEM path
                             // uses eff_mask = mask ? mask : 1u (see pack_fb_fetch_descriptors at the GMEM record);
