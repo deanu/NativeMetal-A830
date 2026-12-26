@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
+extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size_t planeIndex);
 #include <CommonCrypto/CommonDigest.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -36262,9 +36263,24 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     size_t bpr = (planeCount > 0)
         ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
         : IOSurfaceGetBytesPerRow(iosurface);
+    size_t planeWidth = (planeCount > 0)
+        ? IOSurfaceGetWidthOfPlane(iosurface, plane)
+        : IOSurfaceGetWidth(iosurface);
     size_t planeHeight = (planeCount > 0)
         ? IOSurfaceGetHeightOfPlane(iosurface, plane)
         : IOSurfaceGetHeight(iosurface);
+    const uint32_t planeCompressionType = (planeCount > 0)
+        ? IOSurfaceGetCompressionTypeOfPlane(iosurface, plane)
+        : 0u;
+    const size_t planeBpe = (planeCount > 0)
+        ? IOSurfaceGetBytesPerElementOfPlane(iosurface, plane)
+        : IOSurfaceGetBytesPerElement(iosurface);
+    const size_t planeElemW = (planeCount > 0)
+        ? IOSurfaceGetElementWidthOfPlane(iosurface, plane)
+        : IOSurfaceGetElementWidth(iosurface);
+    const size_t planeElemH = (planeCount > 0)
+        ? IOSurfaceGetElementHeightOfPlane(iosurface, plane)
+        : IOSurfaceGetElementHeight(iosurface);
     void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
     size_t plane1Bpr = bindBiPlanarYCbCr ? IOSurfaceGetBytesPerRowOfPlane(iosurface, 1) : 0;
     size_t plane1Height = bindBiPlanarYCbCr ? IOSurfaceGetHeightOfPlane(iosurface, 1) : 0;
@@ -36338,14 +36354,48 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const uint64_t planeOffsetFromPage = (uint64_t)planeAddr - pageAlignedBase;
     const uint64_t planeRegionLimit = nextPlaneRel - planeRelToSurf;
-    const uint64_t rawPlaneBytes = (uint64_t)bpr * (uint64_t)planeHeight;
+    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
+
+    // M2-2: Match onepluspad-2pro-macos `SurfacePixels.h` UBWC 5.0 scanout contract:
+    // A single-plane 4 B/px compressed IOSurface (e.g. WindowServer '&BGA' Agx/Universal
+    // scanout) with width >= 64, 4 KiB-aligned plane offset, and enough room for
+    // flags + macrotiles is scanned out directly by Sm8750Dpu as UBWC 5.0 (NM_LAYOUT_UBWC_4).
+    BOOL isCompressedUbwc = NO;
+    NmA740Ubwc4Layout ubwcLayout{};
+    if (planeCompressionType != 0u && planeCount == 1 && !bindBiPlanarYCbCr &&
+        desc.textureType == MTLTextureType2D && desc.width == planeWidth && desc.height == planeHeight &&
+        planeWidth >= 64u && (planeRelToSurf & 4095ULL) == 0ULL && (planeOffsetFromPage & 4095ULL) == 0ULL) {
+        const size_t elemPixels = (planeElemW * planeElemH) ? (planeElemW * planeElemH) : 1u;
+        const size_t bpp = (planeBpe % elemPixels == 0u) ? (planeBpe / elemPixels) : 0u;
+        if (bpp == 4u &&
+            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB ||
+             fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB ||
+             fmt == NM_FMT_BGR10A2_UNORM || fmt == NM_FMT_RGB10A2_UNORM) &&
+            nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, 1u,
+                                         &ubwcLayout) == NM_EMIT_OK &&
+            ubwcLayout.total_bo_bytes <= planeRegionLimit &&
+            planeRelToSurf + ubwcLayout.total_bo_bytes <= (uint64_t)allocSize) {
+            isCompressedUbwc = YES;
+            bpr = (size_t)ubwcLayout.pixel_pitch;
+        }
+    }
+    if (!isCompressedUbwc && planeCompressionType != 0u && planeCompressionType != 2u /* Agx */) {
+        const size_t elemPixels = (planeElemW * planeElemH) ? (planeElemW * planeElemH) : 1u;
+        const size_t bpp = (planeBpe % elemPixels == 0u) ? (planeBpe / elemPixels) : 0u;
+        if (bpp > 0u && planeWidth > 0u) {
+            bpr = (planeWidth * bpp + 63u) & ~(size_t)63u;
+        }
+    }
+
+    const uint64_t rawPlaneBytes = isCompressedUbwc
+        ? ubwcLayout.total_bo_bytes
+        : ((uint64_t)bpr * (uint64_t)planeHeight);
     const uint64_t planeBytes = (rawPlaneBytes <= planeRegionLimit) ? rawPlaneBytes : planeRegionLimit;
     if (planeBytes == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
         return nil;
     }
 
-    const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt : nm_v2_map_mtl_pixel_format(rawMtlFmt);
     const uint32_t surfId = IOSurfaceGetID(iosurface);
     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
     const NMV2PhysRange p0PhysRange =
@@ -36385,7 +36435,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
     }
 
-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+    const BOOL p0NeedsShadow = isCompressedUbwc ? NO : nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
     const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
 
     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
@@ -36460,7 +36510,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         }
 
         uint64_t viewBytes = planeBytes;
-        if (planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+        if (!isCompressedUbwc && planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
             const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
             if (bpr > 0 && alignedH <= UINT64_MAX / (uint64_t)bpr) {
                 const uint64_t gmemPaddedBytes = (uint64_t)bpr * alignedH;
@@ -36472,12 +36522,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                 }
             }
         }
+        const uint16_t viewLayout = isCompressedUbwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
         NmV2ResourceInfo activeInfo{};
-        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
-                                                          root->_res.token_kind, root->_res.token_flags,
-                                                          NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
-                                                          fmt, (uint32_t)desc.width, (uint32_t)desc.height,
-                                                          (uint32_t)bpr, &activeInfo);
+        const int32_t viewRc = nm_v2_resource_create_view_with_layout(
+            st->_dev, root->_res.token_id, root->_res.token_generation,
+            root->_res.token_kind, root->_res.token_flags,
+            NM_RES_EXTERNAL_IOSURFACE, viewLayout, planeOffsetFromPage, viewBytes,
+            fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+            (uint32_t)bpr, &activeInfo);
         if (viewRc != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
             [st _releaseIoSurfaceRoot:root];
@@ -36518,6 +36570,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_bytesPerImage = (NSUInteger)planeBytes;
         tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
         tex->_nmPixelFormat = fmt;
+        tex->_layout = viewLayout;
         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         if (nm_v2_diag_trace_enabled()) {
