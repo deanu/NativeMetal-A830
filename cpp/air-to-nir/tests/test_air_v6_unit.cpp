@@ -3595,7 +3595,7 @@ bool test_resource_array_args_and_texture_provenance(struct ir3_compiler *ir3) {
 // An LLVM opaque pointer (TYPE_OPAQUE_POINTER) has no element type; the reader leaves elem_type = 0.
 // When type 0 is itself such a pointer, a texture argument typed as that pointer must bind as a plain
 // texture instead of being taken for a pointer to a resource array (which recursed without bound).
-bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
+bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3, const char *intrinsic, bool query) {
     ModBuilder mb;
     AirType op;
     op.kind = TypeKind::Pointer;
@@ -3605,19 +3605,19 @@ bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
     const uint32_t tp_opaque = mb.add_type(op); // type 0 aliases its own (unset) element type
     const uint32_t tf32 = mb.t_float();
     const uint32_t tf2 = mb.t_vec(tf32, 2);
-    const uint32_t tf4 = mb.t_vec(tf32, 4);
+    const uint32_t result_type = query ? tf32 : mb.t_vec(tf32, 4);
     const uint32_t t_smp_op = mb.t_opaque("struct._sampler_t");
     const uint32_t tp_smp = mb.t_ptr(t_smp_op, 2);
-    const uint32_t sam_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
-    const uint32_t fn_sam = mb.add_func("air.sample_texture_2d.v4f32", sam_t, true);
-    const uint32_t main_t = mb.t_fn(tf4, {tp_opaque, tp_smp, tf2});
+    const uint32_t sam_t = mb.t_fn(result_type, {tp_opaque, tp_smp, tf2});
+    const uint32_t fn_sam = mb.add_func(intrinsic, sam_t, true);
+    const uint32_t main_t = mb.t_fn(result_type, {tp_opaque, tp_smp, tf2});
     const uint32_t fidx = mb.add_func("opaque_tex_fs", main_t, false);
     mb.begin_func_body(fidx, 1);
     const auto &args = mb.mod.functions[fidx].arg_value_ids;
-    AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = tf4; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
+    AirInst sam{}; sam.kind = InstKind::Call; sam.type_id = result_type; sam.callee_val_id = mb.mod.functions[fn_sam].value_id;
     sam.operands = {args[0], args[1], args[2]};
     const uint32_t col = mb.emit(fidx, 0, sam);
-    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {col};
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = result_type; ret.operands = {col};
     mb.emit(fidx, 0, ret, false);
 
     AirEntryPointMeta ep;
@@ -3638,12 +3638,12 @@ bool test_opaque_pointer_texture_arg(struct ir3_compiler *ir3) {
     for (const auto &b : res.meta.bindings) {
         if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot == 32u) ++tex_binds;
     }
-    if (res.status != NM_AIR_OK || tex_binds != 1u || res.disasm_text.find("sam") == std::string::npos) {
+    if (res.status != NM_AIR_OK || tex_binds != 1u || res.disasm_text.find(query ? "getlod" : "sam") == std::string::npos) {
         std::fprintf(stderr, "[FAIL] opaque-ptr texture arg: st=%d tex_binds=%u err=%s\n%s\n",
                      res.status, tex_binds, res.error_detail.c_str(), res.disasm_text.c_str());
         return false;
     }
-    std::printf("[PASS] opaque-pointer texture argument binds as a single texture (slot 32)\n");
+    std::printf("[PASS] %s binds as a single texture (slot 32)\n", intrinsic);
     return true;
 }
 
@@ -5163,7 +5163,9 @@ int main() {
     if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
     if (!test_fc_harvest_log()) ++failures;
     if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
-    if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
+    if (!test_opaque_pointer_texture_arg(ir3, "air.sample_texture_2d.v4f32", false)) ++failures;
+    if (!test_opaque_pointer_texture_arg(ir3, "air.calculate_clamped_lod_texture_2d", true)) ++failures;
+    if (!test_opaque_pointer_texture_arg(ir3, "air.calculate_unclamped_lod_texture_2d", true)) ++failures;
     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
     if (!test_inspect_reflection_struct_array_and_unused()) ++failures;
     if (!test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(ir3)) ++failures;

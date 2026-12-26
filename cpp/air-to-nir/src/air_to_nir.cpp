@@ -4074,6 +4074,11 @@ private:
         return true;
     }
 
+    static bool is_lod_query(const std::string &name) {
+        return name == "air.calculate_clamped_lod_texture_2d" ||
+               name == "air.calculate_unclamped_lod_texture_2d";
+    }
+
     bool lower_texture_call(const std::string &name,
                             const AirInst &inst,
                             const std::vector<AirVal> &args,
@@ -4252,7 +4257,8 @@ private:
         bool handled_sel = false;
         if (!dispatch_selected_arg(0u, handled_sel)) return false;
         if (handled_sel) return true;
-        const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
+        const bool query_lod = is_lod_query(name);
+        const bool uses_sampler_arg = query_lod || starts_with(name, "air.sample_texture_") ||
                                       starts_with(name, "air.sample_depth_") ||
                                       starts_with(name, "air.sample_compare_") ||
                                       starts_with(name, "air.gather_");
@@ -4661,7 +4667,7 @@ private:
         }
 
         // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+        if (is_lod_query(name) || starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") || starts_with(name, "air.gather_")) {
             if (args.size() < 3 || !args[1].is_ptr) {
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
@@ -4717,7 +4723,14 @@ private:
             nir_def *dyn_is_lod = nullptr;
             nir_def *dyn_lod_or_bias = nullptr;
 
-            if (is_grad && ai + 1 < args.size() && args[ai].ssa && args[ai + 1].ssa) {
+            if (query_lod) {
+                // AIR passes an access qualifier after UV, not sampling options.
+                if (entry_.stage != AirStage::Fragment || is_array || dim != GLSL_SAMPLER_DIM_2D ||
+                    coord->num_components != 2 || dbs != 32 || dnc != 1 || !dfp) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid 2D LOD query");
+                }
+                op = nir_texop_lod;
+            } else if (is_grad && ai + 1 < args.size() && args[ai].ssa && args[ai + 1].ssa) {
                 op = nir_texop_txd;
                 ddx_val = args[ai++].ssa;
                 ddy_val = args[ai++].ssa;
@@ -4853,6 +4866,10 @@ private:
                 const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
                 nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
                 nir_builder_instr_insert(&b_, &tex->instr);
+                if (emit_op == nir_texop_lod) {
+                    // NIR returns (clamped, unclamped) before result resizing.
+                    return nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_clamped_") ? 0 : 1);
+                }
                 return (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
             };
 
@@ -5181,7 +5198,7 @@ private:
             _nir_build_barrier(&b_, idx);
             return true;
         }
-        if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+        if (is_lod_query(name) || starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") ||
             starts_with(name, "air.read_texture_") || starts_with(name, "air.read_depth_") ||
             starts_with(name, "air.write_texture_") ||
