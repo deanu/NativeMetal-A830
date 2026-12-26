@@ -4409,6 +4409,16 @@ private:
                                           : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | dbs)
                                                                    : static_cast<nir_alu_type>(nir_type_uint | dbs));
 
+        auto decode_xr = [&](nir_def *v) {
+            if (!dfp || v->num_components != 4 || tex_ptr.metal_index >= 64 ||
+                !(opts_.bgr10_xr_texture_mask & (1ull << tex_ptr.metal_index)))
+                return v;
+            auto *rgb = nir_trim_vector(&b_, nir_f2f32(&b_, v), 3);
+            rgb = nir_fmul_imm(&b_, nir_fadd_imm(&b_, rgb, -xr_zero), 1.0 / xr_codes_per_unit);
+            return nir_f2fN(&b_, nir_vector_insert_imm(&b_, nir_pad_vec4(&b_, rgb),
+                                                       nir_imm_float(&b_, 1), 3), v->bit_size);
+        };
+
         // New AIR carries a trailing access enum. Older signatures may end
         // directly in a mip level (including level 3), so require both operands.
         auto read_write = [&](size_t level_idx) {
@@ -4986,6 +4996,7 @@ private:
 
                 color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
             }
+            color_res = decode_xr(color_res);
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
@@ -5279,6 +5290,7 @@ private:
             } else {
                 color_res = emit_sample_tex(op, lod_val, bias_val, min_lod_val);
             }
+            if (!is_gather && !is_compare && !query_lod) color_res = decode_xr(color_res);
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
@@ -6915,6 +6927,15 @@ private:
                 // collides with FRAG_RESULT_DEPTH (0) inside ir3_find_output_regid()!
                 if (om.kind == AirOutputKind::RenderTarget) {
                     idx.base = static_cast<int>(next_fout++);
+                    if (om.rt_index < 8 && (opts_.bgr10_xr_render_mask & (1u << om.rt_index)) &&
+                        is_fp_type(val.type_id)) {
+                        auto *wide = nir_f2f32(&b_, v);
+                        auto *rgb = nir_trim_vector(&b_, wide, std::min<unsigned>(3, v->num_components));
+                        rgb = nir_fadd_imm(&b_, nir_fmul_imm(&b_, rgb, xr_codes_per_unit), xr_zero);
+                        v = v->num_components == 4 ? nir_vector_insert_imm(&b_, nir_pad_vec4(&b_, rgb),
+                                                                           nir_channel(&b_, wide, 3), 3) : rgb;
+                        idx.src_type = nir_type_float32;
+                    }
                     idx.io_semantics.location = FRAG_RESULT_DATA0 + om.rt_index;
                     idx.io_semantics.dual_source_blend_index = om.rt_color_idx;
                 } else if (om.kind == AirOutputKind::Depth) {

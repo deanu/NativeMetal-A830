@@ -43,12 +43,17 @@ struct StitchGraphDef {
     std::unordered_map<std::string, LinkedFunctionTarget> functions;
 };
 
+inline constexpr double xr_codes_per_unit = 510.0 / 1023.0;
+inline constexpr double xr_zero = 384.0 / 1023.0;
+
 struct LoweringOptions {
     bool allow_fp16 = true;
     bool bindless = true;
     bool fs_desc_set_1 = false;
     uint32_t cubic_sampler_mask = 0;
     const NmAirStageInput *stage_input = nullptr;
+    uint64_t bgr10_xr_texture_mask = 0;
+    uint32_t bgr10_xr_render_mask = 0;
     bool single_sample = false;
     bool cs_mip_views = false;
     bool tier2_argbuf = false;
