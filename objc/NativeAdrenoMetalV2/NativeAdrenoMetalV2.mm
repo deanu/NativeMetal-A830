@@ -40855,11 +40855,28 @@ static void nm_v2_fill_base_limits(id device);
     return nil;
 }
 
-// A library of this device as an MTLDynamicLibrary, so clients can pass it in preloadedLibraries /
-// insertLibraries / MTLCompileOptions.libraries; its functions are linked by air-to-nir at pipeline
-// compile time like MTLLinkedFunctions. (supportsDynamicLibraries stays NO: there is no separate
-// dynamic-library binary or runtime symbol resolution.)
+static id<MTLDynamicLibrary> nm_v2_wrap_library(id<MTLDevice> device, id<MTLLibrary> library) {
+    NMV2Library *lib = (NMV2Library *)library;
+    NMV2DynamicLibrary *dl = [[NMV2DynamicLibrary alloc] init];
+    dl->_device = device;
+    dl->_library = lib;
+    NSString *installName = lib.installName.length > 0 ? lib.installName : lib.label;
+    dl->_installName = installName.length > 0 ? [installName copy] : @"NativeAdrenoMetalV2.metallib";
+    dl.label = lib.label;
+    return dl;
+}
+
+static id<MTLDynamicLibrary> nm_v2_dynamic_library_unsupported(NSError **error) {
+    if (error) {
+        *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
+                                     code:MTLDynamicLibraryErrorUnsupported
+                                 userInfo:@{NSLocalizedDescriptionKey: @"This device does not support dynamic libraries."}];
+    }
+    return nil;
+}
+
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+    if (![self supportsDynamicLibraries]) return nm_v2_dynamic_library_unsupported(error);
     if (![library isKindOfClass:[NMV2Library class]]) {
         if (error) {
             *error = [NSError errorWithDomain:MTLDynamicLibraryDomain
@@ -40868,16 +40885,10 @@ static void nm_v2_fill_base_limits(id device);
         }
         return nil;
     }
-    NMV2Library *lib = (NMV2Library *)library;
-    NMV2DynamicLibrary *dl = [[NMV2DynamicLibrary alloc] init];
-    dl->_device = (id<MTLDevice>)self;
-    dl->_library = lib;
-    NSString *installName = lib.installName.length > 0 ? lib.installName : lib.label;
-    dl->_installName = installName.length > 0 ? [installName copy] : @"NativeAdrenoMetalV2.metallib";
-    dl.label = lib.label;
-    return dl;
+    return nm_v2_wrap_library((id<MTLDevice>)self, library);
 }
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    if (![self supportsDynamicLibraries]) return nm_v2_dynamic_library_unsupported(error);
     id<MTLLibrary> lib = [self newLibraryWithURL:url error:error];
     if (!lib) return nil;
     NMV2DynamicLibrary *dl = (NMV2DynamicLibrary *)[self newDynamicLibrary:lib error:error];
@@ -41147,6 +41158,11 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
         ((void (*)(id, SEL))objc_msgSend)(deviceObj, initFQ);
     }
     return (id<MTLDevice>)deviceObj;
+}
+
+// Exercise the static linker independently of public dynamic-library support.
+extern "C" id<MTLDynamicLibrary> nm_v2_host_test_wrap_library(id<MTLDevice> device, id<MTLLibrary> library) {
+    return nm_v2_wrap_library(device, library);
 }
 
 // Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing
