@@ -12309,6 +12309,22 @@ mod tests {
     }
 
     #[test]
+    fn xr10_format_and_storage() {
+        for (metal, expected, bytes) in [
+            (550, PixelFormat::Rgba16Float, 8),
+            (551, PixelFormat::Rgba16Float, 8),
+            (552, PixelFormat::Bgra10XrUnorm, 8),
+            (553, PixelFormat::Bgra10XrSrgb, 8),
+            (554, PixelFormat::Bgr10XrUnorm, 4),
+            (555, PixelFormat::Bgr10XrSrgb, 4),
+        ] {
+            let fmt = nm_v2_map_mtl_pixel_format(metal);
+            assert_eq!(fmt, expected as u16);
+            assert_eq!(nm_v2_bytes_per_pixel(fmt), bytes);
+        }
+    }
+
+    #[test]
     fn bgr10a2_unorm_texture_alloc_and_format_map() {
         assert_eq!(nm_v2_map_mtl_pixel_format(94), PixelFormat::Bgr10A2Unorm as u16);
         let mut dev: *mut NmV2Device = core::ptr::null_mut();
