@@ -282,6 +282,7 @@ public:
         if constexpr (!nm::kPm4Gen8) dirty_domains_ |= domains;
         else (void)domains;
     }
+    void set_pass_draw_dirty_mask(uint32_t mask) { pass_draw_dirty_mask_ = mask; }
     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
     // W12 G11 (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent): true when the last dword run written into
     // the current segment is a bare CP_WAIT_FOR_IDLE (pkt7, 0 payload). Every other emit clears it. Lets a
@@ -419,6 +420,7 @@ private:
     bool barrier_wfi_done_ = false;
     bool last_pkt_was_wfi_ = false;  // W12 G11, see last_pkt_was_wfi()
     uint32_t dirty_domains_ = NM_DIRTY_ALL;
+    uint32_t pass_draw_dirty_mask_ = NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_UCHE_WRITE;
     uint32_t current_segment_ib2_dwords_ = 0;
     uint32_t active_pass_id_ = 0;
     bool pass_unsplittable_ = false;
