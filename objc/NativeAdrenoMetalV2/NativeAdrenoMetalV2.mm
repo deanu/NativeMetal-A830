@@ -52,7 +52,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
-#include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+#include "Scanout.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
@@ -36319,7 +36319,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
 
-    if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeHeight == 0) {
+    if (!surfBase || !planeBase || allocSize == 0 || planeHeight == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
         return nil;
     }
@@ -36362,22 +36362,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // flags + macrotiles is scanned out directly by Sm8750Dpu as UBWC 5.0 (NM_LAYOUT_UBWC_4).
     BOOL isCompressedUbwc = NO;
     NmA740Ubwc4Layout ubwcLayout{};
-    if (planeCompressionType != 0u && planeCount == 1 && !bindBiPlanarYCbCr &&
-        desc.textureType == MTLTextureType2D && desc.width == planeWidth && desc.height == planeHeight &&
-        planeWidth >= 64u && (planeRelToSurf & 4095ULL) == 0ULL && (planeOffsetFromPage & 4095ULL) == 0ULL) {
-        const size_t elemPixels = (planeElemW * planeElemH) ? (planeElemW * planeElemH) : 1u;
-        const size_t bpp = (planeBpe % elemPixels == 0u) ? (planeBpe / elemPixels) : 0u;
-        if (bpp == 4u &&
-            (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB ||
-             fmt == NM_FMT_RGBA8_UNORM || fmt == NM_FMT_RGBA8_UNORM_SRGB ||
-             fmt == NM_FMT_BGR10A2_UNORM || fmt == NM_FMT_RGB10A2_UNORM) &&
-            nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, 1u, 1u, 1u,
-                                         &ubwcLayout) == NM_EMIT_OK &&
-            ubwcLayout.total_bo_bytes <= planeRegionLimit &&
-            planeRelToSurf + ubwcLayout.total_bo_bytes <= (uint64_t)allocSize) {
-            isCompressedUbwc = YES;
-            bpr = (size_t)ubwcLayout.pixel_pitch;
+    if (planeCompressionType && planeCount == 1 && !bindBiPlanarYCbCr) {
+        const size_t elemPixels = std::max<size_t>(1, planeElemW * planeElemH);
+        if (planeBpe % elemPixels == 0 && planeBpe / elemPixels == 4) {
+            const auto view = scanoutView(planeWidth, planeHeight, planeRelToSurf, planeRegionLimit,
+                                          planeOffsetFromPage, desc.width, desc.height, fmt, ubwcLayout);
+            if (view == ScanoutView::Incompatible) {
+                nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "ubwc_view_mismatch", desc, fmt, -1);
+                return nil;
+            }
+            isCompressedUbwc = view == ScanoutView::Ubwc;
+            if (isCompressedUbwc) bpr = ubwcLayout.pixel_pitch;
         }
+    }
+    // A compressed plane gets its pitch from the layout, not the linear row hint.
+    if (!bpr) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
+        return nil;
     }
     if (!isCompressedUbwc && planeCompressionType != 0u && planeCompressionType != 2u /* Agx */) {
         const size_t elemPixels = (planeElemW * planeElemH) ? (planeElemW * planeElemH) : 1u;
