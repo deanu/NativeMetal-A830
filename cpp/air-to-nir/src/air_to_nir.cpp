@@ -4360,6 +4360,16 @@ private:
                                           : (contains(name, ".s.") ? static_cast<nir_alu_type>(nir_type_int | dbs)
                                                                    : static_cast<nir_alu_type>(nir_type_uint | dbs));
 
+        // New AIR carries a trailing access enum. Older signatures may end
+        // directly in a mip level (including level 3), so require both operands.
+        auto read_write = [&](size_t level_idx) {
+            constexpr unsigned rw = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+            uint64_t access = 0;
+            return (tex_ptr.access & rw) == rw ||
+                   (args.size() >= level_idx + 2 && args.back().ssa &&
+                    eval_const_u64(args.back().ssa, access) && access == 3);
+        };
+
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
             if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
@@ -4445,6 +4455,7 @@ private:
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
+                if (read_write(color_arg_idx + 1)) idx.access = ACCESS_COHERENT;
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
             } else {
                 struct _nir_image_store_indices idx{};
@@ -4452,6 +4463,7 @@ private:
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
+                if (read_write(color_arg_idx + 1)) idx.access = ACCESS_COHERENT;
                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
                                        coord, eff_sample_idx, color, lod, idx);
             }
@@ -4694,34 +4706,65 @@ private:
             }
             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
 
-            std::vector<nir_tex_src> srcs;
-            if (opts_.bindless) {
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
-            }
-            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
-            const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
-            if (lower_ms_to_1x) {
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
-            } else if (is_ms) {
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, extra));
-            } else if (dim != GLSL_SAMPLER_DIM_BUF) {
-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, extra));
-            }
+            nir_def *color_res = nullptr;
+            if (!is_depth && !is_ms && read_write(ai)) {
+                // Pair STIB with LDIB through the same image descriptor. A TXF
+                // may hit stale texture cache lines even across image.fence().
+                auto setup = [&](auto &idx) {
+                    idx.image_dim = dim;
+                    idx.image_array = is_array;
+                    idx.format = PIPE_FORMAT_NONE;
+                    idx.access = ACCESS_COHERENT;
+                    idx.dest_type = dfp ? nir_type_float32 :
+                        (contains(name, ".s.") ? nir_type_int32 : nir_type_uint32);
+                };
+                auto *xyzw = resize_vec(coord, 4);
+                auto *sample = nir_imm_int(&b_, 0);
+                if (dim == GLSL_SAMPLER_DIM_BUF) extra = sample;
+                if (opts_.bindless) {
+                    struct _nir_bindless_image_load_indices idx{};
+                    setup(idx);
+                    color_res = _nir_build_bindless_image_load(&b_, 4, 32,
+                        make_tex_bindless_handle(rtex_ptr), xyzw, sample, extra, idx);
+                } else {
+                    struct _nir_image_load_indices idx{};
+                    setup(idx);
+                    color_res = _nir_build_image_load(&b_, 4, 32,
+                        nir_imm_int(&b_, rtex_ptr.metal_index), xyzw, sample, extra, idx);
+                }
+                color_res = resize_vec(color_res, dnc);
+                if (dbs != 32)
+                    color_res = dfp ? nir_f2fN(&b_, color_res, dbs) : nir_u2uN(&b_, color_res, dbs);
+            } else {
+                std::vector<nir_tex_src> srcs;
+                if (opts_.bindless) {
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
+                }
+                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
+                const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+                if (lower_ms_to_1x) {
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
+                } else if (is_ms) {
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_ms_index, extra));
+                } else if (dim != GLSL_SAMPLER_DIM_BUF) {
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, extra));
+                }
 
-            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
-            tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
-            tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
-            tex->is_array = is_array;
-            tex->is_shadow = false;
-            tex->coord_components = static_cast<uint8_t>(ccomps);
-            tex->dest_type = dest_alu;
-            if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
-            for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
-            const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
-            nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
-            nir_builder_instr_insert(&b_, &tex->instr);
+                nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+                tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
+                tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
+                tex->is_array = is_array;
+                tex->is_shadow = false;
+                tex->coord_components = static_cast<uint8_t>(ccomps);
+                tex->dest_type = dest_alu;
+                if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+                for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+                const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+                nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
+                nir_builder_instr_insert(&b_, &tex->instr);
 
-            nir_def *color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+                color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+            }
             out.type_id = inst.type_id;
             if (returns_sparse_struct) {
                 out.is_agg = true;
