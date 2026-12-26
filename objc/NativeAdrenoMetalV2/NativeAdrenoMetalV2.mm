@@ -40979,46 +40979,48 @@ static void nm_v2_fill_base_limits(id device) {
 }
 
 static void nm_v2_register_spi_protocols(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        struct Entry {
-            const char *className;
-            const char *protoName;
-        };
-        const Entry entries[] = {
-            {"NMV2CommandQueue", "MTLCommandQueueSPI"},
-            {"NMV2CommandBuffer", "MTLCommandBufferSPI"},
-            {"NMV2Buffer", "MTLResourceSPI"},
-            {"NMV2Buffer", "MTLBufferSPI"},
-            {"NMV2Texture", "MTLResourceSPI"},
-            {"NMV2Texture", "MTLTextureSPI"},
-            {"NMV2Heap", "MTLHeapSPI"},
-            {"NMV2RenderCommandEncoder", "MTLRenderCommandEncoderSPI"},
-            {"NMV2ComputeCommandEncoder", "MTLComputeCommandEncoderSPI"},
-            {"NMV2BlitCommandEncoder", "MTLBlitCommandEncoderSPI"},
-            {"NMV2RenderPipelineState", "MTLRenderPipelineStateSPI"},
-            {"NMV2ComputePipelineState", "MTLComputePipelineStateSPI"},
-            {"NMV2SamplerState", "MTLSamplerStateSPI"},
-            {"NMV2DepthStencilState", "MTLDepthStencilStateSPI"},
-            {"NMV2Fence", "MTLFenceSPI"},
-            {"NMV2Event", "MTLEventSPI"},
-            {"NMV2SharedEvent", "MTLEventSPI"},
-            {"NMV2SharedEvent", "MTLSharedEventSPI"},
-            {"NMV2Library", "MTLLibrarySPI"},
-            {"NMV2Function", "MTLFunctionSPI"},
-            {"NMV2ResourceGroup", "MTLResourceGroupSPI"},
-            {"NMV2VisibleFunctionTable", "MTLResourceSPI"},
-            {"NMV2VisibleFunctionTable", "MTLVisibleFunctionTableSPI"},
-            {"NMV2ResidencySet", "MTLResidencySetSPI"},
-        };
-        for (const Entry &e : entries) {
-            Class c = objc_getClass(e.className);
-            Protocol *p = objc_getProtocol(e.protoName);
-            if (c && p) {
-                class_addProtocol(c, p);
-            }
+    // Use an atomic guard instead of dispatch_once because evaluating `[NMV2... class]`
+    // triggers `+[NMV2Object initialize]`, which re-enters this function.
+    static std::atomic<bool> started{false};
+    if (started.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    struct Entry {
+        Class cls;
+        const char *protoName;
+    };
+    const Entry entries[] = {
+        {[NMV2CommandQueue class], "MTLCommandQueueSPI"},
+        {[NMV2CommandBuffer class], "MTLCommandBufferSPI"},
+        {[NMV2Buffer class], "MTLResourceSPI"},
+        {[NMV2Buffer class], "MTLBufferSPI"},
+        {[NMV2Texture class], "MTLResourceSPI"},
+        {[NMV2Texture class], "MTLTextureSPI"},
+        {[NMV2Heap class], "MTLHeapSPI"},
+        {[NMV2RenderCommandEncoder class], "MTLRenderCommandEncoderSPI"},
+        {[NMV2ComputeCommandEncoder class], "MTLComputeCommandEncoderSPI"},
+        {[NMV2BlitCommandEncoder class], "MTLBlitCommandEncoderSPI"},
+        {[NMV2RenderPipelineState class], "MTLRenderPipelineStateSPI"},
+        {[NMV2ComputePipelineState class], "MTLComputePipelineStateSPI"},
+        {[NMV2SamplerState class], "MTLSamplerStateSPI"},
+        {[NMV2DepthStencilState class], "MTLDepthStencilStateSPI"},
+        {[NMV2Fence class], "MTLFenceSPI"},
+        {[NMV2Event class], "MTLEventSPI"},
+        {[NMV2SharedEvent class], "MTLEventSPI"},
+        {[NMV2SharedEvent class], "MTLSharedEventSPI"},
+        {[NMV2Library class], "MTLLibrarySPI"},
+        {[NMV2Function class], "MTLFunctionSPI"},
+        {[NMV2ResourceGroup class], "MTLResourceGroupSPI"},
+        {[NMV2VisibleFunctionTable class], "MTLResourceSPI"},
+        {[NMV2VisibleFunctionTable class], "MTLVisibleFunctionTableSPI"},
+        {[NMV2ResidencySet class], "MTLResidencySetSPI"},
+    };
+    for (const Entry &e : entries) {
+        Protocol *p = objc_getProtocol(e.protoName);
+        if (e.cls && p) {
+            class_addProtocol(e.cls, p);
         }
-    });
+    }
 }
 
 static Class nm_v2_metal_device_class(void) {
@@ -41030,9 +41032,19 @@ static Class nm_v2_metal_device_class(void) {
         if (!base) base = [NSObject class];
         Class cls = objc_allocateClassPair(base, "NMV2MetalDevice", 0);
         if (!cls) {
-            cls = objc_getClass("NMV2MetalDevice");
-            deviceCls = cls;
-            return;
+            // Another NMAdrenoMetal.bundle image is already loaded in this process (e.g.
+            // system-installed NMAdrenoMetal.bundle + `--driver /var/tmp/.../NMAdrenoMetal.bundle`).
+            // Never reuse the other image's NMV2MetalDevice class, because its methods look up the
+            // other image's static `&kNMV2DeviceStateKey` associated-object key.
+            char uniqueName[64];
+            snprintf(uniqueName, sizeof(uniqueName), "NMV2MetalDevice_%p",
+                     (const void *)&kNMV2DeviceStateKey);
+            cls = objc_allocateClassPair(base, uniqueName, 0);
+            if (!cls) {
+                cls = objc_getClass(uniqueName);
+                deviceCls = cls;
+                return;
+            }
         }
         unsigned count = 0;
         Method *methods = class_copyMethodList([NMV2DeviceMethods class], &count);
