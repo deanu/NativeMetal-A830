@@ -454,7 +454,7 @@ int main(int argc, char **argv) {
                 rd_tex.insert(rd_tex.end(), a, a + 16);
             }
         }
-        // BGR10_XR: same hw format/swap as BGR10A2, sRGB variant sets the SRGB bit.
+        // BGR10_XR: same hw format/swap as BGR10A2, the shader applies sRGB after XR decoding.
         {
             NmA740TextureDescParams p = tex2d(NM_FMT_BGR10_XR_UNORM, 128, 64, 4, 0x1'6600'0000ULL);
             CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "BGR10_XR pack");
@@ -466,8 +466,8 @@ int main(int argc, char **argv) {
             p = tex2d(NM_FMT_BGR10_XR_SRGB, 128, 64, 4, 0x1'6700'0000ULL);
             CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "BGR10_XR sRGB pack");
             CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_10_10_10_2_UNORM) &&
-                      (a[4] & A8XX_TEX_MEMOBJ_4_SRGB) != 0u,
-                  "BGR10_XR sRGB fmt+bit");
+                      (a[4] & A8XX_TEX_MEMOBJ_4_SRGB) == 0u,
+                  "BGR10_XR sRGB linear view");
             rd_tex.insert(rd_tex.end(), a, a + 16);
         }
         if (!g_fail) {
