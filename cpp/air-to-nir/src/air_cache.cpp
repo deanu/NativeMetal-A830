@@ -588,6 +588,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     }
     put_u64(buf, req->bgr10_xr_texture_mask);
     put_u32(buf, req->bgr10_xr_render_mask);
+    put_u32(buf, req->cs_required_threads);
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u8(buf, is_standalone_stitch ? 1u : 0u);
