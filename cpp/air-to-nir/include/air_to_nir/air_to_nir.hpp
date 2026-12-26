@@ -48,6 +48,7 @@ struct LoweringOptions {
     bool bindless = true;
     bool fs_desc_set_1 = false;
     uint32_t cubic_sampler_mask = 0;
+    const NmAirStageInput *stage_input = nullptr;
     bool single_sample = false;
     bool cs_mip_views = false;
     bool tier2_argbuf = false;

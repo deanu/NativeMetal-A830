@@ -1698,6 +1698,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
     lopts.cs_mip_views = (req->flags & NM_AIR_FLAG_CS_MIP_VIEWS) != 0;
     lopts.cubic_sampler_mask = req->cubic_sampler_mask;
+    lopts.stage_input = req->stage_input;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;

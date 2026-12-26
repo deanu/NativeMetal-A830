@@ -178,8 +178,8 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseInstance;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
-        } else if (key == "air.vertex_input") {
-            arg.kind = AirArgKind::VertexInput;
+        } else if (key == "air.vertex_input" || key == "air.stage_in") {
+            arg.kind = key == "air.stage_in" ? AirArgKind::StageIn : AirArgKind::VertexInput;
             uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);

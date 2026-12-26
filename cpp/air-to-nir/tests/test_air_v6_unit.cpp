@@ -5529,6 +5529,44 @@ static bool test_infinite_varyings(ir3_compiler *ir3, float w) {
     return false;
 }
 
+#ifdef NM_AIR_HAS_MESA
+static bool test_stage_input(ir3_compiler *ir3, bool pair) {
+    ModBuilder m;
+    auto tv = m.t_void(), ty = pair ? m.t_vec(m.t_float(), 2) : m.t_int(32);
+    auto f = m.add_func("stage", m.t_fn(tv, {ty, m.t_ptr(ty, 1)}), false);
+    m.begin_func_body(f, 1);
+    auto args = m.mod.functions[f].arg_value_ids;
+    AirInst st{};
+    st.kind = InstKind::Store;
+    st.type_id = tv;
+    st.operands = {args[1], args[0]};
+    m.emit(f, 0, st, false);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_name = "stage";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    ep.inputs = {make_sys_arg(0, AirArgKind::StageIn), make_buf_arg(1, 2, 1)};
+    LoweringOptions opts{};
+    opts.capture_nir = true;
+    NmAirStageInput input{};
+    input.region_buffer = 30;
+    input.attributes[0] = pair ? NmAirStageAttribute{NM_STAGE_USHORT2_UNORM,0,0,4,0}
+                               : NmAirStageAttribute{NM_STAGE_UCHAR,1,0,1,1};
+    opts.stage_input = &input;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    if (r.status || r.meta.bindings.size() != 3 || r.nir_text.find("umin") == std::string::npos) {
+        fprintf(stderr, "[FAIL] stage-in %s %s\n", r.error_detail.c_str(), r.nir_text.c_str());
+        return false;
+    }
+    input.region_buffer = 2;
+    return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts).status == NM_AIR_ERR_INVALID_ARGUMENT;
+}
+#endif
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5560,6 +5598,7 @@ int main() {
     gen8_opts.push_ubo_with_preamble = false;
     auto *gen8 = ir3_compiler_create(nullptr, &gen8_id, gen8_info, &gen8_opts);
     if (!gen8) return 1;
+    for (bool pair : {false,true}) if (!test_stage_input(gen8, pair)) ++failures;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;
     for (unsigned dim : {1,2,3,4}) {

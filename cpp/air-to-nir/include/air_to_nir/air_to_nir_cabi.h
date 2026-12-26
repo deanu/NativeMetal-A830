@@ -194,6 +194,16 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
+enum NmAirStageFormat { NM_STAGE_USHORT2_UNORM = 1, NM_STAGE_UCHAR = 2 };
+typedef struct NmAirStageAttribute {
+    uint32_t format, buffer_index, offset, stride, axis; /* axis 0=X, 1=Y */
+} NmAirStageAttribute;
+
+typedef struct NmAirStageInput {
+    uint32_t region_buffer; /* free SSBO slot, uint4(originX,originY,width,height) */
+    NmAirStageAttribute attributes[31];
+} NmAirStageInput;
+
 typedef struct NmAirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
@@ -224,6 +234,7 @@ typedef struct NmAirCompileRequest {
     const NmAirStitchGraph          *stitched_functions;
     uint32_t                         stitched_function_count;
     uint32_t cubic_sampler_mask;
+    const NmAirStageInput *stage_input;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):

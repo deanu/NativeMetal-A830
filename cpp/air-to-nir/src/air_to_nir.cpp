@@ -1987,6 +1987,50 @@ private:
                 av.ssa = cast_sysval_to_type(grid_sz, tid);
                 break;
             }
+            case AirArgKind::StageIn: {
+                auto *input = opts_.stage_input;
+                const unsigned loc = arg.has_location_index ? arg.location_index : arg.arg_index;
+                if (entry_.stage != AirStage::Compute || !input || loc >= 31)
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "missing compute stage input layout");
+                const auto &a = input->attributes[loc];
+                uint32_t nc = 0, bs = 0;
+                bool fp = false;
+                get_vec_info(tid, nc, bs, fp);
+                const bool pair = a.format == NM_STAGE_USHORT2_UNORM;
+                if (a.axis > 1 || a.buffer_index >= 31 || input->region_buffer >= 31 ||
+                    input->region_buffer == a.buffer_index || !a.stride || bs != 32 ||
+                    !(pair ? (fp && nc == 2) : (a.format == NM_STAGE_UCHAR && !fp && nc == 1)))
+                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "invalid compute stage attribute");
+                for (const auto &other : entry_.inputs)
+                    if (other.kind == AirArgKind::Buffer && other.location_index == input->region_buffer)
+                        return fail(NM_AIR_ERR_INVALID_ARGUMENT, "stage region overlaps kernel buffer");
+                auto *b = &b_;
+                auto load = [&](unsigned slot, nir_def *off, unsigned count, unsigned bits, unsigned align) {
+                    AirArgMeta binding{};
+                    binding.location_index = slot;
+                    binding.address_space = 1;
+                    binding.arg_name = slot == input->region_buffer ? "stage_region" : arg.arg_name;
+                    record_binding(NM_AIR_BIND_BUFFER_DEVICE, binding, slot);
+                    if (!opts_.bindless)
+                        b->shader->info.num_ssbos = std::max(b->shader->info.num_ssbos, uint8_t(slot + 1));
+                    auto *handle = opts_.bindless ? make_bindless_handle(stage_desc_set(), slot)
+                                                  : nir_imm_int(b, slot);
+                    struct _nir_load_ssbo_indices idx{};
+                    idx.access = ACCESS_NON_WRITEABLE;
+                    idx.align_mul = align;
+                    return _nir_build_load_ssbo(b, count, bits, handle, off, idx);
+                };
+                auto *region = load(input->region_buffer, nir_imm_int(b, 0), 4, 32, 4);
+                auto *gid = nir_iadd(b, nir_imul(b, nir_load_workgroup_id(b), nir_load_workgroup_size(b)),
+                                     nir_load_local_invocation_id(b));
+                auto *extent = nir_umax(b, nir_channel(b, region, a.axis + 2), nir_imm_int(b, 1));
+                auto *step = nir_umin(b, nir_channel(b, gid, a.axis), nir_iadd_imm(b, extent, -1));
+                auto *index = nir_iadd(b, nir_channel(b, region, a.axis), step);
+                auto *off = nir_iadd_imm(b, nir_imul_imm(b, index, a.stride), a.offset);
+                auto *raw = load(a.buffer_index, off, nc, pair ? 16 : 8, 1);
+                av.ssa = pair ? nir_fmul_imm(b, nir_u2f32(b, raw), 1.0 / 65535) : nir_u2u32(b, raw);
+                break;
+            }
             case AirArgKind::VertexInput: {
                 uint32_t nc = 1, bs = 32;
                 bool fp = false;
