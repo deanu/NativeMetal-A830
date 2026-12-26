@@ -19539,9 +19539,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLComputePipelineState"; }
 - (id<MTLDevice>)device { return _device; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup {
+    const NSUInteger physWidth = _threadsizeMode ? 128u : 64u;
     if (_hasBarrier) {
         if (_maxWaves > 0u) {
-            const NSUInteger cap = (NSUInteger)_maxWaves * [self threadExecutionWidth];
+            const NSUInteger cap = (NSUInteger)_maxWaves * physWidth;
             return (cap < 1024u) ? ((cap >= 64u) ? cap : 64u) : 1024u;
         }
         // Unknown compiler occupancy for a barrier-using kernel: stay conservative instead of
@@ -19550,7 +19551,10 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     }
     return 1024u;
 }
-- (NSUInteger)threadExecutionWidth { return _threadsizeMode ? 128 : 64; }
+- (NSUInteger)threadExecutionWidth {
+    if (_subgroupSize == 32u) return 32u;
+    return _threadsizeMode ? 128u : 64u;
+}
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedSizeBytes; }
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }
@@ -28418,7 +28422,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     BOOL needDpUpload = NO;
     if (_pipeline->_wgoffsetConstid != 0xFCu) {
         dpVec4 = _pipeline->_wgoffsetConstid / 4u;
-        const uint32_t sgSize = _pipeline->_subgroupSize
+        // Driver params [7]/[11] describe the hardware physical wave size (A830 executes wave64
+        // partitioned into two logical Metal SIMD32 groups, so physical sgSize stays 64 / shift 6).
+        const uint32_t sgSize = (_pipeline->_subgroupSize >= 64u)
             ? _pipeline->_subgroupSize
             : (_pipeline->_threadsizeMode ? 128u : 64u);
         const uint32_t sgShift = (sgSize >= 128u) ? 7u : 6u;
