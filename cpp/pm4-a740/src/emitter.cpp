@@ -4074,7 +4074,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             limits.vsc_bo_va != 0ULL &&
                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
                         bool pass_has_indirect_draw = false;
-                        for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+                        for (uint32_t j = ci + 1u; vsc_bo_ready && j < cur_end_ci; ++j) {
                             const uint16_t op = commands[j].opcode;
                             if (op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
                                 op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
