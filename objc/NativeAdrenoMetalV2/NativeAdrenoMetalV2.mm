@@ -24131,10 +24131,21 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         if (cLoadAction == MTLLoadActionClear) {
             const MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
-            dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
-            dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
-            dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
-            dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            if (cFmt == NM_FMT_BGR10_XR_UNORM) {
+                // Apple XR10 fixed-point encoding (0.0 -> 384/1023, 1.0 -> 894/1023, range [-0.75294, 1.25098]).
+                auto encodeXr10 = [](double v) -> double {
+                    return v * (510.0 / 1023.0) + (384.0 / 1023.0);
+                };
+                dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.red));
+                dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.green));
+                dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.blue));
+                dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            } else {
+                dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
+                dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
+                dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
+                dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            }
         }
         rp.color_count = (uint32_t)(i + 1u);
         activeColorCount += 1u;
@@ -24688,12 +24699,20 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                            ((NM_STORE_ACTION_DONT_CARE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
     }
 
-    if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
+    const BOOL attachmentless = (activeColorCount == 0 && rp.has_depth_stencil == 0);
+    if (derivedWidth == 0 || derivedHeight == 0) {
         NMV2_LOCK(self) {
             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
-                                   @"render pass requires at least one color or depth attachment with non-zero size");
+                                   @"render pass requires non-zero dimensions (from attachments or renderTargetWidth/Height)");
         }
         return nil;
+    }
+    if (attachmentless) {
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        if (passSampleCount == 0u) {
+            const NSUInteger defSamples = desc.defaultRasterSampleCount;
+            passSampleCount = defSamples ? (uint32_t)defSamples : 1u;
+        }
     }
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
