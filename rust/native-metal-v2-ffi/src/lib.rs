@@ -8938,10 +8938,17 @@ fn batch_commit_impl(
             let lrz_on = pm4_lrz_for_chip(d.chip_id);
             let (lrz_scratch_va, lrz_scratch_bytes) =
                 if lrz_on { (lrz_scratch_va, lrz_scratch_bytes) } else { (0, 0) };
-            static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
-                std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+            // On Adreno 830 Gen8, GMEM IB2 tile bodies trigger intermittent CP watchdogs on
+            // multi-pass CBs; inline tile bodies run faster and with 0 recoveries. Allow
+            // explicit override via NM_V2_DISABLE_GMEM_IB2=0 / =1.
+            let is_a830 = d.chip_id == 0x4405_0000 || d.chip_id == 0x4405_0001;
+            static GMEM_IB2_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let env_ib2 = *GMEM_IB2_ENV.get_or_init(|| match std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() {
+                Ok("1") => Some(false),
+                Ok("0") => Some(true),
+                _ => None,
             });
+            let enable_ib2 = env_ib2.unwrap_or(!is_a830);
             let mut lrz_guard = if lrz_on { d.lrz_tracker.lock().ok() } else { None };
             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                 if lrz_reset_tracker {

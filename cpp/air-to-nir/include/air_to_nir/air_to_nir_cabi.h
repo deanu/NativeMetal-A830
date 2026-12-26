@@ -430,6 +430,7 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
+    uint32_t            cs_max_total_threads;        /* [[max_total_threads_per_threadgroup(N)]] (0 if unset) */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
