@@ -14134,7 +14134,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
         return;
     }
-    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    const bool rawXR = _iosurfaceShadowRoot && _iosurfaceShadowRoot->_xr10Planes.format >= 552;
+    const uint16_t fmt = !rawXR && _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format(_desc.pixelFormat);
     const uint32_t bw = nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
@@ -14157,11 +14158,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         // physical pitch (`origBpr`) while holding the root reservation (serializing against any
         // in-flight GPU writeback) and invalidate `_shadowHasValidData`.
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
-        if (sr->_xr10Planes.format) return;
+        if (sr->_xr10Planes.format && !rawXR) return;
+        const size_t physicalPitch = rawXR ? sr->_xr10Planes.rgbPitch : sr->_origBpr;
+        const size_t lastBytes = rawXR ? sr->_xr10Planes.width * bpp : sr->_lastRowCopyBytes;
         NMV2DeviceState *st = nm_v2_state(_device);
         if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
             region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+            xByteOff > physicalPitch || copyRow > physicalPitch - xByteOff) {
             return;
         }
         BOOL faulted = NO;
@@ -14190,11 +14193,11 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 uint8_t *dstPlane = (uint8_t *)surfBase + sr->_physRange.relOffset;
                 const size_t lastDstY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                const size_t lastRowLimit = (lastDstY + 1u < sr->_planeHeight) ? physicalPitch : lastBytes;
                 if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                    const uint64_t dstStartOff = (uint64_t)region.origin.y * (uint64_t)physicalPitch + (uint64_t)xByteOff;
                     (void)nm_v2_copy_2d_rows_safe(
-                        dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                        dstPlane, sr->_physRange.byteExtent, dstStartOff, (uint64_t)physicalPitch, 0ULL, 0ULL,
                         (const uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)srcStride, 0ULL, 0ULL,
                         NO, (size_t)copyRow, (size_t)region.size.height, 1u);
                 }
@@ -14359,7 +14362,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         region.origin.z > ld || region.size.depth > ld - region.origin.z) {
         return;
     }
-    const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+    const bool rawXR = _iosurfaceShadowRoot && _iosurfaceShadowRoot->_xr10Planes.format >= 552;
+    const uint16_t fmt = !rawXR && _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format(_desc.pixelFormat);
     const uint32_t bw = nm_v2_block_width(fmt);
     const uint32_t bh = nm_v2_block_height(fmt);
     const uint32_t bpp = nm_v2_block_size_bytes(fmt);
@@ -14381,11 +14385,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         // #510: Read directly from the real IOSurface after acquiring the shadow root reservation
         // (guaranteeing any pending GPU writeback has already published to the IOSurface).
         NMV2IoSurfaceShadowRoot *sr = _iosurfaceShadowRoot;
-        if (sr->_xr10Planes.format) return;
+        if (sr->_xr10Planes.format && !rawXR) return;
+        const size_t physicalPitch = rawXR ? sr->_xr10Planes.rgbPitch : sr->_origBpr;
+        const size_t lastBytes = rawXR ? sr->_xr10Planes.width * bpp : sr->_lastRowCopyBytes;
         NMV2DeviceState *st = nm_v2_state(_device);
         if (!st || level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
             region.origin.y > sr->_planeHeight || region.size.height > sr->_planeHeight - region.origin.y ||
-            xByteOff > sr->_origBpr || copyRow > sr->_origBpr - xByteOff) {
+            xByteOff > physicalPitch || copyRow > physicalPitch - xByteOff) {
             return;
         }
         BOOL faulted = NO;
@@ -14411,12 +14417,12 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
                 sr->_physRange.byteExtent <= (uint64_t)allocSize - sr->_physRange.relOffset) {
                 const uint8_t *srcPlane = (const uint8_t *)surfBase + sr->_physRange.relOffset;
                 const size_t lastSrcY = (size_t)(region.origin.y + region.size.height - 1u);
-                const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? sr->_origBpr : sr->_lastRowCopyBytes;
+                const size_t lastRowLimit = (lastSrcY + 1u < sr->_planeHeight) ? physicalPitch : lastBytes;
                 if ((size_t)xByteOff <= lastRowLimit && (size_t)copyRow <= lastRowLimit - (size_t)xByteOff) {
-                    const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)sr->_origBpr + (uint64_t)xByteOff;
+                    const uint64_t srcStartOff = (uint64_t)region.origin.y * (uint64_t)physicalPitch + (uint64_t)xByteOff;
                     (void)nm_v2_copy_2d_rows_safe(
                         (uint8_t *)pixelBytes, UINT64_MAX, 0ULL, (uint64_t)dstStride, 0ULL, 0ULL,
-                        srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)sr->_origBpr, 0ULL, 0ULL,
+                        srcPlane, sr->_physRange.byteExtent, srcStartOff, (uint64_t)physicalPitch, 0ULL, 0ULL,
                         NO, (size_t)copyRow, (size_t)region.size.height, 1u);
                 }
             }
@@ -19999,9 +20005,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                 ? (NMV2ComputePipelineState *)cached
                 : nil;
         }
-        if (_variantSpecCache.count >= 16u) {
-            return nil;
-        }
+        // A full local cache must not turn a valid XR binding into an error.
+        // The device cache can still serve the variant.
     }
     id<MTLDevice> dev = _device;
     if (!dev) return nil;
@@ -20033,7 +20038,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
         if (!_variantSpecCache) {
             _variantSpecCache = [[NSMutableDictionary alloc] initWithCapacity:4];
         }
-        _variantSpecCache[key] = result ? (id)result : (id)[NSNull null];
+        if (_variantSpecCache.count < 16u && result) _variantSpecCache[key] = result;
     }
     return result;
 }
@@ -35669,7 +35674,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr10a8_geometry", desc, 0, -1);
             return nil;
         }
-        const size_t first = std::min(planes.rgbOffset, planes.alphaOffset);
+        const size_t first = split ? std::min(planes.rgbOffset, planes.alphaOffset) : planes.rgbOffset;
         const size_t end = !split ? alloc : std::max(planes.rgbOffset + (height - 1) * planes.rgbPitch + width * 4,
                                     planes.alphaOffset + (height - 1) * planes.alphaPitch + width);
         const uint32_t sid = IOSurfaceGetID(iosurface);
