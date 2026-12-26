@@ -4109,6 +4109,10 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
+    if (NM_PM4_GEN8 && (writer.chip_id() == NM_ADRENO830_CHIP_ID ||
+                        writer.chip_id() == NM_ADRENO830_CHIP_ID_KGSL)) {
+        return writer.emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+    }
     return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
 }
 
