@@ -145,6 +145,12 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
                                 uint32_t gpu_access_mask,
                                 uint32_t *out_gpu_access_mask,
                                 NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_alloc_opts(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                                  uint32_t align_bytes, uint16_t pixel_format,
+                                  uint16_t layout, uint32_t width, uint32_t height,
+                                  uint32_t stride_bytes, uint32_t gpu_access_mask,
+                                  uint32_t cpu_write_combined, uint32_t no_cpu,
+                                  NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_alloc_iosurface_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                                           uint32_t align_bytes, uint16_t pixel_format,
                                           uint16_t layout, uint32_t width, uint32_t height,
@@ -152,6 +158,18 @@ int32_t nm_v2_resource_alloc_iosurface_ex(NmV2Device *dev, uint16_t kind, uint64
                                           uint32_t iosurface_id, uint32_t gpu_access_mask,
                                           uint32_t *out_gpu_access_mask,
                                           NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_set_purgeable_state(NmV2Device *dev, uint64_t token_id,
+                                           uint32_t token_generation, uint16_t token_kind,
+                                           uint16_t token_flags, uint32_t state,
+                                           uint32_t *out_prev_state);
+int32_t nm_v2_event_v16_create(NmV2Device *dev, uint64_t initial, uint32_t port,
+                               uint64_t *out_handle, uint32_t *out_value_slot);
+int32_t nm_v2_event_v16_export(NmV2Device *dev, uint64_t handle, uint32_t *out_port);
+int32_t nm_v2_event_v16_signal(NmV2Device *dev, uint64_t handle, uint64_t value);
+int32_t nm_v2_event_v16_value(NmV2Device *dev, uint32_t value_slot, uint64_t *out_value);
+int32_t nm_v2_event_v16_wait(NmV2Device *dev, uint64_t handle, uint32_t value_slot,
+                             uint64_t target_value, uint64_t timeout_ns);
+int32_t nm_v2_event_v16_close(NmV2Device *dev, uint64_t handle);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
 int32_t nm_v2_resource_create_view(NmV2Device *dev,
                                    uint64_t parent_id, uint32_t parent_gen,

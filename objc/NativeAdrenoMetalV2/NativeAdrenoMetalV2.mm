@@ -11091,6 +11091,7 @@ struct NMV2RenderSlotTable {
     CFTimeInterval _kernelEndTime;
     CFTimeInterval _gpuStartTime;
     CFTimeInterval _gpuEndTime;
+    std::vector<IOSurfaceRef> _inUseSurfaces;
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;
@@ -11100,6 +11101,8 @@ struct NMV2RenderSlotTable {
                     allowSplit:(BOOL)allowSplit
                    outDidSplit:(BOOL *)outDidSplit;
 - (void)_registerCommittedShadowWritesIfNeeded;
+- (void)_retainInUseSurfacesAtCommit;
+- (void)_releaseInUseSurfaces;
 - (BOOL)_hasAnyDirectShadowOverlapForDeviceState:(NMV2DeviceState *)st;
 - (BOOL)_appendDeferredCpuBlit:(BOOL (^)(NMV2DeviceState *st, uint64_t selfLeaseId, NSError **outErr))block;
 - (BOOL)_appendDeferredCpuBlitToRootToken:(uint64_t)dstRootToken
@@ -12461,6 +12464,16 @@ static NSData *nm_v2_compile_glir_to_air_mtlb(NSData *glirData,
     return outMtlb;
 }
 
+static inline uint32_t nm_v2_mtl_purgeable_to_v16(MTLPurgeableState s) {
+    if (s == MTLPurgeableStateVolatile) return 1u;
+    if (s == MTLPurgeableStateEmpty) return 2u;
+    return 0u;
+}
+static inline MTLPurgeableState nm_v2_v16_to_mtl_purgeable(uint32_t s) {
+    if (s == 1u) return MTLPurgeableStateVolatile;
+    if (s == 2u) return MTLPurgeableStateEmpty;
+    return MTLPurgeableStateNonVolatile;
+}
 static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s, BOOL purged) {
     if (purged) return MTLPurgeableStateEmpty;
     return (s != 0) ? s : MTLPurgeableStateNonVolatile;
@@ -12537,11 +12550,36 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     }
     return shouldUntrack;
 }
+
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (state == MTLPurgeableStateKeepCurrent) {
         NMV2_LOCK_RAW(_purgeLock) {
             return nm_v2_effective_purge_state(_purgeableState, _backingPurged);
+        }
+    }
+    // M1-5: On v0.16.0+ gpu_abi.h (0x4133), delegate owned standalone BO purgeability directly to
+    // kernel `GpuMethodBoState` so GPU VA and CPU mapping stay stable without BO destroy/recreate.
+    {
+        NmV2ResourceInfo curRes{};
+        BOOL eligible = NO;
+        NMV2_LOCK_RAW(_purgeLock) {
+            eligible = [self _isPurgeableEligibleLocked] && !_backingPurged && _res.token_id != 0;
+            if (eligible) curRes = _res;
+        }
+        if (eligible) {
+            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+            uint32_t prevRaw = 0u;
+            if (dev && nm_v2_resource_set_purgeable_state(
+                           dev, curRes.token_id, curRes.token_generation,
+                           curRes.token_kind, curRes.token_flags,
+                           nm_v2_mtl_purgeable_to_v16(state), &prevRaw) == NM_V2_OK) {
+                NMV2_LOCK_RAW(_purgeLock) {
+                    _purgeableState = state;
+                    _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                return nm_v2_v16_to_mtl_purgeable(prevRaw);
+            }
         }
     }
     if (state == MTLPurgeableStateEmpty) {
@@ -13510,11 +13548,36 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     }
     return shouldUntrack;
 }
+
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (state == MTLPurgeableStateKeepCurrent) {
         NMV2_LOCK_RAW(_purgeLock) {
             return nm_v2_effective_purge_state(_purgeableState, _backingPurged);
+        }
+    }
+    // M1-5: On v0.16.0+ gpu_abi.h (0x4133), delegate owned standalone BO purgeability directly to
+    // kernel `GpuMethodBoState` so GPU VA and CPU mapping stay stable without BO destroy/recreate.
+    {
+        NmV2ResourceInfo curRes{};
+        BOOL eligible = NO;
+        NMV2_LOCK_RAW(_purgeLock) {
+            eligible = [self _isPurgeableEligibleLocked] && !_backingPurged && _res.token_id != 0;
+            if (eligible) curRes = _res;
+        }
+        if (eligible) {
+            NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+            uint32_t prevRaw = 0u;
+            if (dev && nm_v2_resource_set_purgeable_state(
+                           dev, curRes.token_id, curRes.token_generation,
+                           curRes.token_kind, curRes.token_flags,
+                           nm_v2_mtl_purgeable_to_v16(state), &prevRaw) == NM_V2_OK) {
+                NMV2_LOCK_RAW(_purgeLock) {
+                    _purgeableState = state;
+                    _purgeGen.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                return nm_v2_v16_to_mtl_purgeable(prevRaw);
+            }
         }
     }
     if (state == MTLPurgeableStateEmpty) {
@@ -14961,6 +15024,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     }
 }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)_res.size_bytes; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_res.size_bytes; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment {
     const uint64_t effAlign = (alignment > 64 && (alignment & (alignment - 1)) == 0) ? (uint64_t)alignment : 64ULL;
     NMV2_LOCK(self) {
@@ -18061,6 +18125,9 @@ struct NMV2ReflectionObjectBuilder {
 - (NSString *)name { return _specializedName ?: _name; }
 - (MTLFunctionType)functionType { return _functionType; }
 - (MTLFunctionOptions)options { return _options; }
+- (BOOL)needsFunctionConstantValues {
+    return (_functionConstantsDictionary.count > 0 || _hasFunctionConstantMetadata) ? YES : NO;
+}
 - (MTLPatchType)patchType { return MTLPatchTypeNone; }
 - (NSInteger)patchControlPointCount { return 0; }
 - (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
@@ -20531,6 +20598,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
     // (and outside `_queueCond` to maintain strict lock hierarchy!).
     [cb _registerCommittedShadowWritesIfNeeded];
+    [cb _retainInUseSurfacesAtCommit];
     BOOL runInline = NO;
     NMV2DeviceState *commitSt = nm_v2_state(_device);
     // #510 P2 #16: Only disable inline submit when this CB actually overlaps a live shadow root
@@ -22509,6 +22577,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         [recycleSt _reapPendingSharedTransientBos];
     }
     retiredToRecycle = nil;
+    [self _releaseInUseSurfaces];
     // Publish completion state BEFORE delivering completedHandlers (for normal retirement this
     // happens strictly after `nm_v2_wait_fence == NM_V2_OK`; on 5s timeout/error, resources are
     // quarantined above and callers observe `MTLCommandBufferStatusError`).
@@ -23365,6 +23434,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [self _runCommitTimeUboCopies];
     [self _applyResidencySetsBeforeCommit:nil];
     [self _registerCommittedShadowWritesIfNeeded];
+    [self _retainInUseSurfacesAtCommit];
     BOOL shouldRun = NO;
     NMV2_LOCK(self) {
         if (_status < MTLCommandBufferStatusCommitted) {
@@ -24129,6 +24199,13 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
         uint32_t dStore = 0;
         if (depthAtt.resolveTexture != nil) {
+            if (depthAtt.depthResolveFilter != MTLMultisampleDepthResolveFilterSample0) {
+                NMV2_LOCK(self) {
+                    _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                           @"MSAA depth resolve filter other than Sample0 is unsupported");
+                }
+                return nil;
+            }
             if (!dSingleLowered) {
                 NMV2_LOCK(self) {
                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
@@ -24858,7 +24935,46 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     }
     return enc;
 }
+- (void)_retainInUseSurfacesAtCommit {
+    std::vector<IOSurfaceRef> toMark;
+    NMV2_LOCK(self) {
+        if (!_inUseSurfaces.empty()) return;
+        static Class const sTexCls = [NMV2Texture class];
+        auto addSurf = [&](IOSurfaceRef s) {
+            if (!s) return;
+            for (IOSurfaceRef existing : toMark) {
+                if (existing == s) return;
+            }
+            CFRetain(s);
+            toMark.push_back(s);
+        };
+        for (id obj in _retainedObjects) {
+            if (object_getClass(obj) == sTexCls) {
+                NMV2Texture *t = (NMV2Texture *)obj;
+                if (t->_iosurface) addSurf(t->_iosurface);
+                if (t->_iosurfaceShadowRoot && t->_iosurfaceShadowRoot->_iosurface) {
+                    addSurf(t->_iosurfaceShadowRoot->_iosurface);
+                }
+            }
+        }
+        _inUseSurfaces = toMark;
+    }
+    for (IOSurfaceRef s : toMark) {
+        IOSurfaceIncrementUseCount(s);
+    }
+}
+- (void)_releaseInUseSurfaces {
+    std::vector<IOSurfaceRef> toUnmark;
+    NMV2_LOCK(self) {
+        toUnmark.swap(_inUseSurfaces);
+    }
+    for (IOSurfaceRef s : toUnmark) {
+        IOSurfaceDecrementUseCount(s);
+        CFRelease(s);
+    }
+}
 - (void)dealloc {
+    [self _releaseInUseSurfaces];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -33139,7 +33255,14 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     if (!st || !st->_dev) return 0;
     NmV2MemoryStats ms{};
     if (nm_v2_device_memory_stats(st->_dev, &ms) != NM_V2_OK) return 0;
-    return (NSUInteger)ms.allocated_bytes;
+    uint64_t pooledBytes = 0ULL;
+    NMV2_LOCK_RAW(st->_ownedBoPoolLock) {
+        pooledBytes += st->_idleOwnedBoBytes + st->_idleOwnedTexBoBytes;
+        for (const NMV2PooledOwnedBo &e : st->_pendingOwnedBos) pooledBytes += e.allocBytes;
+        for (const NMV2PooledOwnedBo &e : st->_pendingOwnedTexBos) pooledBytes += e.allocBytes;
+    }
+    const uint64_t live = (ms.allocated_bytes > pooledBytes) ? (ms.allocated_bytes - pooledBytes) : 0ULL;
+    return (NSUInteger)live;
 }
 - (NSDictionary<NSString *, NSNumber *> *)nmTelemetrySnapshot {
     NMV2DeviceState *st = nm_v2_state(self);
@@ -33306,9 +33429,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || length == 0) return nil;
 
+    const BOOL wantWriteCombined =
+        ((options & MTLResourceCPUCacheModeMask) == MTLResourceCPUCacheModeWriteCombined);
+    const BOOL wantNoCpu =
+        (!pointer && (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate);
+    const BOOL useCachedPools = (!wantWriteCombined && !wantNoCpu);
+
     // nm03 P0-3: Sub-allocate owned small buffers (<= 64 KiB) from 256 KiB slabs (256B aligned)
     // to eliminate BO_ALLOC kernel churn, 16 KiB page bloat, and IOConnectMapMemory64 explosion.
-    if ((uint64_t)length <= kNMV2SmallBufMaxAllocBytes) {
+    if (useCachedPools && (uint64_t)length <= kNMV2SmallBufMaxAllocBytes) {
         const uint64_t allocBytes =
             ((uint64_t)length + (kNMV2SmallBufAlign - 1ULL)) & ~(kNMV2SmallBufAlign - 1ULL);
         uint64_t sliceOff = 0ULL;
@@ -33357,7 +33486,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     // nm04a Pillar 3 + v76: Bounded 1B..4 MiB standalone owned buffer BO pool (16 KiB XNU-page
     // bucket for <=16 KiB, 64 KiB buckets for 16 KiB..4 MiB, 0-trap reuse gate, strict zero-init
     // + mark_cpu_written on reuse). Eliminates <=64 KiB kernel BO_ALLOC lock stalls with zero aliasing.
-    if ((uint64_t)length <= kNMV2OwnedPoolMaxSingleBytes) {
+    if (useCachedPools && (uint64_t)length <= kNMV2OwnedPoolMaxSingleBytes) {
         const uint64_t bucketBytes =
             ((uint64_t)length <= kNMV2OwnedPoolMinBytes)
                 ? kNMV2OwnedPoolMinBytes
@@ -33420,13 +33549,16 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     }
 
     NmV2ResourceInfo info{};
-    int32_t allocRc = nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
-                                           (uint32_t)length, 1, (uint32_t)length, 0, &info);
+    const uint32_t dim32 = (uint32_t)std::min<uint64_t>((uint64_t)length, UINT32_MAX);
+    int32_t allocRc = nm_v2_resource_alloc_opts(
+        st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE, NM_LAYOUT_LINEAR,
+        dim32, 1, dim32, 3u, wantWriteCombined ? 1u : 0u, wantNoCpu ? 1u : 0u, &info);
     if (allocRc != NM_V2_OK) {
         [st _reclaimGpuMemoryForAllocFailure];
         info = NmV2ResourceInfo{};
-        allocRc = nm_v2_resource_alloc(st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE,
-                                       (uint32_t)length, 1, (uint32_t)length, 0, &info);
+        allocRc = nm_v2_resource_alloc_opts(
+            st->_dev, NM_RES_BUFFER, (uint64_t)length, 4096, NM_FMT_NONE, NM_LAYOUT_LINEAR,
+            dim32, 1, dim32, 3u, wantWriteCombined ? 1u : 0u, wantNoCpu ? 1u : 0u, &info);
         if (allocRc != NM_V2_OK) {
             char errBuf[256];
             NmV2MemoryStats ms{};
@@ -38990,6 +39122,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                                               error:&err];
         if (completionHandler) completionHandler(pso, refl, err);
     });
+}
+
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                                                        options:(MTLPipelineOption)options
+                                                                     reflection:(MTLAutoreleasedRenderPipelineReflection * __nullable)reflection
+                                                                          error:(__autoreleasing NSError **)error {
+    (void)descriptor; (void)options;
+    if (reflection) *reflection = nil;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"mesh render pipelines are not supported");
+    return nil;
+}
+
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    NSError *err = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"mesh render pipelines are not supported");
+    if (completionHandler) completionHandler(nil, nil, err);
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {

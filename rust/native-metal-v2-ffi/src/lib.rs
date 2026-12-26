@@ -1921,6 +1921,8 @@ fn resource_alloc_impl(
     host_import_addr: u64,
     iosurface_id: u32,
     gpu_access_mask: u32,
+    write_combined: bool,
+    no_cpu: bool,
     out_gpu_access_mask: *mut u32,
     out_res: *mut NmV2ResourceInfo,
 ) -> i32 {
@@ -1980,7 +1982,12 @@ fn resource_alloc_impl(
         };
         g.last_error.clear();
         let surf_opt = if iosurface_id != 0 { Some(iosurface_id) } else { None };
-        let alloc_res = match g.backend.allocate_or_import_with_surface(&req, surf_opt) {
+        let alloc_res = match g.backend.allocate_or_import_with_options(
+            &req,
+            surf_opt,
+            write_combined,
+            no_cpu,
+        ) {
             Ok(desc) => Ok(desc),
             Err(e) => {
                 if let Some(tok) = g.backend.take_last_failed_rollback_token() {
@@ -2007,7 +2014,12 @@ fn resource_alloc_impl(
                 g.backend.purge_ib_pool();
                 g.backend.retry_quarantined_raw_bos();
                 g.retry_pending_bo_frees();
-                g.backend.allocate_or_import_with_surface(&req, surf_opt)
+                g.backend.allocate_or_import_with_options(
+                    &req,
+                    surf_opt,
+                    write_combined,
+                    no_cpu,
+                )
             }
         };
         match alloc_res {
@@ -2084,7 +2096,12 @@ fn resource_alloc_impl(
                 g2.backend.retry_quarantined_raw_bos();
                 g2.retry_pending_bo_frees();
                 g2.drain_retired_fence_bo_frees(false);
-                match g2.backend.allocate_or_import_with_surface(&req, surf_opt) {
+                match g2.backend.allocate_or_import_with_options(
+                    &req,
+                    surf_opt,
+                    write_combined,
+                    no_cpu,
+                ) {
                     Ok(desc) => (g2, desc),
                     Err(e2) => {
                         if let Some(tok) = g2.backend.take_last_failed_rollback_token() {
@@ -2221,6 +2238,8 @@ pub extern "C" fn nm_v2_resource_alloc(
             host_import_addr,
             0,
             3,
+            false,
+            false,
             core::ptr::null_mut(),
             out_res,
         )
@@ -2257,6 +2276,8 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
             host_import_addr,
             0,
             3,
+            false,
+            false,
             core::ptr::null_mut(),
             out_res,
         )
@@ -2297,7 +2318,48 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
             host_import_addr,
             0,
             gpu_access_mask,
+            false,
+            false,
             out_gpu_access_mask,
+            out_res,
+        )
+    })
+}
+
+/// v0.16.0+ `gpu_abi.h` owned BO allocation with explicit CPU write-combined / no-CPU flags.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_opts(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    gpu_access_mask: u32,
+    cpu_write_combined: u32,
+    no_cpu: u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        resource_alloc_impl(
+            dev,
+            kind,
+            size_bytes,
+            align_bytes,
+            pixel_format,
+            layout,
+            width,
+            height,
+            stride_bytes,
+            0,
+            0,
+            gpu_access_mask,
+            cpu_write_combined != 0,
+            no_cpu != 0,
+            core::ptr::null_mut(),
             out_res,
         )
     })
@@ -2337,9 +2399,239 @@ pub extern "C" fn nm_v2_resource_alloc_iosurface_ex(
             host_import_addr,
             iosurface_id,
             gpu_access_mask,
+            false,
+            false,
             out_gpu_access_mask,
             out_res,
         )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_set_purgeable_state(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    state: u32,
+    out_prev_state: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        match g.backend.set_bo_purgeable_v16(tok, state) {
+            Ok(prev) => {
+                if !out_prev_state.is_null() {
+                    unsafe {
+                        *out_prev_state = prev;
+                    }
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(backend_xnu_adreno::XnuAdrenoError::InvalidArgument(_)) => NM_V2_ERR_INVALID_ARG,
+            Err(e) => {
+                g.last_error = format!("set_bo_purgeable_v16 failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_create(
+    dev: *mut NmV2Device,
+    initial: u64,
+    port: u32,
+    out_handle: *mut u64,
+    out_value_slot: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_handle.is_null() || out_value_slot.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.v16_event_create(initial, port) {
+            Ok((h, slot)) => {
+                unsafe {
+                    *out_handle = h;
+                    *out_value_slot = slot;
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(backend_xnu_adreno::XnuAdrenoError::InvalidArgument(_)) => NM_V2_ERR_INVALID_ARG,
+            Err(e) => {
+                g.last_error = format!("v16_event_create failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_export(
+    dev: *mut NmV2Device,
+    handle: u64,
+    out_port: *mut u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_port.is_null() || handle == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.v16_event_export(handle) {
+            Ok(port) => {
+                unsafe {
+                    *out_port = port;
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(e) => {
+                g.last_error = format!("v16_event_export failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_signal(
+    dev: *mut NmV2Device,
+    handle: u64,
+    value: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || handle == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.v16_event_signal(handle, value) {
+            Ok(()) => NM_V2_OK,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(e) => {
+                g.last_error = format!("v16_event_signal failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_value(
+    dev: *mut NmV2Device,
+    value_slot: u32,
+    out_value: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || out_value.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if let Some((page_ptr, _, _, _)) = d.gpu_v16_wait {
+            if (value_slot as usize) >= backend_xnu_adreno::gpu_abi_v16::GPU_PAGE_SLOTS {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            unsafe {
+                *out_value =
+                    backend_xnu_adreno::gpu_abi_v16::page_slot_load(page_ptr, value_slot);
+            }
+            return NM_V2_OK;
+        }
+        let Ok(g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.v16_event_value(value_slot) {
+            Ok(v) => {
+                unsafe {
+                    *out_value = v;
+                }
+                NM_V2_OK
+            }
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(_) => NM_V2_ERR_INVALID_ARG,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_wait(
+    dev: *mut NmV2Device,
+    handle: u64,
+    value_slot: u32,
+    target_value: u64,
+    timeout_ns: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || handle == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        {
+            const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+            let d = unsafe { &*dev };
+            if let (Some((connect, _)), Some((page_ptr, _, _, _))) =
+                (d.wait_fence_handle, d.gpu_v16_wait)
+            {
+                return match backend_xnu_adreno::transport::iokit::wait_v16_point_raw(
+                    connect,
+                    page_ptr,
+                    handle,
+                    value_slot,
+                    target_value,
+                    timeout_ns,
+                ) {
+                    Ok(()) => NM_V2_OK,
+                    Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+                        if status == K_IORETURN_TIMEOUT =>
+                    {
+                        NM_V2_ERR_TIMEOUT
+                    }
+                    Err(_) => NM_V2_ERR_FAULT,
+                };
+            }
+        }
+        let _ = (value_slot, target_value, timeout_ns);
+        NM_V2_ERR_UNSUPPORTED
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_event_v16_close(dev: *mut NmV2Device, handle: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || handle == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        match g.backend.v16_event_close(handle) {
+            Ok(()) => NM_V2_OK,
+            Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_)) => NM_V2_ERR_UNSUPPORTED,
+            Err(e) => {
+                g.last_error = format!("v16_event_close failed: {:?}", e);
+                NM_V2_ERR_BACKEND
+            }
+        }
     })
 }
 
@@ -9440,7 +9732,9 @@ pub extern "C" fn nm_v2_wait_fence(
                     if !hw_already_retired {
                         match backend_xnu_adreno::transport::iokit::wait_v16_raw(
                             connect,
+                            page_ptr,
                             queue_handle,
+                            value_slot,
                             fence_value,
                             timeout_ns,
                         ) {

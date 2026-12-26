@@ -3331,16 +3331,170 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         req: &ResourceAllocRequest,
         iosurface_id: Option<u32>,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.allocate_or_import_with_options(req, iosurface_id, false, false)
+    }
+
+    /// Allocates or imports a resource with explicit v0.16.0+ BO memory hints:
+    /// - `write_combined`: clear `GpuBoCached` on `GpuBoNew` (CPU write-combined).
+    /// - `no_cpu`: set `GpuBoNoCpu` on `GpuBoNew` (private GPU-only mapping, `cpu_ptr == None`).
+    pub fn allocate_or_import_with_options(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: Option<u32>,
+        write_combined: bool,
+        no_cpu: bool,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
         if self.gpu_v16.is_some() {
-            return self.allocate_or_import_v16(req, iosurface_id);
+            return self.allocate_or_import_v16(req, iosurface_id, write_combined, no_cpu);
         }
         self.allocate_or_import(req)
+    }
+
+    /// Sets kernel `MTLPurgeableState` (`GpuBoKeep=0`, `GpuBoVolatile=1`, `GpuBoEmpty=2`) via
+    /// `GpuMethodBoState` on v0.16.0+ (`0x4133`), returning the previous state.
+    pub fn set_bo_purgeable_v16(
+        &mut self,
+        token: NmResourceToken,
+        state: u32,
+    ) -> Result<u32, XnuAdrenoError> {
+        if self.gpu_v16.is_none() {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::BO_STATE,
+            ));
+        }
+        if state > gpu_abi_v16::bo_state::EMPTY {
+            return Err(XnuAdrenoError::InvalidArgument("invalid GpuBoState value"));
+        }
+        let bo = self
+            .bos
+            .get(&token.id)
+            .filter(|b| b.token == token && b.as_generation == self.address_space_generation)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        if bo.is_imported {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "GpuMethodBoState applies to owned GpuBoNew allocations only",
+            ));
+        }
+        let req = gpu_abi_v16::GpuBoState {
+            handle: bo.handle,
+            state,
+            zero: 0,
+        };
+        let mut rep = gpu_abi_v16::GpuBoState::default();
+        self.transport.call_tunnel(
+            gpu_abi_v16::method::BO_STATE,
+            as_bytes(&req),
+            as_bytes_mut(&mut rep),
+        )?;
+        Ok(rep.state)
+    }
+
+    /// Creates or imports a kernel timeline event (`GpuMethodEventCreate`) on v0.16.0+ (`0x4133`).
+    /// When `port != 0`, `initial` must be 0 and the event is imported from another task's Mach port.
+    /// Returns `(handle, value_slot)`.
+    pub fn v16_event_create(
+        &mut self,
+        initial: u64,
+        port: u32,
+    ) -> Result<(u64, u32), XnuAdrenoError> {
+        if self.gpu_v16.is_none() {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::EVENT_CREATE,
+            ));
+        }
+        if port != 0 && initial != 0 {
+            return Err(XnuAdrenoError::InvalidArgument(
+                "GpuEventCreate with Mach port requires initial == 0",
+            ));
+        }
+        let req = gpu_abi_v16::GpuEventCreate {
+            initial,
+            port,
+            zero: 0,
+        };
+        let mut rep = gpu_abi_v16::GpuEventCreated::default();
+        self.transport.call_tunnel(
+            gpu_abi_v16::method::EVENT_CREATE,
+            as_bytes(&req),
+            as_bytes_mut(&mut rep),
+        )?;
+        if rep.handle == 0 || (rep.value_slot as usize) >= gpu_abi_v16::GPU_PAGE_SLOTS {
+            return Err(XnuAdrenoError::AbiMismatch("invalid GpuEventCreated reply"));
+        }
+        Ok((rep.handle, rep.value_slot))
+    }
+
+    /// Exports a kernel timeline event (`GpuMethodEventExport`) as a Mach send right.
+    pub fn v16_event_export(&mut self, handle: u64) -> Result<u32, XnuAdrenoError> {
+        if self.gpu_v16.is_none() {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::EVENT_EXPORT,
+            ));
+        }
+        if handle == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("zero event handle"));
+        }
+        let req = gpu_abi_v16::GpuHandle { handle };
+        let mut rep = gpu_abi_v16::GpuPort::default();
+        self.transport.call_tunnel(
+            gpu_abi_v16::method::EVENT_EXPORT,
+            as_bytes(&req),
+            as_bytes_mut(&mut rep),
+        )?;
+        Ok(rep.name)
+    }
+
+    /// Signals a kernel timeline event from the CPU (`GpuMethodEventSignal`).
+    pub fn v16_event_signal(&mut self, handle: u64, value: u64) -> Result<(), XnuAdrenoError> {
+        if self.gpu_v16.is_none() {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::EVENT_SIGNAL,
+            ));
+        }
+        if handle == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("zero event handle"));
+        }
+        let req = gpu_abi_v16::GpuPoint { handle, value };
+        self.transport
+            .call_tunnel(gpu_abi_v16::method::EVENT_SIGNAL, as_bytes(&req), &mut [])?;
+        Ok(())
+    }
+
+    /// Closes a kernel timeline event (`GpuMethodClose`).
+    pub fn v16_event_close(&mut self, handle: u64) -> Result<(), XnuAdrenoError> {
+        if self.gpu_v16.is_none() {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::CLOSE,
+            ));
+        }
+        if handle == 0 {
+            return Err(XnuAdrenoError::InvalidArgument("zero event handle"));
+        }
+        let req = gpu_abi_v16::GpuHandle { handle };
+        self.transport
+            .call_tunnel(gpu_abi_v16::method::CLOSE, as_bytes(&req), &mut [])?;
+        Ok(())
+    }
+
+    /// Lock-free read of a v0.16.0+ kernel timeline event's current value from `GpuPage`.
+    pub fn v16_event_value(&self, value_slot: u32) -> Result<u64, XnuAdrenoError> {
+        let Some(v16) = self.gpu_v16 else {
+            return Err(XnuAdrenoError::UnsupportedMethod(
+                gpu_abi_v16::method::EVENT_CREATE,
+            ));
+        };
+        if (value_slot as usize) >= gpu_abi_v16::GPU_PAGE_SLOTS {
+            return Err(XnuAdrenoError::InvalidArgument("event value_slot out of range"));
+        }
+        Ok(gpu_abi_v16::page_slot_load(v16.page_ptr, value_slot))
     }
 
     fn allocate_or_import_v16(
         &mut self,
         req: &ResourceAllocRequest,
         iosurface_id: Option<u32>,
+        write_combined: bool,
+        no_cpu: bool,
     ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
         self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
@@ -3512,11 +3666,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 };
 
                 let coherent = self.owned_is_coherent();
+                let need_cpu_init = ubwc_layout.is_some();
+                let eff_no_cpu = no_cpu && !need_cpu_init;
+                let mut bo_flags = 0u32;
+                if eff_no_cpu {
+                    bo_flags |= gpu_abi_v16::bo_flags::NO_CPU;
+                } else if !write_combined && coherent {
+                    bo_flags |= gpu_abi_v16::bo_flags::CACHED;
+                }
+                if want_gpu_ro {
+                    bo_flags |= gpu_abi_v16::bo_flags::GPU_READ_ONLY;
+                }
                 let create_req = gpu_abi_v16::GpuBoCreate {
                     object: 0,
                     bytes: aligned_sz,
                     source: gpu_abi_v16::bo_source::NEW,
-                    flags: if coherent { gpu_abi_v16::bo_flags::CACHED } else { 0 },
+                    flags: bo_flags,
                 };
                 let mut created = gpu_abi_v16::GpuBoCreated::default();
                 self.transport.call_tunnel(
@@ -3524,7 +3689,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     as_bytes(&create_req),
                     as_bytes_mut(&mut created),
                 )?;
-                if created.handle == 0 || created.iova == 0 || created.cpu == 0 {
+                if created.handle == 0 || created.iova == 0 || (!eff_no_cpu && created.cpu == 0) {
                     if created.handle != 0 {
                         let close = gpu_abi_v16::GpuHandle { handle: created.handle };
                         let _ = self.transport.call_tunnel(
@@ -3535,8 +3700,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     }
                     return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuBoNew reply"));
                 }
-                let ptr = created.cpu as *mut u8;
-                if let Some(u) = ubwc_layout {
+                let cpu_opt = if created.cpu != 0 {
+                    Some(created.cpu as *mut u8)
+                } else {
+                    None
+                };
+                if let (Some(u), Some(ptr)) = (ubwc_layout, cpu_opt) {
                     let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
                     if flag_len > 0 {
                         unsafe {
@@ -3562,7 +3731,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     created.handle,
                     created.iova,
                     created.bytes.max(aligned_sz),
-                    Some(ptr),
+                    cpu_opt,
                     false,
                     false,
                     flags,
@@ -3709,7 +3878,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         req: &ResourceAllocRequest,
     ) -> Result<NmResourceDescriptor, Self::Error> {
         if self.gpu_v16.is_some() {
-            return self.allocate_or_import_v16(req, None);
+            return self.allocate_or_import_v16(req, None, false, false);
         }
         self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
@@ -5954,8 +6123,12 @@ mod tests {
             next_handle: u64,
             next_iova: u64,
             next_submit: u64,
+            next_event_slot: u32,
             backing: Vec<Vec<u8>>,
             closed_handles: Vec<u64>,
+            bo_create_flags: Vec<u32>,
+            bo_states: BTreeMap<u64, u32>,
+            event_slots: BTreeMap<u64, u32>,
             last_submit_ibs: Vec<gpu_abi_v16::GpuIb>,
             last_submit_surfaces: Vec<gpu_abi_v16::GpuSurfaceUse>,
             wait_calls: u32,
@@ -5969,8 +6142,12 @@ mod tests {
                     next_handle: 10,
                     next_iova: 0x0002_0000_0000,
                     next_submit: 0,
+                    next_event_slot: 10,
                     backing: Vec::new(),
                     closed_handles: Vec::new(),
+                    bo_create_flags: Vec::new(),
+                    bo_states: BTreeMap::new(),
+                    event_slots: BTreeMap::new(),
                     last_submit_ibs: Vec::new(),
                     last_submit_surfaces: Vec::new(),
                     wait_calls: 0,
@@ -6032,14 +6209,22 @@ mod tests {
                     gpu_abi_v16::method::BO_CREATE => {
                         let mut req = gpu_abi_v16::GpuBoCreate::default();
                         as_bytes_mut(&mut req).copy_from_slice(input);
+                        self.bo_create_flags.push(req.flags);
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         let iova = self.next_iova;
                         let (bytes, cpu, out_iova) = match req.source {
                             gpu_abi_v16::bo_source::NEW => {
-                                let mut buf = vec![0u8; req.bytes as usize];
-                                let ptr = buf.as_mut_ptr() as u64;
-                                self.backing.push(buf);
+                                let no_cpu = (req.flags & gpu_abi_v16::bo_flags::NO_CPU) != 0;
+                                let ptr = if no_cpu {
+                                    0
+                                } else {
+                                    let mut buf = vec![0u8; req.bytes as usize];
+                                    let p = buf.as_mut_ptr() as u64;
+                                    self.backing.push(buf);
+                                    p
+                                };
+                                self.bo_states.insert(handle, gpu_abi_v16::bo_state::KEEP);
                                 self.next_iova += (req.bytes + 0xFFFF) & !0xFFFF;
                                 (req.bytes, ptr, iova)
                             }
@@ -6097,6 +6282,62 @@ mod tests {
                         let mut pt = gpu_abi_v16::GpuPoint::default();
                         as_bytes_mut(&mut pt).copy_from_slice(&input[16..32]);
                         self.complete_up_to(pt.value);
+                        Ok(0)
+                    }
+                    gpu_abi_v16::method::BO_STATE => {
+                        let mut req = gpu_abi_v16::GpuBoState::default();
+                        as_bytes_mut(&mut req).copy_from_slice(input);
+                        let prev = self
+                            .bo_states
+                            .insert(req.handle, req.state)
+                            .unwrap_or(gpu_abi_v16::bo_state::KEEP);
+                        let rep = gpu_abi_v16::GpuBoState {
+                            handle: req.handle,
+                            state: prev,
+                            zero: 0,
+                        };
+                        output.copy_from_slice(as_bytes(&rep));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::EVENT_CREATE => {
+                        let mut req = gpu_abi_v16::GpuEventCreate::default();
+                        as_bytes_mut(&mut req).copy_from_slice(input);
+                        let handle = self.next_handle;
+                        self.next_handle += 1;
+                        let slot = self.next_event_slot;
+                        self.next_event_slot += 1;
+                        self.event_slots.insert(handle, slot);
+                        unsafe {
+                            let sptr = self.page.slots.as_ptr().add(slot as usize) as *const AtomicU64;
+                            (*sptr).store(req.initial, Ordering::Release);
+                        }
+                        let rep = gpu_abi_v16::GpuEventCreated {
+                            handle,
+                            value_slot: slot,
+                            zero: 0,
+                        };
+                        output.copy_from_slice(as_bytes(&rep));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::EVENT_EXPORT => {
+                        let mut req = gpu_abi_v16::GpuHandle::default();
+                        as_bytes_mut(&mut req).copy_from_slice(input);
+                        let rep = gpu_abi_v16::GpuPort {
+                            name: (req.handle as u32) + 1000,
+                            zero: 0,
+                        };
+                        output.copy_from_slice(as_bytes(&rep));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::EVENT_SIGNAL => {
+                        let mut req = gpu_abi_v16::GpuPoint::default();
+                        as_bytes_mut(&mut req).copy_from_slice(input);
+                        if let Some(&slot) = self.event_slots.get(&req.handle) {
+                            unsafe {
+                                let sptr = self.page.slots.as_ptr().add(slot as usize) as *const AtomicU64;
+                                (*sptr).store(req.value, Ordering::Release);
+                            }
+                        }
                         Ok(0)
                     }
                     gpu_abi_v16::method::CLOSE => {
@@ -6226,6 +6467,66 @@ mod tests {
         // 7. Close BO via GpuMethodClose
         bk.free_bo(surf_desc.token).expect("free surface");
         assert!(!bk.transport().closed_handles.is_empty());
+
+        // 8. BO cache flags: write-combined (flags=0) and private no-CPU (flags=NO_CPU)
+        let base_req = ResourceAllocRequest {
+            kind: native_metal_schema::ResourceKind::Buffer as u16,
+            size_bytes: 4096,
+            align_bytes: 4096,
+            layout: native_metal_schema::ImageLayout::Linear as u16,
+            pixel_format: native_metal_schema::PixelFormat::None as u16,
+            width: 4096,
+            height: 1,
+            stride_bytes: 4096,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let wc_bo = bk
+            .allocate_or_import_with_options(&base_req, None, true, false)
+            .expect("WC BO");
+        assert!(bk.bo_cpu_ptr(wc_bo.token).is_some());
+        assert_eq!(*bk.transport().bo_create_flags.last().unwrap(), 0);
+
+        let priv_bo = bk
+            .allocate_or_import_with_options(&base_req, None, false, true)
+            .expect("NoCpu BO");
+        assert!(bk.bo_cpu_ptr(priv_bo.token).is_none());
+        assert_eq!(
+            *bk.transport().bo_create_flags.last().unwrap(),
+            gpu_abi_v16::bo_flags::NO_CPU
+        );
+
+        // 9. GpuMethodBoState purgeable transitions
+        assert_eq!(
+            bk.set_bo_purgeable_v16(owned.token, gpu_abi_v16::bo_state::VOLATILE)
+                .expect("keep->volatile"),
+            gpu_abi_v16::bo_state::KEEP
+        );
+        assert_eq!(
+            bk.set_bo_purgeable_v16(owned.token, gpu_abi_v16::bo_state::EMPTY)
+                .expect("volatile->empty"),
+            gpu_abi_v16::bo_state::VOLATILE
+        );
+        assert_eq!(
+            bk.set_bo_purgeable_v16(owned.token, gpu_abi_v16::bo_state::KEEP)
+                .expect("empty->keep"),
+            gpu_abi_v16::bo_state::EMPTY
+        );
+
+        // 10. Native GpuMethodEvent* timeline lifecycle
+        let (ev_h, ev_slot) = bk.v16_event_create(7, 0).expect("event create");
+        assert_eq!(bk.v16_event_value(ev_slot).expect("event initial"), 7);
+        let port = bk.v16_event_export(ev_h).expect("event export");
+        assert_ne!(port, 0);
+        bk.v16_event_signal(ev_h, 42).expect("event signal");
+        assert_eq!(bk.v16_event_value(ev_slot).expect("event signaled"), 42);
+        bk.v16_event_close(ev_h).expect("event close");
+        assert!(bk.transport().closed_handles.contains(&ev_h));
     }
 }
 
