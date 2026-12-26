@@ -27711,11 +27711,29 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         _cmdBuf->_hasGpuCommands = YES;
     }
 }
-- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(const NSUInteger *)sourceOrigin sourceDimensions:(const NSUInteger *)sourceDimensions sourcePlane:(NSUInteger)sourcePlane toTensor:(id)destinationTensor destinationOrigin:(const NSUInteger *)destinationOrigin destinationDimensions:(const NSUInteger *)destinationDimensions destinationPlane:(NSUInteger)destinationPlane {
-    static volatile uint32_t sSink = 0; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; sSink = (uint32_t)(sourcePlane + destinationPlane + 17u);
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+           sourcePlane:(NSInteger)sourcePlane
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions
+      destinationPlane:(NSInteger)destinationPlane {
+    if (!_cmdBuf) return;
+    NMV2_LOCK(_cmdBuf) {
+        if (!_cmdBuf->_error)
+            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Tensor blit copies are unsupported");
+    }
 }
-- (void)copyFromTensor:(id)sourceTensor sourceOrigin:(const NSUInteger *)sourceOrigin sourceDimensions:(const NSUInteger *)sourceDimensions toTensor:(id)destinationTensor destinationOrigin:(const NSUInteger *)destinationOrigin destinationDimensions:(const NSUInteger *)destinationDimensions {
-    static volatile uint32_t sSink = 0; (void)sourceTensor; (void)sourceOrigin; (void)sourceDimensions; (void)destinationTensor; (void)destinationOrigin; (void)destinationDimensions; sSink = 18u;
+- (void)copyFromTensor:(id<MTLTensor>)sourceTensor
+          sourceOrigin:(MTLTensorExtents *)sourceOrigin
+      sourceDimensions:(MTLTensorExtents *)sourceDimensions
+              toTensor:(id<MTLTensor>)destinationTensor
+     destinationOrigin:(MTLTensorExtents *)destinationOrigin
+ destinationDimensions:(MTLTensorExtents *)destinationDimensions {
+    [self copyFromTensor:sourceTensor sourceOrigin:sourceOrigin sourceDimensions:sourceDimensions sourcePlane:0
+                toTensor:destinationTensor destinationOrigin:destinationOrigin
+   destinationDimensions:destinationDimensions destinationPlane:0];
 }
 @end
 
