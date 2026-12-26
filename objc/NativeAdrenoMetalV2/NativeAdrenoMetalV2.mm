@@ -31476,9 +31476,42 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             };
             uint8_t *poolBase = cacheable ? scratch : allocateTable(zeroInitFull);
             if (!poolBase) return NO;
-            if (cacheable && !sparseCache) memset(scratch, 0, poolBytes);
+            uint64_t zeroedSlotMask[4] = {};
+            if (cacheable && !sparseCache) {
+                memset(scratch, 0, poolBytes);
+            } else if (sparseCache) {
+                // Zero every reflected slot in `scratch` up front so unbound optional slots
+                // and trailing bytes (16..63) of buffer/sampler descriptors never leak
+                // uninitialized stack memory into GPU bindless tables or SliceCache compares.
+                const size_t totalSliceSlots = poolBytes / (size_t)NM_A740_BINDLESS_DESC_BYTES;
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    uint64_t bits = reflSlotMask[w];
+                    const size_t baseSlot = (size_t)(w << 6u);
+                    if (baseSlot >= totalSliceSlots) {
+                        bits = 0ULL;
+                    } else if (baseSlot + 64u > totalSliceSlots) {
+                        const uint32_t rem = (uint32_t)(totalSliceSlots - baseSlot);
+                        bits &= (rem >= 64u) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                    }
+                    zeroedSlotMask[w] = bits;
+                    while (bits != 0ULL) {
+                        const uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                        bits &= (bits - 1ULL);
+                        memset(scratch + (size_t)((w << 6u) | b) * (size_t)NM_A740_BINDLESS_DESC_BYTES,
+                               0, NM_A740_BINDLESS_DESC_BYTES);
+                    }
+                }
+            }
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
-                return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
+                uint8_t *p = poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES;
+                if (sparseCache && slot < NM_A740_BINDLESS_SLOT_COUNT) {
+                    const uint64_t bit = 1ULL << (slot & 63u);
+                    if ((zeroedSlotMask[slot >> 6u] & bit) == 0ULL) {
+                        zeroedSlotMask[slot >> 6u] |= bit;
+                        memset(p, 0, NM_A740_BINDLESS_DESC_BYTES);
+                    }
+                }
+                return reinterpret_cast<uint32_t *>(p);
             };
             uint64_t writtenSlotMask[4] = {};
             auto markWritten = [&](uint32_t slot) {
