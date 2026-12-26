@@ -5752,6 +5752,27 @@ private:
             out.ssa = nir_flt(&b_, nir_fabs(&b_, a0()), inf);
             return true;
         }
+        // AIR integer builtins operate lane-wise. Keep the high product and
+        // averages in NIR so the backend can lower without widening to i64.
+        if (a0() && a1() && a0()->bit_size == 32 && a1()->bit_size == 32) {
+            nir_def *result = nullptr;
+            if (starts_with(op, "air.mul_hi.s.")) result = nir_imul_high(&b_, a0(), a1());
+            else if (starts_with(op, "air.mul_hi.u.")) result = nir_umul_high(&b_, a0(), a1());
+            else if (starts_with(op, "air.add_sat.s.") || starts_with(op, "llvm.sadd.sat.")) result = nir_iadd_sat(&b_, a0(), a1());
+            else if (starts_with(op, "air.add_sat.u.") || starts_with(op, "llvm.uadd.sat.")) result = nir_uadd_sat(&b_, a0(), a1());
+            else if (starts_with(op, "air.sub_sat.s.") || starts_with(op, "llvm.ssub.sat.")) result = nir_isub_sat(&b_, a0(), a1());
+            else if (starts_with(op, "air.sub_sat.u.") || starts_with(op, "llvm.usub.sat.")) result = nir_usub_sat(&b_, a0(), a1());
+            else if (starts_with(op, "air.hadd.s.")) result = nir_ihadd(&b_, a0(), a1());
+            else if (starts_with(op, "air.hadd.u.")) result = nir_uhadd(&b_, a0(), a1());
+            else if (starts_with(op, "air.rhadd.s.")) result = nir_irhadd(&b_, a0(), a1());
+            else if (starts_with(op, "air.rhadd.u.")) result = nir_urhadd(&b_, a0(), a1());
+            else if (starts_with(op, "air.abs_diff.s.")) result = nir_isub(&b_, nir_imax(&b_, a0(), a1()), nir_imin(&b_, a0(), a1()));
+            else if (starts_with(op, "air.abs_diff.u.")) result = nir_isub(&b_, nir_umax(&b_, a0(), a1()), nir_umin(&b_, a0(), a1()));
+            if (result) {
+                out.ssa = result;
+                return true;
+            }
+        }
         // Integer min/max/abs/bitops
         if ((starts_with(op, "air.max.s.") || starts_with(op, "llvm.smax.")) && a0() && a1()) {
             out.ssa = nir_imax(&b_, a0(), a1()); return true;

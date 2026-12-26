@@ -5070,6 +5070,52 @@ static bool test_ptr_expected_cmpxchg(ir3_compiler *ir3) {
     return true;
 }
 
+static bool test_quad_integer_builtins(ir3_compiler *ir3) {
+    ModBuilder mb;
+    const auto tv = mb.t_void(), i32 = mb.t_int(32), ptr = mb.t_ptr(i32, 1);
+    const auto binary = mb.t_fn(i32, {i32, i32});
+    std::vector<uint32_t> callees;
+    for (const char *op : {"mul_hi", "add_sat", "sub_sat", "abs_diff", "hadd", "rhadd"}) {
+        for (const char *suffix : {".s.i32", ".u.i32"}) {
+            auto fn = mb.add_func(std::string("air.") + op + suffix, binary, true);
+            callees.push_back(mb.mod.functions[fn].value_id);
+        }
+    }
+    const auto f = mb.add_func("quad_math", mb.t_fn(tv, {ptr, i32, i32, i32, i32}), false);
+    mb.begin_func_body(f, 1);
+    const auto &args = mb.mod.functions[f].arg_value_ids;
+    uint32_t value = args[1];
+    for (size_t i = 0; i < callees.size(); ++i) {
+        AirInst call{};
+        call.kind = InstKind::Call;
+        call.callee_val_id = callees[i];
+        call.type_id = i32;
+        call.operands = {value, args[2 + i % 3]};
+        value = mb.emit(f, 0, call);
+    }
+    AirInst store{};
+    store.kind = InstKind::Store;
+    store.type_id = tv;
+    store.operands = {args[0], value};
+    mb.emit(f, 0, store, false);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    mb.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_val_id = mb.mod.functions[f].value_id;
+    ep.func_name = "quad_math";
+    ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadIndexInQuadgroup),
+                 make_sys_arg(2, AirArgKind::QuadgroupIndexInThreadgroup),
+                 make_sys_arg(3, AirArgKind::ThreadsPerQuadgroup),
+                 make_sys_arg(4, AirArgKind::QuadgroupsPerThreadgroup)};
+    auto result = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, {});
+    if (result.status == NM_AIR_OK && !result.ir3_bytes.empty()) return true;
+    std::fprintf(stderr, "[FAIL] quad_math: %s\n", result.error_detail.c_str());
+    return false;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5092,6 +5138,7 @@ int main() {
     glsl_type_singleton_init_or_ref();
 
     int failures = 0;
+    if (!test_quad_integer_builtins(ir3)) ++failures;
     if (!test_ptr_expected_cmpxchg(ir3)) ++failures;
     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
