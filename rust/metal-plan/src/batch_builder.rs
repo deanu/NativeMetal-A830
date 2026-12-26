@@ -3841,6 +3841,20 @@ impl CommandPlan {
                                 ));
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
+                            // GMEM tile stores target one plane. Keep layered color clears
+                            // on the direct path where A2D can address each plane separately.
+                            let layered_clear = array_len > 1
+                                && samples == 1
+                                && rp.depth_stencil_attachment.is_none()
+                                && sep_stencil_att_pl.is_none()
+                                && rp.color_attachments.iter().any(|a| {
+                                    a.texture.id != 0 && a.load_action == LoadAction::Clear
+                                })
+                                && pl.colors[..pl.color_count as usize].iter().all(|a| {
+                                    a.pixel_format == PixelFormat::None as u16
+                                        || a.layout == ImageLayout::Linear as u16
+                                        || a.layout == ImageLayout::Tiled6_3 as u16
+                                });
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem {
                                     bin_width,
@@ -3866,7 +3880,7 @@ impl CommandPlan {
                                             samples,
                                             pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
                                         );
-                                    if (tiles > 1 && has_uav_write)
+                                    if layered_clear || (tiles > 1 && has_uav_write)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
                                         || single_draw_sysmem
@@ -3877,7 +3891,9 @@ impl CommandPlan {
                                         {
                                             telemetry.stream_color_pass_count += 1;
                                         }
-                                        sysmem_reason = if tiles > 1 && has_uav_write {
+                                        sysmem_reason = if layered_clear {
+                                            "gmem downgraded: layered color clear"
+                                        } else if tiles > 1 && has_uav_write {
                                             "gmem downgraded: several bins with storage writes"
                                         } else if fb_fetch_gmem_unsupported {
                                             "gmem downgraded: msaa or depth-only fb-fetch"
@@ -3957,7 +3973,16 @@ impl CommandPlan {
                                 Ok(())
                             };
                             for i in 0..(pl.color_count as usize) {
-                                validate_linear_att(&pl.colors[i], samples)?;
+                                let color = &pl.colors[i];
+                                validate_linear_att(color, samples)?;
+                                if array_len > 1 && samples == 1
+                                    && color.pixel_format != PixelFormat::None as u16
+                                    && color.layout != ImageLayout::Ubwc4 as u16
+                                    && color.load_action == LoadAction::Clear as u16
+                                    && u64::from(color.array_pitch_bytes) * u64::from(array_len) > color.size_bytes
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::BoundsOverflow));
+                                }
                             }
                             for ratt in resolve_atts.iter() {
                                 validate_linear_att(ratt, 1)?;
@@ -8887,6 +8912,43 @@ mod deferred_store_action_tests {
             ps_output_regid: 0,
             ps_sysval_regs: 0,
         };
+
+        // A layered color clear must reach the untouched last layer. This BO
+        // contains exactly two planes, so a third would write past its end.
+        for layers in [2, 3] {
+            let mut plan = CommandPlan::new(
+                9, BackendKind::XnuAdreno, 0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: rt_tok,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 64,
+                render_height: 64,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc_array_len(rp, true, layers).unwrap();
+            plan.bind_render_pipeline(RenderPipelineState { fs_flags: 0, ..pso }).unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            plan.end_render_pass().unwrap();
+            let result = plan.freeze_to_batch(&reg, &mut cache, 1);
+            if layers == 2 {
+                let pass = extract_begin_pass_payload(&result.unwrap().batch_bytes);
+                assert_eq!(pass.render_mode, RenderMode::Sysmem as u32);
+                assert_eq!(pass.reserved, layers);
+            } else {
+                assert!(matches!(result, Err(PlanError::Emit(EmitStatus::BoundsOverflow))));
+            }
+        }
 
         // 1. Layered FB-fetch (array_len = 2) rejected in BOTH GMEM and SYSMEM!
         for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
