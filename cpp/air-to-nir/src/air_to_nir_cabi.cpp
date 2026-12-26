@@ -90,7 +90,8 @@ uint32_t last_bit_u32(uint32_t mask) {
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN |
+    NM_AIR_FLAG_CS_MIP_VIEWS;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -1695,6 +1696,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
     lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
     lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
+    lopts.cs_mip_views = (req->flags & NM_AIR_FLAG_CS_MIP_VIEWS) != 0;
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;

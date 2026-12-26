@@ -4370,6 +4370,24 @@ private:
                     eval_const_u64(args.back().ssa, access) && access == 3);
         };
 
+        // LDIB/STIB operate on the descriptor's base level. On runtimes
+        // advertising the extra views, consume the AIR level in the handle
+        // instead. Never reinterpret a lone trailing access enum as a level.
+        auto mip_view = [&](size_t level_idx, nir_def *&level) -> nir_def * {
+            if (!opts_.cs_mip_views || !opts_.bindless || entry_.stage != AirStage::Compute ||
+                tex_ptr.kind != PtrKind::Texture || tex_ptr.desc_slot != 32 ||
+                (dim != GLSL_SAMPLER_DIM_2D && dim != GLSL_SAMPLER_DIM_3D &&
+                 dim != GLSL_SAMPLER_DIM_CUBE) || args.size() < level_idx + 2)
+                return nullptr;
+            uint64_t constant = 0;
+            if (dim != GLSL_SAMPLER_DIM_CUBE && eval_const_u64(level, constant) && !constant)
+                return nullptr;
+            meta_.cs_mip_views = true;
+            auto *index = nir_umin(&b_, as_u32(level), nir_imm_int(&b_, 15));
+            level = nir_imm_int(&b_, 0);
+            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, index, 232));
+        };
+
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
             if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
@@ -4449,13 +4467,15 @@ private:
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
             if (opts_.bindless) {
-                nir_def *h = make_tex_bindless_handle(tex_ptr);
+                auto *view = mip_view(color_arg_idx + 1, lod);
+                nir_def *h = view ? view : make_tex_bindless_handle(tex_ptr);
                 struct _nir_bindless_image_store_indices idx{};
-                idx.image_dim = store_dim;
-                idx.image_array = is_array;
+                idx.image_dim = view && is_cube_write ? GLSL_SAMPLER_DIM_2D : store_dim;
+                idx.image_array = is_array || (view && is_cube_write);
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
                 if (read_write(color_arg_idx + 1)) idx.access = ACCESS_COHERENT;
+                if (view) idx.access = static_cast<gl_access_qualifier>(idx.access | ACCESS_NON_UNIFORM);
                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
             } else {
                 struct _nir_image_store_indices idx{};
@@ -4724,8 +4744,10 @@ private:
                 if (opts_.bindless) {
                     struct _nir_bindless_image_load_indices idx{};
                     setup(idx);
+                    auto *view = dim == GLSL_SAMPLER_DIM_CUBE ? nullptr : mip_view(ai, extra);
+                    if (view) idx.access = static_cast<gl_access_qualifier>(idx.access | ACCESS_NON_UNIFORM);
                     color_res = _nir_build_bindless_image_load(&b_, 4, 32,
-                        make_tex_bindless_handle(rtex_ptr), xyzw, sample, extra, idx);
+                        view ? view : make_tex_bindless_handle(rtex_ptr), xyzw, sample, extra, idx);
                 } else {
                     struct _nir_image_load_indices idx{};
                     setup(idx);

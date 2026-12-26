@@ -48,6 +48,7 @@ struct LoweringOptions {
     bool bindless = true;
     bool fs_desc_set_1 = false;
     bool single_sample = false;
+    bool cs_mip_views = false;
     bool tier2_argbuf = false;
     bool capture_nir = false;
     bool capture_disasm = false;
@@ -113,6 +114,7 @@ struct LoweredReflectionMeta {
     uint32_t local_size[3] = {0, 0, 0};
     uint32_t fb_fetch_mask = 0;
     bool uses_bindless = false;
+    bool cs_mip_views = false;
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
