@@ -236,6 +236,8 @@ enum class AirArgKind : uint8_t {
     QuadgroupIndexInThreadgroup,
     ThreadsPerQuadgroup,
     QuadgroupsPerThreadgroup,
+    DispatchThreadsPerThreadgroup,
+    DispatchSimdgroupsPerThreadgroup,
 };
 
 enum class AirInterpMode : uint8_t {

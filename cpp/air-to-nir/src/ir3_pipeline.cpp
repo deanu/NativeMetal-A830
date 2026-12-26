@@ -781,7 +781,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
 
-    NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
+    // Gen8 single mode is 64 physical lanes. Metal uses two independent
+    // SIMD32 groups in that wave, not a different hardware threadsize.
+    const bool simd32 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL) &&
+                        compiler->info->threadsize_base == 64 &&
+                        (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment);
+    NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts, simd32);
     if (built.status != NM_AIR_OK || !built.nir) {
         res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
         res.error_detail = built.error_detail;
@@ -791,6 +796,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     nir_shader *nir = built.nir;
     res.meta = std::move(built.meta);
+    if (simd32 && res.meta.uses_subgroups && entry.stage == AirStage::Compute)
+        nir->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
 
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
@@ -1038,7 +1045,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.branchstack = ir3_shader_branchstack_hw(v);
     refl.shared_size_bytes = v->shared_size;
     refl.pvtmem_size_bytes = v->pvtmem_size;
-    refl.subgroup_size = v->info.subgroup_size;
+    refl.subgroup_size = simd32 ? 32u : v->info.subgroup_size;
     refl.max_waves = v->info.max_waves;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];

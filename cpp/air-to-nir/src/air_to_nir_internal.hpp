@@ -50,7 +50,7 @@ struct NirBuildOutput {
 NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const AirModule &mod,
                                 const AirEntryPointMeta &entry,
-                                const LoweringOptions &opts);
+                                const LoweringOptions &opts, bool simd32);
 #endif
 
 } // namespace nm::air
