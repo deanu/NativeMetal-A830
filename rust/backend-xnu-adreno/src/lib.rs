@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod chip;
+pub mod gpu_abi_v16;
 pub mod transport;
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -126,6 +127,7 @@ struct XnuBo {
     cpu_ptr: Option<*mut u8>,
     cpu_token: Option<u32>,
     is_imported: bool,
+    is_surface: bool,
     descriptor: NmResourceDescriptor,
 }
 
@@ -429,7 +431,7 @@ pub fn a830_color_policy(chip: u32, mode: u32) -> A830ColorPolicy {
             // NM_A830_WS_LINEAR=1 forces WindowServer back to linear; per-layout env overrides
             // (NM_A830_UBWC_COLOR=0, NM_A830_TILED_COLOR=0, NM_A830_STREAM_COLOR=0,
             // NATIVE_METAL_DISABLE_UBWC=1) remain authoritative.
-            cfg!(feature = "a830-direct"),
+            cfg!(any(feature = "a830-direct", feature = "gpu-abi-v16")),
             compositor && read("NM_A830_WS_LINEAR").is_some_and(|s| s == "1"),
             read("NATIVE_METAL_DISABLE_UBWC").is_some_and(|s| s.starts_with('1')),
             read("NM_A830_UBWC_COLOR").as_deref(),
@@ -461,7 +463,7 @@ fn a830_color_policy_defaults_and_overrides() {
 #[test]
 fn a830_app_default_follows_a830_direct_feature() {
     let policy = a830_color_policy(native_metal_schema::ADRENO830_CHIP_ID, 5);
-    let expected = if cfg!(feature = "a830-direct") {
+    let expected = if cfg!(any(feature = "a830-direct", feature = "gpu-abi-v16")) {
         A830ColorPolicy {
             ubwc: true,
             tiled: true,
@@ -536,6 +538,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     manifest_seq: u64,
     scoped_submit_supported: bool,
     status_page: Option<SharedStatusPagePtr>,
+    gpu_v16: Option<gpu_abi_v16::GpuV16State>,
     cached_fault_epoch: u32,
     cached_suspends: u32,
     cached_recovery_epoch: u32,
@@ -595,6 +598,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return Err(XnuAdrenoError::InvalidArgument(
                 "mailbox transport cannot carry 3104-byte NativeAdrenoAbiSubmit; IOKit tunnel required",
             ));
+        }
+        if transport.gpu_abi_v16() {
+            return Self::new_gpu_abi_v16(transport, address_space_generation);
         }
         let direct = transport.a830_direct();
         let mut params = NativeAdrenoAbiParams::default();
@@ -730,6 +736,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_seq: 0,
             scoped_submit_supported: !direct,
             status_page,
+            gpu_v16: None,
             cached_fault_epoch,
             cached_suspends,
             cached_recovery_epoch,
@@ -737,8 +744,137 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         })
     }
 
+    fn new_gpu_abi_v16(
+        mut transport: T,
+        address_space_generation: u64,
+    ) -> Result<Self, XnuAdrenoError> {
+        let mut info = gpu_abi_v16::GpuInfo::default();
+        transport.call_tunnel(gpu_abi_v16::method::INFO, &[], as_bytes_mut(&mut info))?;
+        if !is_supported_adreno_chip(info.chip_id) {
+            return Err(XnuAdrenoError::UnsupportedChip(info.chip_id));
+        }
+        if info.page == 0 || info.max_bo_bytes < 4096 {
+            return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuInfo"));
+        }
+        let mut q = gpu_abi_v16::GpuQueueCreated::default();
+        transport.call_tunnel(
+            gpu_abi_v16::method::QUEUE_CREATE,
+            &[],
+            as_bytes_mut(&mut q),
+        )?;
+        if q.handle == 0
+            || (q.value_slot as usize) >= gpu_abi_v16::GPU_PAGE_SLOTS
+            || (q.fault_slot as usize) >= gpu_abi_v16::GPU_PAGE_SLOTS
+        {
+            return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuQueueCreated"));
+        }
+        let cached = (info.flags & gpu_abi_v16::info_flags::CACHED) != 0;
+        let params = NativeAdrenoAbiParams {
+            abi_version: NATIVE_ADRENO_ABI_VERSION,
+            input_bits: 48,
+            output_bits: 48,
+            flags: params_flags::HOST_IMPORT
+                | if cached { params_flags::OWNED_COHERENT } else { 0 },
+            max_bo_bytes: info.max_bo_bytes,
+        };
+        let dev_info = NativeAdrenoAbiDeviceInfo {
+            chip_id: info.chip_id,
+            gmem_bytes: info.gmem_bytes,
+            gmem_base: info.gmem_base,
+            uche_trap_base: info.uche_trap_base,
+            // Kernel GpuSpace owns IOVA allocation in v0.16.0+; provide a valid nominal window.
+            va_start: 0x0001_0000_0000,
+            va_size: info.budget_bytes.max(1 << 32),
+            highest_bank_bit: info.highest_bank_bit,
+            ubwc_swizzle: info.ubwc_swizzle,
+            macrotile_mode: info.macrotile_mode,
+            ubwc_version: info.ubwc_version,
+            flags: if cached { crate::abi::device_flags::CACHED_COHERENT } else { 0 },
+            reserved: 0,
+        };
+        let iova_alloc = IovaAllocator::new(dev_info.va_start, dev_info.va_size)?;
+        let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
+        #[cfg(all(target_os = "macos", not(test)))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
+            let ws = is_window_server_process();
+            if ws {
+                (true, PM4_RING_BYTES, MAX_POOLED_IB_BYTES_WS)
+            } else {
+                (false, PM4_RING_INITIAL_BYTES_CLIENT, MAX_POOLED_IB_BYTES_CLIENT)
+            }
+        };
+        #[cfg(any(not(target_os = "macos"), test))]
+        let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
+            (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
+
+        Ok(Self {
+            transport,
+            params,
+            dev_info,
+            queue_id: q.handle,
+            single_slot: false,
+            a830_coherent: cached,
+            slot_fence: None,
+            address_space_generation,
+            next_token_id: 1,
+            iova_alloc,
+            last_faults: 0,
+            last_suspends: 0,
+            bos: metal_plan::FxHashMap::default(),
+            pending_ibs: VecDeque::new(),
+            retired_ib_bos: Vec::new(),
+            quarantined_ibs: Vec::new(),
+            quarantined_raw_bos: BTreeMap::new(),
+            last_failed_rollback_token: None,
+            retired_ib_bytes: 0,
+            max_pooled_ib_bytes,
+            pm4_ring: None,
+            pm4_ring_enabled,
+            pm4_ring_initial_bytes,
+            pm4_ring_promoted: false,
+            is_ws_process,
+            pm4_ring_hits: 0,
+            pm4_ring_fallbacks: 0,
+            ib_pool_hits: 0,
+            ib_pool_misses: 0,
+            cpu_clean_count: 0,
+            cpu_clean_bytes: 0,
+            cpu_invalidate_count: 0,
+            status_page_poll_hits: 0,
+            status_page_wait_hits: 0,
+            manifest_submit_count: 0,
+            manifest_submit_supported: false,
+            manifest_flex_submit_count: 0,
+            manifest_flex_supported: false,
+            manifest_seq: 0,
+            scoped_submit_supported: false,
+            status_page: None,
+            gpu_v16: Some(gpu_abi_v16::GpuV16State {
+                page_ptr: info.page as usize,
+                queue_handle: q.handle,
+                value_slot: q.value_slot,
+                fault_slot: q.fault_slot,
+                last_fault_value: 0,
+            }),
+            cached_fault_epoch: 0,
+            cached_suspends: 0,
+            cached_recovery_epoch: 0,
+            status_epoch_valid: true,
+        })
+    }
+
+    pub fn is_gpu_abi_v16(&self) -> bool {
+        self.gpu_v16.is_some()
+    }
+
+    /// Returns `(page_ptr, queue_handle, value_slot, fault_slot)` for lock-free v0.16.0 waits.
+    pub fn gpu_v16_wait_context(&self) -> Option<(usize, u64, u32, u32)> {
+        self.gpu_v16
+            .map(|v| (v.page_ptr, v.queue_handle, v.value_slot, v.fault_slot))
+    }
+
     pub fn status_page_active(&self) -> bool {
-        self.status_page.is_some() && self.status_epoch_valid
+        self.gpu_v16.is_some() || (self.status_page.is_some() && self.status_epoch_valid)
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
@@ -801,6 +937,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
     /// Returns `false` conservatively if status page is unavailable, poisoned, or epoch/gen mismatched.
     pub fn status_page_fence_retired(&self, fence: NmFenceToken) -> bool {
+        if let Some(v16) = self.gpu_v16 {
+            if fence.generation != self.address_space_generation || fence.value == 0 {
+                return false;
+            }
+            if gpu_abi_v16::page_is_lost(v16.page_ptr) {
+                return false;
+            }
+            return gpu_abi_v16::page_slot_load(v16.page_ptr, v16.value_slot) >= fence.value;
+        }
         if !self.status_epoch_valid
             || fence.generation != self.address_space_generation
             || fence.value == 0
@@ -926,6 +1071,24 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// - `Some(false)`: `non_blocking` poll confirmed fence is still in-flight while IRQ retire is active.
     /// - `None`: caller must fall through to kernel `WAIT_FENCE`.
     pub fn try_fast_wait_fence(&mut self, fence_value: u64, non_blocking: bool) -> Option<bool> {
+        if let Some(v16) = self.gpu_v16 {
+            if fence_value == 0 {
+                return Some(true);
+            }
+            if gpu_abi_v16::page_is_lost(v16.page_ptr) {
+                return None;
+            }
+            let done = gpu_abi_v16::page_slot_load(v16.page_ptr, v16.value_slot);
+            if done >= fence_value {
+                self.status_page_wait_hits += 1;
+                return Some(true);
+            }
+            if non_blocking {
+                self.status_page_wait_hits += 1;
+                return Some(false);
+            }
+            return None;
+        }
         if fence_value == 0 || fence_value > u32::MAX as u64 || !self.status_epoch_valid {
             return None;
         }
@@ -1224,6 +1387,47 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         let ring_bytes = target_bytes;
         let ring_sz = ring_bytes as u64;
+        if self.gpu_v16.is_some() {
+            let coherent = self.owned_is_coherent();
+            let req = gpu_abi_v16::GpuBoCreate {
+                object: 0,
+                bytes: ring_sz,
+                source: gpu_abi_v16::bo_source::NEW,
+                flags: gpu_abi_v16::bo_flags::GPU_READ_ONLY
+                    | if coherent { gpu_abi_v16::bo_flags::CACHED } else { 0 },
+            };
+            let mut rep = gpu_abi_v16::GpuBoCreated::default();
+            if self
+                .transport
+                .call_tunnel(gpu_abi_v16::method::BO_CREATE, as_bytes(&req), as_bytes_mut(&mut rep))
+                .is_err()
+                || rep.handle == 0
+                || rep.iova == 0
+                || rep.cpu == 0
+                || rep.bytes < ring_sz
+            {
+                if rep.handle != 0 {
+                    let close = gpu_abi_v16::GpuHandle { handle: rep.handle };
+                    let _ = self
+                        .transport
+                        .call_tunnel(gpu_abi_v16::method::CLOSE, as_bytes(&close), &mut []);
+                }
+                return false;
+            }
+            self.pm4_ring = Some(Pm4RingArena {
+                handle: rep.handle,
+                iova: rep.iova,
+                size_bytes: ring_bytes,
+                as_generation: self.address_space_generation,
+                cpu_token: 0,
+                cpu_ptr: rep.cpu as *mut u8,
+                tail: 0,
+                in_flight: VecDeque::new(),
+                pending_purge: false,
+                last_used: Instant::now(),
+            });
+            return true;
+        }
         let alloc_req = NativeAdrenoAbiBoAlloc {
             bytes: ring_sz,
             align_log2: 12,
@@ -1456,6 +1660,40 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// 0-trap retirement of completed PM4 ring spans via RO shared status page with strict
     /// poisoned/epoch validation and safe 32-bit modular fence wrap bounds (`span < 2^30`).
     fn retire_pm4_ring_from_status_page(&mut self) {
+        if let Some(v16) = self.gpu_v16 {
+            let has_pending = self
+                .pm4_ring
+                .as_ref()
+                .is_some_and(|r| !r.in_flight.is_empty());
+            if !has_pending || gpu_abi_v16::page_is_lost(v16.page_ptr) {
+                return;
+            }
+            let done = gpu_abi_v16::page_slot_load(v16.page_ptr, v16.value_slot);
+            let cur_gen = self.address_space_generation;
+            let mut free_now = false;
+            if let Some(ref mut ring) = self.pm4_ring {
+                if ring.as_generation != cur_gen {
+                    return;
+                }
+                while let Some(front) = ring.in_flight.front() {
+                    if front.fence.generation == cur_gen && front.fence.value <= done {
+                        ring.in_flight.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if ring.in_flight.is_empty() {
+                    ring.tail = 0;
+                    if ring.pending_purge {
+                        free_now = true;
+                    }
+                }
+            }
+            if free_now {
+                self.purge_pm4_ring(true);
+            }
+            return;
+        }
         if !self.status_epoch_valid {
             return;
         }
@@ -1619,7 +1857,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     /// page (`global_retired` is the cross-ring minimum retired fence across ring 0 & ring 1).
     fn retire_completed_ibs_from_status_page(&mut self) {
         self.retire_pm4_ring_from_status_page();
-        if self.pending_ibs.is_empty() || !self.status_epoch_valid {
+        if self.pending_ibs.is_empty() {
+            return;
+        }
+        if let Some(v16) = self.gpu_v16 {
+            if gpu_abi_v16::page_is_lost(v16.page_ptr) {
+                return;
+            }
+            let done = gpu_abi_v16::page_slot_load(v16.page_ptr, v16.value_slot);
+            let cur_gen = self.address_space_generation;
+            let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
+            while let Some(ib) = self.pending_ibs.pop_front() {
+                if ib.as_generation == cur_gen && ib.fence.value > 0 && ib.fence.value <= done {
+                    self.push_or_free_retired_ib(ib, false);
+                } else {
+                    remaining.push_back(ib);
+                }
+            }
+            self.pending_ibs = remaining;
+            return;
+        }
+        if !self.status_epoch_valid {
             return;
         }
         let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
@@ -1707,6 +1965,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         cpu_ptr: Option<*mut u8>,
         iova_range: Option<(u64, u64)>,
     ) -> Option<(u32, *mut u8)> {
+        if self.gpu_v16.is_some() {
+            let close_req = gpu_abi_v16::GpuHandle { handle };
+            let res = self.transport.call_tunnel(
+                gpu_abi_v16::method::CLOSE,
+                as_bytes(&close_req),
+                &mut [],
+            );
+            return if res.is_ok() {
+                None
+            } else {
+                Some((0, core::ptr::null_mut()))
+            };
+        }
         if let Some(tok) = cpu_token.filter(|&t| t != 0) {
             if let Some(ptr) = cpu_ptr.filter(|p| !p.is_null()) {
                 if self.transport.unmap_cpu_view(tok, ptr).is_err() {
@@ -1819,6 +2090,38 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn poll_status(&mut self) -> Result<NativeAdrenoAbiStatus, XnuAdrenoError> {
+        if let Some(mut v16) = self.gpu_v16 {
+            if gpu_abi_v16::page_is_lost(v16.page_ptr) {
+                let before = self.last_faults;
+                self.last_faults = self.last_faults.saturating_add(1);
+                self.address_space_generation += 1;
+                self.slot_fence = None;
+                self.purge_pm4_ring(true);
+                self.purge_ib_pool();
+                return Err(XnuAdrenoError::GpuFault {
+                    faults_before: before,
+                    faults_after: self.last_faults,
+                });
+            }
+            let fault_val = gpu_abi_v16::page_slot_load(v16.page_ptr, v16.fault_slot);
+            if fault_val > v16.last_fault_value {
+                v16.last_fault_value = fault_val;
+                self.gpu_v16 = Some(v16);
+                let before = self.last_faults;
+                self.last_faults = self.last_faults.saturating_add(1);
+                self.purge_pm4_ring(false);
+                self.purge_ib_pool();
+                return Err(XnuAdrenoError::GpuFault {
+                    faults_before: before,
+                    faults_after: self.last_faults,
+                });
+            }
+            self.status_page_poll_hits += 1;
+            return Ok(NativeAdrenoAbiStatus {
+                faults: self.last_faults,
+                suspends: self.last_suspends,
+            });
+        }
         // M4.9 R2-1: Capture RO status-page snapshot BEFORE any GET_STATUS call.
         // If fault_epoch and suspends are unchanged and page is not poisoned, return in 0 traps.
         let snap_before = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0));
@@ -1876,6 +2179,24 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn query_timestamp(&mut self) -> Result<u64, XnuAdrenoError> {
+        if let Some(v16) = self.gpu_v16 {
+            // Derive GPU 19.2 MHz ticks from GpuPage::clock_zero and host clock without a syscall.
+            let zero = gpu_abi_v16::page_clock_zero(v16.page_ptr);
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn mach_absolute_time() -> u64;
+                }
+                let now = unsafe { mach_absolute_time() };
+                // 24 MHz host ticks -> 19.2 MHz GPU ticks: ticks * 4 / 5.
+                let delta = now.saturating_sub(zero);
+                return Ok((u128::from(delta) * 4 / 5) as u64);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Ok(zero);
+            }
+        }
         let mut ts = NativeAdrenoAbiTimestamp::default();
         self.transport
             .call_tunnel(method::GET_TIMESTAMP, &[], as_bytes_mut(&mut ts))?;
@@ -1883,6 +2204,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {
+        if self.gpu_v16.is_some() {
+            // v0.16.0 GpuScheduler prioritizes WindowServer & awaited jobs automatically.
+            return Ok(());
+        }
         let req = NativeAdrenoAbiPriority {
             foreground,
             background,
@@ -1986,6 +2311,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 .ok_or(XnuAdrenoError::InvalidBoHandle)?;
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
+        if self.gpu_v16.is_some() {
+            let close_req = gpu_abi_v16::GpuHandle { handle };
+            self.transport.call_tunnel(
+                gpu_abi_v16::method::CLOSE,
+                as_bytes(&close_req),
+                &mut [],
+            )?;
+            self.bos.remove(&token.id);
+            return Ok(());
+        }
         if let Some(tok) = cpu_token {
             if let Some(ptr) = cpu_ptr {
                 let _ = self.transport.unmap_cpu_view(tok, ptr);
@@ -2149,7 +2484,39 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // kernel `NativeAdrenoVm.cpp:561-566,678` assigns `WorkSubmit=0, WorkComplete=0`, kernel `preflight`
         // forbids same-VM `import ro`+`import rw` physical aliasing, and `surfaceFenceProgress` only tracks
         // GPU writes. Keeping them out prevents WS from overflowing the 40-slot manifest!
-        let use_manifest = self.manifest_submit_active() && scoped_imports.is_some();
+        let use_v16 = self.gpu_v16.is_some();
+        let mut v16_surfaces: Vec<gpu_abi_v16::GpuSurfaceUse> = Vec::new();
+        if use_v16 {
+            if let Some(leases) = scoped_imports {
+                for entry in leases {
+                    if let Some(bo) = self.bos.get(&entry.token.id) {
+                        if bo.token == entry.token
+                            && bo.as_generation == self.address_space_generation
+                            && bo.is_surface
+                        {
+                            let access = gpu_abi_v16::surface_access::READ
+                                | if entry.is_write {
+                                    gpu_abi_v16::surface_access::WRITE
+                                } else {
+                                    0
+                                };
+                            if let Some(existing) =
+                                v16_surfaces.iter_mut().find(|s| s.bo == bo.handle)
+                            {
+                                existing.access |= access;
+                            } else {
+                                v16_surfaces.push(gpu_abi_v16::GpuSurfaceUse {
+                                    bo: bo.handle,
+                                    access,
+                                    zero: 0,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let use_manifest = !use_v16 && self.manifest_submit_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
         if let Some(leases) = scoped_imports {
@@ -2436,6 +2803,51 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 // G4-2: Bucket poolable IB BOs (<= 1 MiB) to power-of-two sizes (16 KiB..1 MiB)
                 // so slight frame-to-frame PM4 size variation hits warm buckets!
                 let alloc_sz = ib_pool_bucket_size(aligned_sz);
+                if self.gpu_v16.is_some() {
+                    let req = gpu_abi_v16::GpuBoCreate {
+                        object: 0,
+                        bytes: alloc_sz,
+                        source: gpu_abi_v16::bo_source::NEW,
+                        flags: gpu_abi_v16::bo_flags::GPU_READ_ONLY
+                            | if coherent { gpu_abi_v16::bo_flags::CACHED } else { 0 },
+                    };
+                    let mut rep = gpu_abi_v16::GpuBoCreated::default();
+                    let alloc_res = self.transport.call_tunnel(
+                        gpu_abi_v16::method::BO_CREATE,
+                        as_bytes(&req),
+                        as_bytes_mut(&mut rep),
+                    );
+                    let alloc_res = if alloc_res.is_err()
+                        && (!self.retired_ib_bos.is_empty() || !self.quarantined_ibs.is_empty())
+                    {
+                        self.purge_ib_pool();
+                        self.transport.call_tunnel(
+                            gpu_abi_v16::method::BO_CREATE,
+                            as_bytes(&req),
+                            as_bytes_mut(&mut rep),
+                        )
+                    } else {
+                        alloc_res
+                    };
+                    if let Err(e) = alloc_res {
+                        for (h, tok, ptr, va, sz) in uploaded {
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                        }
+                        return Err(e);
+                    }
+                    if rep.handle == 0 || rep.iova == 0 || rep.cpu == 0 || rep.bytes < alloc_sz {
+                        if rep.handle != 0 {
+                            self.release_or_quarantine_ib(rep.handle, None, None, 0, 0, rollback_gen);
+                        }
+                        for (h, tok, ptr, va, sz) in uploaded {
+                            self.release_or_quarantine_ib(h, tok, ptr, va, sz, rollback_gen);
+                        }
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "v16 GpuBoCreate returned invalid IB mapping",
+                        ));
+                    }
+                    (rep.handle, 0u32, rep.cpu as *mut u8, rep.iova, rep.bytes)
+                } else {
                 let alloc_req = NativeAdrenoAbiBoAlloc {
                     bytes: alloc_sz,
                     align_log2: 12,
@@ -2548,6 +2960,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     ));
                 }
                 (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
+                }
             };
             if (total_bytes as u64) > bo_sz {
                 self.release_or_quarantine_ib(handle, Some(cpu_token), Some(ptr), iova, bo_sz, rollback_gen);
@@ -2593,12 +3006,106 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut rep = NativeAdrenoAbiSubmitReply::default();
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+        let submit_res = if let Some(v16) = self.gpu_v16 {
+            let mut v16_ibs: Vec<gpu_abi_v16::GpuIb> = Vec::with_capacity(segments.len());
+            for (idx, seg) in segments.iter().enumerate() {
+                let b = &sub.buffers[idx];
+                let begins = idx == 0
+                    || seg
+                        .ib1_words
+                        .first()
+                        .copied()
+                        .is_some_and(gpu_abi_v16::is_cp_thread_control_hdr);
+                v16_ibs.push(gpu_abi_v16::GpuIb {
+                    iova: b.iova,
+                    dwords: (b.bytes / 4) as u32,
+                    flags: if begins { gpu_abi_v16::ib_flags::BEGINS } else { 0 },
+                });
+            }
+            let send_v16_job = |transport: &mut T,
+                                ibs: &[gpu_abi_v16::GpuIb],
+                                surfaces: &[gpu_abi_v16::GpuSurfaceUse]|
+             -> Result<u64, XnuAdrenoError> {
+                let hdr = gpu_abi_v16::GpuSubmit {
+                    queue: v16.queue_handle,
+                    ibs: ibs.len() as u16,
+                    surfaces: surfaces.len() as u16,
+                    waits: 0,
+                    signals: 0,
+                };
+                let mut wire = [0u8; gpu_abi_v16::GPU_MAX_INPUT];
+                let mut pos = core::mem::size_of::<gpu_abi_v16::GpuSubmit>();
+                wire[..pos].copy_from_slice(as_bytes(&hdr));
+                for ib in ibs {
+                    let b = as_bytes(ib);
+                    wire[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+                for s in surfaces {
+                    let b = as_bytes(s);
+                    wire[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+                let mut done = gpu_abi_v16::GpuSubmitted::default();
+                transport.call_tunnel(
+                    gpu_abi_v16::method::SUBMIT,
+                    &wire[..pos],
+                    as_bytes_mut(&mut done),
+                )?;
+                Ok(done.value)
+            };
+            let room = gpu_abi_v16::GPU_MAX_SUBMIT_ITEMS;
+            let res: Result<u64, XnuAdrenoError> = if v16_ibs.len() + v16_surfaces.len() <= room {
+                send_v16_job(&mut self.transport, &v16_ibs, &v16_surfaces)
+            } else {
+                // Split into read-surface barrier jobs, IB job, then write-surface barrier jobs.
+                let mut r: Result<u64, XnuAdrenoError> = Ok(0);
+                for chunk in v16_surfaces.chunks(room) {
+                    let read_only: Vec<gpu_abi_v16::GpuSurfaceUse> = chunk
+                        .iter()
+                        .map(|s| gpu_abi_v16::GpuSurfaceUse {
+                            bo: s.bo,
+                            access: gpu_abi_v16::surface_access::READ,
+                            zero: 0,
+                        })
+                        .collect();
+                    r = send_v16_job(&mut self.transport, &[], &read_only);
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                if r.is_ok() {
+                    r = send_v16_job(&mut self.transport, &v16_ibs, &[]);
+                }
+                if r.is_ok() {
+                    let writes: Vec<gpu_abi_v16::GpuSurfaceUse> = v16_surfaces
+                        .iter()
+                        .copied()
+                        .filter(|s| (s.access & gpu_abi_v16::surface_access::WRITE) != 0)
+                        .collect();
+                    for chunk in writes.chunks(room) {
+                        r = send_v16_job(&mut self.transport, &[], chunk);
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                }
+                r
+            };
+            match res {
+                Ok(val) => {
+                    rep.fence = val;
+                    Ok(core::mem::size_of::<gpu_abi_v16::GpuSubmitted>())
+                }
+                Err(e) => Err(e),
+            }
+        } else {
         let flex_res = if use_manifest {
             self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
         } else {
             None
         };
-        let submit_res = if let Some(res) = flex_res {
+        if let Some(res) = flex_res {
             res
         } else if use_manifest {
             let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
@@ -2733,6 +3240,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         } else {
             self.transport
                 .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+        }
         };
         if let Err(e) = submit_res {
             let g = self.address_space_generation;
@@ -2815,6 +3323,302 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .is_some_and(|b| b.token == token && b.is_imported)
     }
 
+    /// Allocates or imports a resource, optionally passing a macOS `IOSurfaceID` so the
+    /// v0.16.0+ `gpu_abi.h` backend imports it via `GpuBoSurface` (enabling kernel-side
+    /// `GpuSurfaceCache` cross-process & DPU synchronization via `GpuSurfaceUse`).
+    pub fn allocate_or_import_with_surface(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: Option<u32>,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        if self.gpu_v16.is_some() {
+            return self.allocate_or_import_v16(req, iosurface_id);
+        }
+        self.allocate_or_import(req)
+    }
+
+    fn allocate_or_import_v16(
+        &mut self,
+        req: &ResourceAllocRequest,
+        iosurface_id: Option<u32>,
+    ) -> Result<NmResourceDescriptor, XnuAdrenoError> {
+        self.last_failed_rollback_token = None;
+        let page_sz = u64::from(ADRENO740_PAGE_BYTES);
+        let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
+        if !align.is_power_of_two() {
+            return Err(XnuAdrenoError::InvalidArgument("align_bytes not power of two"));
+        }
+        let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
+        let is_compressed = metal_plan::is_compressed_format(req.pixel_format);
+        let want_gpu_ro = (req.visibility.gpu_access_mask & map_perm::WRITE) == 0;
+
+        let (handle, iova, bo_size, cpu_ptr, is_imported, is_surface, vis_flags, eff_gpu_access) =
+            if let Some(sid) = iosurface_id.filter(|&id| id != 0) {
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "UBWC 4.0 layout is not supported for external IOSurfaces",
+                    ));
+                }
+                let create_req = gpu_abi_v16::GpuBoCreate {
+                    object: u64::from(sid),
+                    bytes: 0,
+                    source: gpu_abi_v16::bo_source::SURFACE,
+                    flags: 0,
+                };
+                let mut created = gpu_abi_v16::GpuBoCreated::default();
+                self.transport.call_tunnel(
+                    gpu_abi_v16::method::BO_CREATE,
+                    as_bytes(&create_req),
+                    as_bytes_mut(&mut created),
+                )?;
+                if created.handle == 0 || created.iova == 0 {
+                    return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuBoSurface reply"));
+                }
+                // `GpuDevice::importSurface` returns `s->range.iova + (offset % 4096)`.
+                // Align down to page start so NativeAdrenoMetalV2's `pageOffset` views match.
+                let page_iova = created.iova & !4095u64;
+                let page_off = created.iova & 4095u64;
+                let total_bytes = ((created.bytes.saturating_add(page_off) + page_sz - 1) / page_sz)
+                    * page_sz;
+                let eff_sz = aligned_sz.max(total_bytes);
+                let mut imp_flags = visibility_flags::EXTERNAL_SHARED;
+                if !is_compressed {
+                    imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                }
+                let bpp = metal_plan::bytes_per_pixel_gmem(req.pixel_format);
+                if req.width > 0
+                    && req.height > 0
+                    && bpp > 0
+                    && req.stride_bytes > 0
+                    && (req.stride_bytes & 63) == 0
+                {
+                    let aligned_w = ((req.width + 15) / 16) * 16;
+                    let aligned_h = ((req.height + 3) / 4) * 4;
+                    let req_row = u64::from(aligned_w).saturating_mul(u64::from(bpp));
+                    let req_bytes = u64::from(req.stride_bytes).saturating_mul(u64::from(aligned_h));
+                    if u64::from(req.stride_bytes) >= req_row && eff_sz >= req_bytes {
+                        imp_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
+                    }
+                }
+                (
+                    created.handle,
+                    page_iova,
+                    eff_sz,
+                    req.external_handle.map(|a| a as *mut u8),
+                    true,
+                    true,
+                    imp_flags,
+                    if want_gpu_ro { map_perm::READ } else { map_perm::READ | map_perm::WRITE },
+                )
+            } else if let Some(host_addr) = req.external_handle {
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    return Err(XnuAdrenoError::InvalidArgument(
+                        "UBWC 4.0 layout is not supported for external host-imported surfaces",
+                    ));
+                }
+                let create_req = gpu_abi_v16::GpuBoCreate {
+                    object: host_addr,
+                    bytes: aligned_sz,
+                    source: gpu_abi_v16::bo_source::PAGES,
+                    flags: if want_gpu_ro {
+                        gpu_abi_v16::bo_flags::GPU_READ_ONLY
+                    } else {
+                        0
+                    },
+                };
+                let mut created = gpu_abi_v16::GpuBoCreated::default();
+                self.transport.call_tunnel(
+                    gpu_abi_v16::method::BO_CREATE,
+                    as_bytes(&create_req),
+                    as_bytes_mut(&mut created),
+                )?;
+                if created.handle == 0 || created.iova == 0 {
+                    return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuBoPages reply"));
+                }
+                let mut imp_flags = visibility_flags::EXTERNAL_SHARED;
+                if !is_compressed {
+                    imp_flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                }
+                (
+                    created.handle,
+                    created.iova,
+                    created.bytes.max(aligned_sz),
+                    Some(host_addr as *mut u8),
+                    true,
+                    false,
+                    imp_flags,
+                    if want_gpu_ro { map_perm::READ } else { map_perm::READ | map_perm::WRITE },
+                )
+            } else {
+                if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    let info = self.device_info();
+                    if native_metal_schema::is_gen8_adreno_chip(info.chip_id)
+                        && info.chip_id != native_metal_schema::ADRENO840_CHIP_ID
+                        && !a830_ubwc_owned_request(
+                            info.chip_id,
+                            info.ubwc_version,
+                            req,
+                            a830_color_policy(info.chip_id, info.ubwc_version).ubwc,
+                        )
+                    {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "UBWC requires the A830 mode-5 owned RGBA8 opt-in",
+                        ));
+                    }
+                }
+                let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                    let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+                        metal_plan::compute_ubwc4_layout(
+                            req.width,
+                            req.height,
+                            req.pixel_format,
+                            s,
+                            1,
+                            1,
+                        )
+                        .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
+                    }) else {
+                        return Err(XnuAdrenoError::InvalidArgument(
+                            "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
+                        ));
+                    };
+                    Some(u)
+                } else {
+                    if req.layout == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                        && req.width > 0
+                        && req.height > 0
+                    {
+                        let ok = [1u32, 2u32, 4u32].into_iter().any(|s| {
+                            metal_plan::compute_tiled63_layout(
+                                req.width,
+                                req.height,
+                                req.pixel_format,
+                                s,
+                                1,
+                            )
+                            .is_some_and(|t| {
+                                req.stride_bytes >= t.pixel_pitch
+                                    && (req.stride_bytes % t.pitch_align_bytes) == 0
+                                    && aligned_sz >= t.total_bo_bytes
+                            })
+                        });
+                        if !ok {
+                            return Err(XnuAdrenoError::InvalidArgument(
+                                "TILE6_3 surface stride_bytes or size_bytes does not match A740 macrotile layout",
+                            ));
+                        }
+                    }
+                    None
+                };
+
+                let coherent = self.owned_is_coherent();
+                let create_req = gpu_abi_v16::GpuBoCreate {
+                    object: 0,
+                    bytes: aligned_sz,
+                    source: gpu_abi_v16::bo_source::NEW,
+                    flags: if coherent { gpu_abi_v16::bo_flags::CACHED } else { 0 },
+                };
+                let mut created = gpu_abi_v16::GpuBoCreated::default();
+                self.transport.call_tunnel(
+                    gpu_abi_v16::method::BO_CREATE,
+                    as_bytes(&create_req),
+                    as_bytes_mut(&mut created),
+                )?;
+                if created.handle == 0 || created.iova == 0 || created.cpu == 0 {
+                    if created.handle != 0 {
+                        let close = gpu_abi_v16::GpuHandle { handle: created.handle };
+                        let _ = self.transport.call_tunnel(
+                            gpu_abi_v16::method::CLOSE,
+                            as_bytes(&close),
+                            &mut [],
+                        );
+                    }
+                    return Err(XnuAdrenoError::AbiMismatch("invalid v16 GpuBoNew reply"));
+                }
+                let ptr = created.cpu as *mut u8;
+                if let Some(u) = ubwc_layout {
+                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+                    if flag_len > 0 {
+                        unsafe {
+                            core::ptr::write_bytes(
+                                ptr,
+                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+                                flag_len,
+                            );
+                        }
+                    }
+                }
+                let mut flags = if is_compressed {
+                    0
+                } else {
+                    visibility_flags::GMEM_APPROVED_BY_BACKEND
+                };
+                if ubwc_layout.is_some() {
+                    flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+                } else if !is_compressed && req.layout == native_metal_schema::ImageLayout::Linear as u16 {
+                    flags |= visibility_flags::SCANOUT_COMPATIBLE;
+                }
+                (
+                    created.handle,
+                    created.iova,
+                    created.bytes.max(aligned_sz),
+                    Some(ptr),
+                    false,
+                    false,
+                    flags,
+                    req.visibility.gpu_access_mask,
+                )
+            };
+
+        let id = self.next_token_id;
+        self.next_token_id += 1;
+        let token = NmResourceToken {
+            id,
+            generation: self.address_space_generation as u32,
+            kind: req.kind,
+            flags: 0,
+        };
+        let descriptor = NmResourceDescriptor {
+            token,
+            gpu_addr: NmGpuAddress {
+                va: iova,
+                address_space_generation: self.address_space_generation,
+                size_bytes: bo_size,
+                align_bytes: align as u32,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: req.visibility.cpu_access_mask,
+                gpu_access_mask: eff_gpu_access,
+                capability_flags: (req.visibility.capability_flags | vis_flags)
+                    & !(visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                        | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU),
+            },
+            layout: req.layout,
+            pixel_format: req.pixel_format,
+            width: req.width,
+            height: req.height,
+            stride_bytes: req.stride_bytes,
+        };
+        self.bos.insert(
+            id,
+            XnuBo {
+                token,
+                handle,
+                iova,
+                size_bytes: bo_size,
+                as_generation: self.address_space_generation,
+                cpu_ptr,
+                cpu_token: None,
+                is_imported,
+                is_surface,
+                descriptor,
+            },
+        );
+        Ok(descriptor)
+    }
+
     pub fn pending_ib_count(&self) -> usize {
         self.pending_ibs.len()
             + self
@@ -2826,6 +3630,29 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
 impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
     fn drop(&mut self) {
+        if let Some(v16) = self.gpu_v16 {
+            if v16.queue_handle != 0 {
+                let q = gpu_abi_v16::GpuHandle {
+                    handle: v16.queue_handle,
+                };
+                let _ = self.transport.call_tunnel(
+                    gpu_abi_v16::method::CLOSE,
+                    as_bytes(&q),
+                    &mut [],
+                );
+                self.queue_id = 0;
+            }
+            let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
+            for t in tokens {
+                let _ = self.free_bo(t);
+            }
+            while let Some(ib) = self.pending_ibs.pop_front() {
+                self.cleanup_raw_bo(ib.handle, None, None, None);
+            }
+            self.purge_pm4_ring(true);
+            self.purge_ib_pool();
+            return;
+        }
         // Close the kernel queue BEFORE releasing BOs / pending IBs so any active GPU context
         // is torn down before its backing mappings are freed. If CLOSE_QUEUE fails while
         // fences/IBs remain unretired, skip freeing BOs/IBs rather than triggering DMA UAF.
@@ -2881,6 +3708,9 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         &mut self,
         req: &ResourceAllocRequest,
     ) -> Result<NmResourceDescriptor, Self::Error> {
+        if self.gpu_v16.is_some() {
+            return self.allocate_or_import_v16(req, None);
+        }
         self.last_failed_rollback_token = None;
         let page_sz = u64::from(ADRENO740_PAGE_BYTES);
         let align = u64::from(req.align_bytes.max(ADRENO740_PAGE_BYTES));
@@ -3351,6 +4181,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 cpu_ptr,
                 cpu_token,
                 is_imported,
+                is_surface: false,
                 descriptor,
             },
         );
@@ -3408,6 +4239,24 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         // M4.9 R2-1: 0-trap userspace fast path via RO shared status page.
         if let Some(done) = self.try_fast_wait_fence(fence.value, timeout_ns == 0) {
             return Ok(done);
+        }
+        if let Some(v16) = self.gpu_v16 {
+            let wait = gpu_abi_v16::GpuWait {
+                deadline: gpu_abi_v16::deadline_from_timeout_ns(timeout_ns),
+                count: 1,
+                flags: 0,
+            };
+            let pt = gpu_abi_v16::GpuPoint {
+                handle: v16.queue_handle,
+                value: fence.value,
+            };
+            let mut wire = [0u8; 32];
+            wire[0..16].copy_from_slice(as_bytes(&wait));
+            wire[16..32].copy_from_slice(as_bytes(&pt));
+            self.transport
+                .call_tunnel(gpu_abi_v16::method::WAIT, &wire, &mut [])?;
+            self.poll_status()?;
+            return Ok(true);
         }
         let req = NativeAdrenoAbiWaitFence {
             fence: fence.value,
@@ -5087,6 +5936,296 @@ mod tests {
         assert_eq!(bk_ws.transport().last_mapped_writeback, Some(0));
         assert_eq!(bk_ws.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
         assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
+    }
+
+    #[test]
+    fn gpu_abi_v16_lifecycle_surfaces_ring_and_lockfree_slots() {
+        use core::sync::atomic::AtomicU64;
+
+        let test_chip = if cfg!(any(feature = "a830-direct", feature = "gpu-abi-v16")) {
+            native_metal_schema::ADRENO830_CHIP_ID
+        } else {
+            native_metal_schema::ADRENO740_CHIP_ID
+        };
+
+        struct MockV16Transport {
+            chip_id: u32,
+            page: Box<gpu_abi_v16::GpuPage>,
+            next_handle: u64,
+            next_iova: u64,
+            next_submit: u64,
+            backing: Vec<Vec<u8>>,
+            closed_handles: Vec<u64>,
+            last_submit_ibs: Vec<gpu_abi_v16::GpuIb>,
+            last_submit_surfaces: Vec<gpu_abi_v16::GpuSurfaceUse>,
+            wait_calls: u32,
+        }
+
+        impl MockV16Transport {
+            fn new(chip_id: u32) -> Self {
+                Self {
+                    chip_id,
+                    page: Box::new(gpu_abi_v16::GpuPage::default()),
+                    next_handle: 10,
+                    next_iova: 0x0002_0000_0000,
+                    next_submit: 0,
+                    backing: Vec::new(),
+                    closed_handles: Vec::new(),
+                    last_submit_ibs: Vec::new(),
+                    last_submit_surfaces: Vec::new(),
+                    wait_calls: 0,
+                }
+            }
+            fn complete_up_to(&self, val: u64) {
+                unsafe {
+                    let slot = self.page.slots.as_ptr().add(1) as *const AtomicU64;
+                    (*slot).store(val, Ordering::Release);
+                }
+            }
+            fn signal_fault(&self, val: u64) {
+                unsafe {
+                    let slot = self.page.slots.as_ptr().add(2) as *const AtomicU64;
+                    (*slot).store(val, Ordering::Release);
+                }
+            }
+        }
+
+        impl XnuAdrenoTransport for MockV16Transport {
+            fn gpu_abi_v16(&self) -> bool {
+                true
+            }
+            fn call_tunnel(
+                &mut self,
+                abi_method: u32,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<usize, XnuAdrenoError> {
+                match abi_method {
+                    gpu_abi_v16::method::INFO => {
+                        let info = gpu_abi_v16::GpuInfo {
+                            chip_id: self.chip_id,
+                            flags: gpu_abi_v16::info_flags::CACHED,
+                            page: (&*self.page as *const gpu_abi_v16::GpuPage) as u64,
+                            gmem_base: 0x0000_0000_0100_0000,
+                            uche_trap_base: 0x0001_ffff_ffff_f000,
+                            gmem_bytes: 12 * 1024 * 1024,
+                            highest_bank_bit: 16,
+                            ubwc_swizzle: 0x6,
+                            ubwc_version: 5,
+                            macrotile_mode: 1,
+                            zero: 0,
+                            max_bo_bytes: 1 << 30,
+                            budget_bytes: 8 << 30,
+                        };
+                        output.copy_from_slice(as_bytes(&info));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::QUEUE_CREATE => {
+                        let q = gpu_abi_v16::GpuQueueCreated {
+                            handle: 1,
+                            value_slot: 1,
+                            fault_slot: 2,
+                        };
+                        output.copy_from_slice(as_bytes(&q));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::BO_CREATE => {
+                        let mut req = gpu_abi_v16::GpuBoCreate::default();
+                        as_bytes_mut(&mut req).copy_from_slice(input);
+                        let handle = self.next_handle;
+                        self.next_handle += 1;
+                        let iova = self.next_iova;
+                        let (bytes, cpu, out_iova) = match req.source {
+                            gpu_abi_v16::bo_source::NEW => {
+                                let mut buf = vec![0u8; req.bytes as usize];
+                                let ptr = buf.as_mut_ptr() as u64;
+                                self.backing.push(buf);
+                                self.next_iova += (req.bytes + 0xFFFF) & !0xFFFF;
+                                (req.bytes, ptr, iova)
+                            }
+                            gpu_abi_v16::bo_source::SURFACE => {
+                                // Simulate a surface with 256-byte sub-page offset.
+                                let sz = 16384u64;
+                                self.next_iova += 0x1_0000;
+                                (sz, 0, iova + 256)
+                            }
+                            gpu_abi_v16::bo_source::PAGES => {
+                                self.next_iova += (req.bytes + 0xFFFF) & !0xFFFF;
+                                (req.bytes, 0, iova)
+                            }
+                            _ => return Err(XnuAdrenoError::InvalidArgument("bad source")),
+                        };
+                        let rep = gpu_abi_v16::GpuBoCreated {
+                            handle,
+                            iova: out_iova,
+                            cpu,
+                            bytes,
+                        };
+                        output.copy_from_slice(as_bytes(&rep));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::SUBMIT => {
+                        let mut hdr = gpu_abi_v16::GpuSubmit::default();
+                        let hsz = core::mem::size_of::<gpu_abi_v16::GpuSubmit>();
+                        as_bytes_mut(&mut hdr).copy_from_slice(&input[..hsz]);
+                        let mut pos = hsz;
+                        self.last_submit_ibs.clear();
+                        for _ in 0..hdr.ibs {
+                            let mut ib = gpu_abi_v16::GpuIb::default();
+                            as_bytes_mut(&mut ib).copy_from_slice(&input[pos..pos + 16]);
+                            pos += 16;
+                            self.last_submit_ibs.push(ib);
+                        }
+                        self.last_submit_surfaces.clear();
+                        for _ in 0..hdr.surfaces {
+                            let mut su = gpu_abi_v16::GpuSurfaceUse::default();
+                            as_bytes_mut(&mut su).copy_from_slice(&input[pos..pos + 16]);
+                            pos += 16;
+                            self.last_submit_surfaces.push(su);
+                        }
+                        assert_eq!(pos, input.len());
+                        self.next_submit += 1;
+                        let rep = gpu_abi_v16::GpuSubmitted {
+                            value: self.next_submit,
+                        };
+                        output.copy_from_slice(as_bytes(&rep));
+                        Ok(output.len())
+                    }
+                    gpu_abi_v16::method::WAIT => {
+                        self.wait_calls += 1;
+                        assert_eq!(input.len(), 32);
+                        let mut pt = gpu_abi_v16::GpuPoint::default();
+                        as_bytes_mut(&mut pt).copy_from_slice(&input[16..32]);
+                        self.complete_up_to(pt.value);
+                        Ok(0)
+                    }
+                    gpu_abi_v16::method::CLOSE => {
+                        let mut h = gpu_abi_v16::GpuHandle::default();
+                        as_bytes_mut(&mut h).copy_from_slice(input);
+                        self.closed_handles.push(h.handle);
+                        Ok(0)
+                    }
+                    _ => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
+                }
+            }
+            fn map_cpu_view(&mut self, _token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+                unreachable!("v16 maps CPU in GpuMethodBoCreate")
+            }
+            fn unmap_cpu_view(&mut self, _token: u32, _addr: *mut u8) -> Result<(), XnuAdrenoError> {
+                unreachable!("v16 unmaps CPU on GpuMethodClose")
+            }
+        }
+
+        let tr = MockV16Transport::new(test_chip);
+        let mut bk = XnuAdrenoBackend::new(tr, 1).expect("v16 backend opens");
+        assert!(bk.is_gpu_abi_v16());
+        assert_eq!(bk.device_info().chip_id, test_chip);
+        assert!(bk.owned_is_coherent());
+        assert!(bk.status_page_active());
+
+        // 1. Owned BO allocation (1 ioctl)
+        let owned = bk
+            .allocate_or_import(&ResourceAllocRequest {
+                kind: native_metal_schema::ResourceKind::Buffer as u16,
+                size_bytes: 8192,
+                align_bytes: 4096,
+                layout: native_metal_schema::ImageLayout::Linear as u16,
+                pixel_format: native_metal_schema::PixelFormat::None as u16,
+                width: 8192,
+                height: 1,
+                stride_bytes: 8192,
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 3,
+                    gpu_access_mask: 3,
+                    capability_flags: 0,
+                },
+                external_handle: None,
+            })
+            .expect("owned BO");
+        assert!(bk.bo_cpu_ptr(owned.token).is_some());
+
+        // 2. IOSurface import via GpuBoSurface (sub-page offset aligned down)
+        let surf_desc = bk
+            .allocate_or_import_with_surface(
+                &ResourceAllocRequest {
+                    kind: native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+                    size_bytes: 16384,
+                    align_bytes: 4096,
+                    layout: native_metal_schema::ImageLayout::Linear as u16,
+                    pixel_format: native_metal_schema::PixelFormat::Bgra8Unorm as u16,
+                    width: 64,
+                    height: 64,
+                    stride_bytes: 256,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::HostImportExplicitMaint as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    external_handle: Some(0x1000_0000),
+                },
+                Some(42),
+            )
+            .expect("surface import");
+        assert_eq!(surf_desc.gpu_addr.va & 4095, 0);
+        assert_eq!(
+            surf_desc.visibility.coherency_mode,
+            CoherencyMode::OwnedCoherent as u32
+        );
+
+        // 3. Submit IB with CP_THREAD_CONTROL header + IOSurface write dependency
+        let ib_words: [u32; 4] = [0x7097_0001, 0x0000_0000, 0x7000_0000, 0x0000_0000];
+        assert!(gpu_abi_v16::is_cp_thread_control_hdr(ib_words[0]));
+        let segs = [IbSubmitSegment {
+            ib1_words: &ib_words,
+            ib2_words: &[],
+            ib2_patches: &[],
+        }];
+        let leases = [ScopedImportAccess {
+            token: surf_desc.token,
+            is_write: true,
+            cpu_tag: 0,
+        }];
+        let fence = bk
+            .submit_ibs_internal(&segs, Some(&leases), None, 0)
+            .expect("v16 submit");
+        assert_eq!(fence.value, 1);
+        assert_eq!(bk.transport().last_submit_ibs.len(), 1);
+        assert_eq!(bk.transport().last_submit_ibs[0].dwords, 4);
+        assert_eq!(
+            bk.transport().last_submit_ibs[0].flags,
+            gpu_abi_v16::ib_flags::BEGINS
+        );
+        assert_eq!(bk.transport().last_submit_surfaces.len(), 1);
+        assert_eq!(
+            bk.transport().last_submit_surfaces[0].access,
+            gpu_abi_v16::surface_access::READ | gpu_abi_v16::surface_access::WRITE
+        );
+
+        // 4. Zero-trap completion via GpuPage::slots[value_slot]
+        assert!(!bk.status_page_fence_retired(fence));
+        assert_eq!(bk.try_fast_wait_fence(fence.value, true), Some(false));
+        bk.transport().complete_up_to(1);
+        assert!(bk.status_page_fence_retired(fence));
+        assert_eq!(bk.try_fast_wait_fence(fence.value, false), Some(true));
+        assert_eq!(bk.transport().wait_calls, 0);
+
+        // 5. Blocking wait falls through to GpuMethodWait when slot < target
+        let fence2 = bk
+            .submit_ibs_internal(&segs, Some(&leases), None, 0)
+            .expect("v16 submit 2");
+        assert!(bk.wait(fence2, 1_000_000).unwrap());
+        assert_eq!(bk.transport().wait_calls, 1);
+
+        // 6. Fault slot detection
+        assert!(bk.poll_status().is_ok());
+        bk.transport().signal_fault(2);
+        assert!(matches!(bk.poll_status(), Err(XnuAdrenoError::GpuFault { .. })));
+
+        // 7. Close BO via GpuMethodClose
+        bk.free_bo(surf_desc.token).expect("free surface");
+        assert!(!bk.transport().closed_handles.is_empty());
     }
 }
 

@@ -1061,6 +1061,9 @@ pub struct NmV2Device {
     queue_id: u32,
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
+    /// v0.16.0+ `gpu_abi.h` lock-free wait context `(page_ptr, queue_handle, value_slot, fault_slot)`.
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    gpu_v16_wait: Option<(usize, u64, u32, u32)>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
     pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
@@ -1216,6 +1219,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let queue_id = backend.queue_id() as u32;
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    let gpu_v16_wait = backend.gpu_v16_wait_context();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let retired_fence = Arc::new(AtomicU64::new(0));
@@ -1231,6 +1236,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         queue_id,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         status_page_ptr,
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        gpu_v16_wait,
         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
         pending_destroys: Mutex::new(Vec::with_capacity(64)),
         pending_destroys_nonempty: AtomicBool::new(false),
@@ -1912,6 +1919,7 @@ fn resource_alloc_impl(
     height: u32,
     stride_bytes: u32,
     host_import_addr: u64,
+    iosurface_id: u32,
     gpu_access_mask: u32,
     out_gpu_access_mask: *mut u32,
     out_res: *mut NmV2ResourceInfo,
@@ -1971,7 +1979,8 @@ fn resource_alloc_impl(
             return NM_V2_ERR_FAULT;
         };
         g.last_error.clear();
-        let alloc_res = match g.backend.allocate_or_import(&req) {
+        let surf_opt = if iosurface_id != 0 { Some(iosurface_id) } else { None };
+        let alloc_res = match g.backend.allocate_or_import_with_surface(&req, surf_opt) {
             Ok(desc) => Ok(desc),
             Err(e) => {
                 if let Some(tok) = g.backend.take_last_failed_rollback_token() {
@@ -1998,7 +2007,7 @@ fn resource_alloc_impl(
                 g.backend.purge_ib_pool();
                 g.backend.retry_quarantined_raw_bos();
                 g.retry_pending_bo_frees();
-                g.backend.allocate_or_import(&req)
+                g.backend.allocate_or_import_with_surface(&req, surf_opt)
             }
         };
         match alloc_res {
@@ -2075,7 +2084,7 @@ fn resource_alloc_impl(
                 g2.backend.retry_quarantined_raw_bos();
                 g2.retry_pending_bo_frees();
                 g2.drain_retired_fence_bo_frees(false);
-                match g2.backend.allocate_or_import(&req) {
+                match g2.backend.allocate_or_import_with_surface(&req, surf_opt) {
                     Ok(desc) => (g2, desc),
                     Err(e2) => {
                         if let Some(tok) = g2.backend.take_last_failed_rollback_token() {
@@ -2210,6 +2219,7 @@ pub extern "C" fn nm_v2_resource_alloc(
             height,
             stride_bytes,
             host_import_addr,
+            0,
             3,
             core::ptr::null_mut(),
             out_res,
@@ -2245,6 +2255,7 @@ pub extern "C" fn nm_v2_resource_alloc_with_layout(
             height,
             stride_bytes,
             host_import_addr,
+            0,
             3,
             core::ptr::null_mut(),
             out_res,
@@ -2284,6 +2295,47 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
             height,
             stride_bytes,
             host_import_addr,
+            0,
+            gpu_access_mask,
+            out_gpu_access_mask,
+            out_res,
+        )
+    })
+}
+
+/// v0.16.0+ `gpu_abi.h` IOSurface-aware variant of `nm_v2_resource_alloc_ex`: passes
+/// `iosurface_id` so the kernel imports via `GpuBoSurface` (`GpuSurfaceCache`) and tracks
+/// cross-process & DPU synchronization via `GpuSurfaceUse`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_iosurface_ex(
+    dev: *mut NmV2Device,
+    kind: u16,
+    size_bytes: u64,
+    align_bytes: u32,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    host_import_addr: u64,
+    iosurface_id: u32,
+    gpu_access_mask: u32,
+    out_gpu_access_mask: *mut u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        resource_alloc_impl(
+            dev,
+            kind,
+            size_bytes,
+            align_bytes,
+            pixel_format,
+            layout,
+            width,
+            height,
+            stride_bytes,
+            host_import_addr,
+            iosurface_id,
             gpu_access_mask,
             out_gpu_access_mask,
             out_res,
@@ -9374,6 +9426,73 @@ pub extern "C" fn nm_v2_wait_fence(
                 let trace = r3_start();
                 let mut hw_already_retired = false;
                 let mut hw_retired_u64 = fence_value;
+                if let Some((page_ptr, queue_handle, value_slot, fault_slot)) = d.gpu_v16_wait {
+                    if !backend_xnu_adreno::gpu_abi_v16::page_is_lost(page_ptr) {
+                        let done =
+                            backend_xnu_adreno::gpu_abi_v16::page_slot_load(page_ptr, value_slot);
+                        if done >= fence_value {
+                            hw_already_retired = true;
+                            hw_retired_u64 = done;
+                        } else if timeout_ns == 0 {
+                            return NM_V2_ERR_TIMEOUT;
+                        }
+                    }
+                    if !hw_already_retired {
+                        match backend_xnu_adreno::transport::iokit::wait_v16_raw(
+                            connect,
+                            queue_handle,
+                            fence_value,
+                            timeout_ns,
+                        ) {
+                            Ok(()) => {
+                                let done = backend_xnu_adreno::gpu_abi_v16::page_slot_load(
+                                    page_ptr,
+                                    value_slot,
+                                );
+                                hw_retired_u64 = done.max(fence_value);
+                            }
+                            Err(backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. })
+                                if status == K_IORETURN_TIMEOUT =>
+                            {
+                                return NM_V2_ERR_TIMEOUT;
+                            }
+                            Err(_) => {
+                                if let Ok(mut g) = d.inner.lock() {
+                                    let _ = g.backend.poll_status();
+                                    d.retired_fence.store(0, Ordering::Release);
+                                }
+                                return NM_V2_ERR_FAULT;
+                            }
+                        }
+                    }
+                    let fault_seen =
+                        backend_xnu_adreno::gpu_abi_v16::page_slot_load(page_ptr, fault_slot);
+                    let lost = backend_xnu_adreno::gpu_abi_v16::page_is_lost(page_ptr);
+                    let Ok(mut g) = d.inner.lock() else {
+                        return NM_V2_ERR_FAULT;
+                    };
+                    let poll_err = g.backend.poll_status().is_err() || lost || fault_seen >= fence_value;
+                    let as_gen = g.backend.address_space_generation();
+                    let retire_to = hw_retired_u64.min(g.last_submitted_fence).max(fence_value);
+                    let fence = NmFenceToken::new(
+                        BackendKind::XnuAdreno as u32,
+                        d.queue_id,
+                        as_gen,
+                        retire_to,
+                    );
+                    g.retire_completed_fences_up_to(retire_to, fence);
+                    g.last_completed_fence = g.last_completed_fence.max(retire_to);
+                    if poll_err {
+                        g.sync_registry_generation();
+                        d.retired_fence.store(0, Ordering::Release);
+                        return NM_V2_ERR_FAULT;
+                    }
+                    d.retired_fence
+                        .store(g.last_completed_fence, Ordering::Release);
+                    g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
+                    g.telemetry.last_complete_ns = g.start_time.elapsed().as_nanos() as u64;
+                    return NM_V2_OK;
+                }
                 if fence_value <= u32::MAX as u64 {
                     if let Some(sp_ptr) = d.status_page_ptr {
                         if let Some((flags, submitted, global_retired, max_ring_retired)) =
@@ -9858,13 +9977,13 @@ mod tests {
             info.chip_id = chip;
             mock.device_info_override = Some(info);
             let backend = XnuAdrenoBackend::new(mock, 1);
-            if !cfg!(feature = "a830-direct") && !native_metal_schema::is_supported_adreno_chip(chip) {
+            if !cfg!(any(feature = "a830-direct", feature = "gpu-abi-v16")) && !native_metal_schema::is_supported_adreno_chip(chip) {
                 assert!(matches!(backend, Err(backend_xnu_adreno::XnuAdrenoError::UnsupportedChip(id)) if id == chip));
                 continue;
             }
             let dev = device_create_with_backend(backend.unwrap());
             let layouts = nm_v2_device_a830_color_layouts(dev);
-            let enabled = |key| std::env::var_os(key).map_or(cfg!(feature = "a830-direct"), |v| v == "1");
+            let enabled = |key| std::env::var_os(key).map_or(cfg!(any(feature = "a830-direct", feature = "gpu-abi-v16")), |v| v == "1");
             let ubwc = enabled("NM_A830_UBWC_COLOR")
                 && !std::env::var("NATIVE_METAL_DISABLE_UBWC").is_ok_and(|s| s.starts_with('1'));
             assert_eq!(layouts, u32::from(ubwc) | (u32::from(enabled("NM_A830_TILED_COLOR")) << 1));
