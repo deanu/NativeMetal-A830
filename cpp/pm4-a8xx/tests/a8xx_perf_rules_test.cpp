@@ -1015,8 +1015,9 @@ void test_gmem_scissor_clip(bool clip_on) {
 // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
 // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
 // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
-std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor, bool eight_draws = false) {
-    const uint32_t w = eight_draws ? 3392u : 256u, h = eight_draws ? 2400u : 256u;
+std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor, bool eight_draws = false,
+                                    uint32_t ubwc_flags = 0, bool raster_order = false) {
+    const uint32_t w = (eight_draws || ubwc_flags) ? 3392u : 256u, h = (eight_draws || ubwc_flags) ? 2400u : 256u;
     Pipe plain = blend_pipe();
     Pipe reader = blend_pipe();
     if (fetch) reader.pl.fs_flags |= (1u << 8);
@@ -1048,6 +1049,16 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     rp.colors[0].layout = NM_LAYOUT_LINEAR;
     rp.colors[0].load_action = eight_draws ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_LOAD;
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    if (ubwc_flags) {
+        NmA740Ubwc4Layout u{};
+        CHECK(nm_a740_compute_ubwc4_layout(w, h, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "scanout layout");
+        if (ubwc_flags & NM_VIS_EXTERNAL_SHARED) ress[0].token.kind = NM_RES_EXTERNAL_IOSURFACE;
+        ress[0].visibility.capability_flags = ubwc_flags;
+        rp.colors[0].layout = ress[0].layout = NM_LAYOUT_UBWC_4;
+        rp.colors[0].stride_bytes = ress[0].stride_bytes = u.pixel_pitch;
+        rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes = u.total_bo_bytes;
+        rp.colors[0].array_pitch_bytes = u.pixel_layer_size;
+    }
     const uint32_t rp_off = push(&rp, sizeof(rp));
     auto push_pipe = [&](const Pipe &p, uint32_t *bytes) -> uint32_t {
         const uint32_t off = push(&p.pl, sizeof(p.pl));
@@ -1088,6 +1099,7 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         c.payload_bytes = sizeof(rp);
         c.inline_args[0] = 1;
         c.inline_args[1] = 1;
+        if (raster_order) c.inline_args[2] = NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK;
         cmds.push_back(c);
         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
     }
@@ -1239,6 +1251,50 @@ bool is_fbf_drain_at(const std::vector<Op> &ops, size_t i) {
 bool is_draw_op(uint32_t opcode) {
     return opcode == CP_DRAW_INDX_OFFSET || opcode == CP_DRAW_INDIRECT || opcode == CP_DRAW_INDX_INDIRECT ||
            opcode == CP_DRAW_INDIRECT_MULTI || opcode == CP_DRAW_AUTO;
+}
+
+void test_a830_scanout_fetch() {
+    constexpr uint32_t scanout = NM_VIS_EXTERNAL_SHARED | NM_VIS_SCANOUT_COMPATIBLE | NM_VIS_UBWC_APPROVED_BY_BACKEND;
+    for (uint32_t chip : {NM_ADRENO830_CHIP_ID, NM_ADRENO830_CHIP_ID_KGSL}) {
+        for (bool raster : {false, true}) {
+            for (uint32_t flags : {scanout, scanout & ~NM_VIS_SCANOUT_COMPATIBLE, uint32_t(NM_VIS_UBWC_APPROVED_BY_BACKEND)}) {
+                for (bool heavy : {false, true}) {
+                    const auto batch = make_fbf_batch(NM_RENDER_MODE_GMEM, true, false, heavy, flags, raster);
+                    auto cfg = live_cfg(chip);
+                    NmPm4SegmentedResult r{};
+                    nm_pm4_a8xx_reset_pass_emit_stats();
+                    const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
+                    CHECK(rc == NM_EMIT_OK, "scanout emit %d %s", rc, nm_pm4_a8xx_last_error_detail());
+                    NmPm4PassEmitStats ps{};
+                    nm_pm4_a8xx_get_pass_emit_stats(&ps);
+                    const bool sys = flags == scanout && !heavy;
+                    CHECK(ps.sysmem_emitted == sys && ps.gmem_emitted == !sys,
+                          "scanout mode chip=%x flags=%x raster=%d heavy=%d", chip, flags, raster, heavy);
+                    if (sys && rc == NM_EMIT_OK) {
+                        const auto ops = decode_pkt7(std::vector<uint32_t>(r.words, r.words + r.word_count));
+                        unsigned drains = 0;
+                        for (size_t i = 0; i < ops.size(); ++i) drains += is_fbf_drain_at(ops, i);
+                        CHECK(drains == 2, "two reading draws need two drains, got %u", drains);
+                        NmA740Ubwc4Layout u{};
+                        nm_a740_compute_ubwc4_layout(3392, 2400, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u);
+                        bool found = false;
+                        for (uint32_t i = 0; i < r.ib2_patch_count; ++i) {
+                            const auto &p = r.ib2_patches[i];
+                            if (p.ib2_word_count != 16 || uint64_t(p.ib2_word_offset) + 16 > r.ib2_word_count) continue;
+                            const auto *tex = r.ib2_words + p.ib2_word_offset;
+                            const uint64_t pixels = tex[0] | (uint64_t(tex[1] & A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) << 32);
+                            const uint64_t meta = (tex[4] & A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK) |
+                                                  (uint64_t(tex[5] & A8XX_TEX_MEMOBJ_5_FLAG_HI__MASK) << 32);
+                            found |= pixels == kColorVa + u.pixel_offset && meta == kColorVa &&
+                                     (tex[4] & A8XX_TEX_MEMOBJ_4_FLAG) && (tex[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) == TILE6_3;
+                        }
+                        CHECK(found, "missing UBWC feedback descriptor");
+                    }
+                    nm_pm4_a8xx_release_borrowed();
+                }
+            }
+        }
+    }
 }
 
 // iceland FBF (0038). want_mode: the drain mode this run's environment asks for (0 off, 1 reading draws, 2 every draw
@@ -1410,6 +1466,7 @@ void test_sysmem_first(uint32_t sf_mode) {
 int main(int argc, char **argv) {
     if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
         test_a830_fbf_table();
+        test_a830_scanout_fetch();
         return g_fail != 0;
     }
     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
