@@ -227,31 +227,103 @@ pub mod iokit {
     }
 
     /// Lock-free `GpuMethodWait` on a v0.16.0+ (`0x4133`) IOKit connection.
-    pub fn wait_v16_raw(
+    /// Lock-free `GpuMethodWait` for any `GpuPoint` (Queue or Event) on v0.16.0+ (`0x4133`):
+    /// spins up to ~20 us (`WAIT_SPIN_TICKS`) on `GpuPage::slots[value_slot]` before calling
+    /// `GpuMethodWait`, and retries if a POSIX signal interrupts the wait before `deadline`.
+    pub fn wait_v16_point_raw(
         connect: IoConnect,
-        queue_handle: u64,
+        page_ptr: usize,
+        point_handle: u64,
+        value_slot: u32,
         value: u64,
         timeout_ns: u64,
     ) -> Result<(), XnuAdrenoError> {
+        const K_IORETURN_TIMEOUT: i32 = 0xe000_02d6u32 as i32;
+        if page_ptr != 0 {
+            if crate::gpu_abi_v16::page_slot_load(page_ptr, value_slot) >= value {
+                return Ok(());
+            }
+            if crate::gpu_abi_v16::page_is_lost(page_ptr) {
+                return Err(XnuAdrenoError::IoKitError {
+                    method: crate::gpu_abi_v16::method::WAIT,
+                    status: 0xe000_02eb_u32 as i32, // kIOReturnAborted
+                });
+            }
+        }
+        let deadline = crate::gpu_abi_v16::deadline_from_timeout_ns(timeout_ns);
+        if page_ptr != 0 && timeout_ns > 0 {
+            let spin_until = deadline.min(
+                crate::gpu_abi_v16::mach_now_ticks()
+                    .saturating_add(crate::gpu_abi_v16::WAIT_SPIN_TICKS),
+            );
+            loop {
+                if crate::gpu_abi_v16::page_slot_load(page_ptr, value_slot) >= value {
+                    return Ok(());
+                }
+                if crate::gpu_abi_v16::page_is_lost(page_ptr) {
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: crate::gpu_abi_v16::method::WAIT,
+                        status: 0xe000_02eb_u32 as i32,
+                    });
+                }
+                if crate::gpu_abi_v16::mach_now_ticks() >= spin_until {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
         let wait = crate::gpu_abi_v16::GpuWait {
-            deadline: crate::gpu_abi_v16::deadline_from_timeout_ns(timeout_ns),
+            deadline,
             count: 1,
             flags: 0,
         };
         let pt = crate::gpu_abi_v16::GpuPoint {
-            handle: queue_handle,
+            handle: point_handle,
             value,
         };
         let mut wire = [0u8; 32];
         wire[0..16].copy_from_slice(as_bytes(&wait));
         wire[16..32].copy_from_slice(as_bytes(&pt));
-        direct_call_v16(
-            connect,
-            crate::gpu_abi_v16::method::WAIT,
-            &wire,
-            &mut [],
-        )
-        .map(|_| ())
+        loop {
+            match direct_call_v16(
+                connect,
+                crate::gpu_abi_v16::method::WAIT,
+                &wire,
+                &mut [],
+            ) {
+                Ok(_) => return Ok(()),
+                Err(XnuAdrenoError::IoKitError { status, .. })
+                    if status == K_IORETURN_TIMEOUT =>
+                {
+                    if page_ptr != 0
+                        && crate::gpu_abi_v16::page_slot_load(page_ptr, value_slot) >= value
+                    {
+                        return Ok(());
+                    }
+                    if crate::gpu_abi_v16::mach_now_ticks() < deadline {
+                        // Signal interrupted wait early; retry until true deadline.
+                        continue;
+                    }
+                    return Err(XnuAdrenoError::IoKitError {
+                        method: crate::gpu_abi_v16::method::WAIT,
+                        status,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Lock-free `GpuMethodWait` for a queue timeline value on v0.16.0+ (`0x4133`).
+    pub fn wait_v16_raw(
+        connect: IoConnect,
+        page_ptr: usize,
+        queue_handle: u64,
+        value_slot: u32,
+        value: u64,
+        timeout_ns: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        wait_v16_point_raw(connect, page_ptr, queue_handle, value_slot, value, timeout_ns)
     }
 
     enum TransportChannel {

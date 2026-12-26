@@ -338,6 +338,26 @@ pub const fn is_cp_thread_control_hdr(word0: u32) -> bool {
     (word0 & 0xF07F_0000) == 0x7017_0000
 }
 
+/// Lock-free spin window before entering `GpuMethodWait` (~20 us at 24 MHz = 480 ticks,
+/// matching TurnipMetal `queue.cc:79` so sub-20 us jobs avoid kernel interrupt wake-up cost).
+pub const WAIT_SPIN_TICKS: u64 = 480;
+
+/// Current `mach_absolute_time()` tick counter (24 MHz on Apple Silicon / erhai).
+#[cfg(target_os = "macos")]
+#[inline]
+pub fn mach_now_ticks() -> u64 {
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+    }
+    unsafe { mach_absolute_time() }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub fn mach_now_ticks() -> u64 {
+    0
+}
+
 /// Converts a relative timeout in nanoseconds to an absolute `mach_absolute_time()` deadline.
 #[cfg(target_os = "macos")]
 pub fn deadline_from_timeout_ns(timeout_ns: u64) -> u64 {
@@ -351,10 +371,9 @@ pub fn deadline_from_timeout_ns(timeout_ns: u64) -> u64 {
         denom: u32,
     }
     unsafe extern "C" {
-        fn mach_absolute_time() -> u64;
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     }
-    let now = unsafe { mach_absolute_time() };
+    let now = mach_now_ticks();
     if timeout_ns == 0 {
         return now;
     }
