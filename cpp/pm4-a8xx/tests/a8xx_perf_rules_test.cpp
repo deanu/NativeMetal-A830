@@ -279,6 +279,7 @@ struct Pass {
     uint32_t depth_fmt = NM_FMT_DEPTH32_FLOAT; // depth attachment format when depth is set
     bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
     bool msaa = false;
+    bool truncated_ds = false;
 };
 
 // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
@@ -390,6 +391,14 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
                  << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
             rp.stencil_clear_value = 0x5Au;
         }
+    }
+    if (k.truncated_ds) {
+        // Bound D32S8 with only the depth plane backed. The color clear still
+        // runs the GMEM prepass when the caller requested SYSMEM.
+        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp.depth_stencil.size_bytes = ress[1].gpu_addr.size_bytes = uint64_t(dl.pixel_pitch) * th;
     }
     NmRenderPassAttachmentDesc dst{};
     if (k.msaa) {
@@ -1538,6 +1547,12 @@ void test_a830_msaa() {
             }
             if (!pass.depth) address(0x88d8, mode == NM_RENDER_MODE_GMEM ? kResolveVa : kColorVa);
             if (mode == NM_RENDER_MODE_SYSMEM) address(0x8c18, kResolveVa);
+            if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                pass.truncated_ds = true;
+                words.clear();
+                auto bad = emit(NM_ADRENO830_CHIP_ID, true, make_batch(pass), &words);
+                CHECK(bad != NM_EMIT_OK, "truncated 4x D32S8 accepted mode=%u", mode);
+            }
         }
     }
 }
