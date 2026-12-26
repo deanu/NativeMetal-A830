@@ -1132,7 +1132,8 @@ static inline BOOL nm_v2_is_etc2_format(uint16_t fmt) {
 }
 
 static inline BOOL nm_v2_is_xr10_format(uint16_t fmt) {
-    return fmt == NM_FMT_BGR10_XR_UNORM || fmt == NM_FMT_BGR10_XR_SRGB;
+    return fmt == NM_FMT_BGR10_XR_UNORM || fmt == NM_FMT_BGR10_XR_SRGB ||
+           fmt == NM_FMT_BGRA10_XR_UNORM || fmt == NM_FMT_BGRA10_XR_SRGB;
 }
 
 // Creation gate for the Batch-1 feature formats: each needs its gen8 switch on; every other
@@ -2476,57 +2477,7 @@ struct NMV2DirectRootCpuScope {
 
 static char kNMV2PresentQueueKey = 0;
 
-struct NMV2XR10Planes {
-    size_t width, format, rgbOffset, alphaOffset, rgbPitch, alphaPitch;
-    bool fits(size_t size, size_t height) const {
-        if (!width || !height || rgbPitch < width * 4 || alphaPitch < width ||
-            rgbOffset > size || alphaOffset > size ||
-            width * 4 > size - rgbOffset || width > size - alphaOffset ||
-            height - 1 > (size - rgbOffset - width * 4) / rgbPitch ||
-            height - 1 > (size - alphaOffset - width) / alphaPitch) return false;
-        return rgbOffset + (height - 1) * rgbPitch + width * 4 <= alphaOffset ||
-               alphaOffset + (height - 1) * alphaPitch + width <= rgbOffset;
-    }
-    bool operator==(const NMV2XR10Planes &) const = default;
-};
-
-static void nm_v2_transfer_xr10(const NMV2XR10Planes &p, uint8_t *surface, uint8_t *shadow,
-                               size_t pitch, size_t height, bool write) {
-    for (size_t y = 0; y < height; ++y) {
-        uint8_t *rgb = surface + p.rgbOffset + y * p.rgbPitch;
-        uint8_t *alpha = surface + p.alphaOffset + y * p.alphaPitch;
-        _Float16 *rgba = (_Float16 *)(shadow + y * pitch);
-        for (size_t x = 0; x < p.width; ++x) {
-            uint32_t packed = 0;
-            if (!write) memcpy(&packed, rgb + 4 * x, 4);
-            for (unsigned c = 0; c < 3; ++c) {
-                if (write) {
-                    float v = rgba[4 * x + c];
-                    if (p.format == 551) {
-                        const float m = fabsf(v);
-                        v = copysignf(m <= 0.0031308f ? m * 12.92f :
-                                      1.055f * powf(m, 1.f / 2.4f) - 0.055f, v);
-                    }
-                    packed |= (uint32_t)roundf(fminf(1023.f, fmaxf(0.f, v * 510.f + 384.f))) << (10 * c);
-                } else {
-                    float v = ((float)((packed >> (10 * c)) & 1023u) - 384.f) / 510.f;
-                    if (p.format == 551) {
-                        const float m = fabsf(v);
-                        v = copysignf(m <= 0.04045f ? m / 12.92f :
-                                      powf((m + 0.055f) / 1.055f, 2.4f), v);
-                    }
-                    rgba[4 * x + c] = (_Float16)v;
-                }
-            }
-            if (write) {
-                memcpy(rgb + 4 * x, &packed, 4);
-                alpha[x] = (uint8_t)roundf(fminf(1.f, fmaxf(0.f, (float)rgba[4 * x + 3])) * 255.f);
-            } else {
-                rgba[4 * x + 3] = (_Float16)(alpha[x] / 255.f);
-            }
-        }
-    }
-}
+#include "XR10.h"
 
 @interface NMV2IoSurfaceShadowRoot : NSObject {
 @public
@@ -10149,6 +10100,18 @@ struct NMV2ArgBufTable {
 @property(copy, nullable) NSString *label;
 @end
 
+struct NMV2XRMasks {
+    uint64_t packed = 0, words = 0, srgb = 0;
+    void add(uint16_t format, unsigned index) {
+        const auto bit = 1ULL << index;
+        if (!nm_v2_is_xr10_format(format)) return;
+        if (format == NM_FMT_BGRA10_XR_UNORM || format == NM_FMT_BGRA10_XR_SRGB) words |= bit;
+        else packed |= bit;
+        if (format == NM_FMT_BGRA10_XR_SRGB || format == NM_FMT_BGR10_XR_SRGB) srgb |= bit;
+    }
+    bool operator==(const NMV2XRMasks &) const = default;
+};
+
 @interface NMV2ComputePipelineState : NMV2Object <MTLComputePipelineState> {
 @public
     __weak id<MTLDevice> _device;
@@ -10218,7 +10181,7 @@ struct NMV2ArgBufTable {
 @property(readonly, nullable) NSString *label;
 - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
 - (NMV2ComputePipelineState *)_specializedVariantWithCubicMask:(uint32_t)cubicMask
-                                                     bgr10Mask:(uint64_t)bgr10Mask
+                                                     xrMasks:(const NMV2XRMasks &)xr
                                                requiredThreads:(uint32_t)reqThreads;
 @end
 
@@ -10227,6 +10190,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
 
 @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
 @public
+    MTLRenderPipelineDescriptor *_xrDescriptor;
+    NMV2XRMasks _xrInputs;
     __weak id<MTLDevice> _device;
     NMV2BackendBox *_backendBox;
     NMV2Function *_vertexFunction;
@@ -11272,6 +11237,7 @@ struct NMV2SingleSampleResolveCopy {
 @public
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
+    NMV2RenderPipelineState *_requestedPipeline;
     NMV2DepthStencilState *_depthStencil;
     // All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` avoids 476 ARC store/release
@@ -11437,6 +11403,8 @@ struct NmV2AirSpecOpts {
 #if NM_V2_HAS_AIR_COMPILER
     const NmAirStageInput *stageInput = nullptr;
 #endif
+    uint64_t bgra10XrTextureMask = 0, xrSrgbTextureMask = 0;
+    uint32_t bgra10XrRenderMask = 0, xrSrgbRenderMask = 0;
     uint64_t bgr10XrTextureMask = 0ULL;
     uint32_t bgr10XrRenderMask = 0u;
     uint32_t csRequiredThreads = 0u;
@@ -11456,6 +11424,7 @@ struct NmV2AirSpecOpts {
                                                            specOpts:(const NmV2AirSpecOpts *)specOpts
                                                               error:(NSError **)error;
 - (id<MTLRenderPipelineState>)_newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                            xrInputs:(NMV2XRMasks)inputs
                                                             options:(MTLPipelineOption)options
                                                      storeToArchive:(NMV2BinaryArchive *)storeToArchive
                                                               error:(NSError **)error;
@@ -17262,7 +17231,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            extraAirFlags == 0u &&
+            extraAirFlags == 0u && !specOpts &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
         }
@@ -17351,6 +17320,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (specOpts) {
             req.cubic_sampler_mask = specOpts->cubicSamplerMask;
             req.stage_input = specOpts->stageInput;
+            req.bgra10_xr_texture_mask = specOpts->bgra10XrTextureMask;
+            req.xr_srgb_texture_mask = specOpts->xrSrgbTextureMask;
+            req.bgra10_xr_render_mask = specOpts->bgra10XrRenderMask;
+            req.xr_srgb_render_mask = specOpts->xrSrgbRenderMask;
             req.bgr10_xr_texture_mask = specOpts->bgr10XrTextureMask;
             req.bgr10_xr_render_mask = specOpts->bgr10XrRenderMask;
             req.cs_required_threads = specOpts->csRequiredThreads;
@@ -17979,6 +17952,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
     }
     id<MTLRenderPipelineState> pso =
         [(NMV2DeviceMethods *)dev _newRenderPipelineStateWithDescriptor:descriptor
+                                                                xrInputs:NMV2XRMasks{}
                                                                 options:MTLPipelineOptionNone
                                                          storeToArchive:self
                                                                   error:error];
@@ -20001,10 +19975,11 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     return self;
 }
 - (NMV2ComputePipelineState *)_specializedVariantWithCubicMask:(uint32_t)cubicMask
-                                                     bgr10Mask:(uint64_t)bgr10Mask
+                                                     xrMasks:(const NMV2XRMasks &)xr
                                                requiredThreads:(uint32_t)reqThreads {
     if (!_hasAirCompiled || !_function) return nil;
-    NSString *key = [NSString stringWithFormat:@"c%x:b%llx:t%u", cubicMask, (unsigned long long)bgr10Mask, reqThreads];
+    NSString *key = [NSString stringWithFormat:@"c%x:b%llx:w%llx:s%llx:t%u", cubicMask,
+        (unsigned long long)xr.packed, (unsigned long long)xr.words, (unsigned long long)xr.srgb, reqThreads];
     NMV2_LOCK(self) {
         id cached = _variantSpecCache[key];
         if (cached) {
@@ -20020,7 +19995,9 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
     if (!dev) return nil;
     NmV2AirSpecOpts opts{};
     opts.cubicSamplerMask = cubicMask;
-    opts.bgr10XrTextureMask = bgr10Mask;
+    opts.bgr10XrTextureMask = xr.packed;
+    opts.bgra10XrTextureMask = xr.words;
+    opts.xrSrgbTextureMask = xr.srgb;
     opts.csRequiredThreads = reqThreads ? reqThreads : _csRequiredThreads;
 #if NM_V2_HAS_AIR_COMPILER
     if (_hasStageIn) {
@@ -24499,15 +24476,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         if (cLoadAction == MTLLoadActionClear) {
             const MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
-            if (cFmt == NM_FMT_BGR10_XR_UNORM) {
-                // Apple XR10 fixed-point encoding (0.0 -> 384/1023, 1.0 -> 894/1023, range [-0.75294, 1.25098]).
-                auto encodeXr10 = [](double v) -> double {
-                    return v * (510.0 / 1023.0) + (384.0 / 1023.0);
-                };
-                dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.red));
-                dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.green));
-                dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, encodeXr10(cc.blue));
-                dst.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
+            if (nm_v2_is_xr10_format(cFmt)) {
+                const bool words = cFmt == NM_FMT_BGRA10_XR_UNORM || cFmt == NM_FMT_BGRA10_XR_SRGB;
+                const bool srgb = cFmt == NM_FMT_BGRA10_XR_SRGB || cFmt == NM_FMT_BGR10_XR_SRGB;
+                const double channels[] = {cc.red, cc.green, cc.blue, cc.alpha};
+                for (unsigned c = 0; c < 4; ++c) {
+                    const unsigned lane = words && c < 3 ? 2 - c : c;
+                    const auto code = nm_xr_encode(channels[c], srgb && c < 3);
+                    dst.clear_value[lane] = nm_v2_pack_clear_channel(cFmt,
+                        words ? (code << 6) / 65535.0 : c == 3 ? 1.0 : code / 1023.0);
+                }
             } else {
                 dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
                 dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
@@ -28347,15 +28325,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 cubicMask |= (1u << si);
             }
         }
-        uint64_t bgr10Mask = 0ULL;
+        NMV2XRMasks xr{};
         if (_csTexMaskLo != 0ULL) {
             uint64_t m = _csTexMaskLo;
             while (m) {
                 const uint32_t ti = (uint32_t)__builtin_ctzll(m);
                 m &= (m - 1ULL);
-                if (_boundTextures[ti] && _boundTextures[ti]->_nmPixelFormat == NM_FMT_BGR10_XR_UNORM) {
-                    bgr10Mask |= (1ULL << ti);
-                }
+                if (_boundTextures[ti]) xr.add(_boundTextures[ti]->_nmPixelFormat, ti);
             }
         }
         const NSUInteger baseMaxTpg = [origPipe maxTotalThreadsPerThreadgroup];
@@ -28364,15 +28340,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             origPipe->_hasBarrier && origPipe->_csRequiredThreads == 0u) {
             needReqThreads = 1024u;
         }
-        if (cubicMask != 0u || bgr10Mask != 0ULL || needReqThreads != 0u) {
+        if (cubicMask != 0u || xr.packed || xr.words || needReqThreads != 0u) {
             NMV2ComputePipelineState *varPipe =
                 [origPipe _specializedVariantWithCubicMask:cubicMask
-                                                 bgr10Mask:bgr10Mask
+                                                 xrMasks:xr
                                            requiredThreads:needReqThreads];
             if (!varPipe && needReqThreads == 1024u && tpgTotal < 1024ULL) {
                 varPipe = [origPipe _specializedVariantWithCubicMask:cubicMask
-                                                           bgr10Mask:bgr10Mask
+                                                           xrMasks:xr
                                                      requiredThreads:(uint32_t)tpgTotal];
+            }
+            if (!varPipe && (xr.packed || xr.words)) {
+                NMV2_LOCK(_cmdBuf) {
+                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"XR compute variant failed");
+                }
+                return;
             }
             if (varPipe != nil && varPipe != origPipe) {
                 swappedSpecPipe = YES;
@@ -30246,9 +30228,8 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"render pipeline lacks compiled VS/FS IR3 shader BOs"];
         return;
     }
-    if (_pipeline == pso) {
-        return;
-    }
+    _requestedPipeline = pso;
+    if (_pipeline == pso) return;
     const BOOL prevEffGl = (_passOpenGLModeEnabled || (_pipeline && _pipeline->_openGLModeEnabled));
     const BOOL newEffGl = (_passOpenGLModeEnabled || pso->_openGLModeEnabled);
     _pipeline = pso;
@@ -30911,6 +30892,42 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         return NO;
     }
 
+    if (_requestedPipeline && (_fsBindlessDirty || _pipelineStateDirty)) {
+        NMV2XRMasks inputs{};
+        for (uint64_t m = _fsTexMaskLo; m; m &= m - 1) {
+            const unsigned i = __builtin_ctzll(m);
+            if (auto tex = _slots->fragmentTextures[i]) inputs.add(tex->_nmPixelFormat, i);
+        }
+        auto base = _requestedPipeline;
+        auto desc = base->_xrDescriptor;
+        unsigned linear = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            auto tex = _colorAttachments[i];
+            if (tex && tex->_nmPixelFormat == NM_FMT_RGBA16_FLOAT &&
+                nm_v2_is_xr10_format(nm_v2_map_mtl_pixel_format(desc.colorAttachments[i].pixelFormat)))
+                linear |= 1u << i;
+        }
+        NMV2RenderPipelineState *selected = base;
+        if (linear || !(inputs == base->_xrInputs)) {
+            if (linear) {
+                desc = [desc copy];
+                for (unsigned i = 0; i < 8; ++i)
+                    if (linear & (1u << i)) desc.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
+            }
+            NSError *err = nil;
+            selected = (NMV2RenderPipelineState *)[(NMV2DeviceMethods *)base->_device
+                _newRenderPipelineStateWithDescriptor:desc xrInputs:inputs options:MTLPipelineOptionNone
+                storeToArchive:nil error:&err];
+            if (!selected) {
+                [self _recordError:NM_V2_ERR_UNSUPPORTED message:err.localizedDescription ?: @"XR variant failed"];
+                return NO;
+            }
+        }
+        if (_pipeline != selected) {
+            [self setRenderPipelineState:selected];
+            _requestedPipeline = base;
+        }
+    }
     NmV2DrawBundle bnd;
     bnd.flags = 0u;
     NmV2RenderPipelineDesc pipeDesc;
@@ -35530,13 +35547,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         rows > (uint64_t)UINT32_MAX / (uint64_t)bpr) {
         return nil;
     }
-    return [@{
+    NSMutableDictionary *properties = [@{
         (id)kIOSurfaceWidth: @(desc.width),
         (id)kIOSurfaceHeight: @(desc.height),
         (id)kIOSurfaceBytesPerElement: @(bpp),
         (id)kIOSurfaceBytesPerRow: @(bpr),
         (id)kIOSurfaceAllocSize: @((uint64_t)bpr * rows),
     } mutableCopy];
+    if (nm_v2_is_xr10_format(fmt))
+        properties[(id)kIOSurfacePixelFormat] = @(bpp == 8 ? 'w40a' : 'w30r');
+    return properties;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
@@ -35560,11 +35580,16 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 
 
     const NSUInteger rawFormat = desc.pixelFormat;
-    if (rawFormat == 550u || rawFormat == 551u) {
-        if (plane != 0 || planeCount != 2 || desc.textureType != MTLTextureType2D ||
+    if ((rawFormat == 550 || rawFormat == 551) ||
+        ((rawFormat == 552 || rawFormat == 553) && IOSurfaceGetPixelFormat(iosurface) == 'w40a') ||
+        ((rawFormat == 554 || rawFormat == 555) && IOSurfaceGetPixelFormat(iosurface) == 'w30r')) {
+        const bool split = rawFormat < 552;
+        const OSType code = split ? 'b3a8' : rawFormat <= 553 ? 'w40a' : 'w30r';
+        if (plane != 0 || (split ? planeCount != 2 : planeCount > 1) ||
+            desc.textureType != MTLTextureType2D || desc.sampleCount > 1 ||
             desc.mipmapLevelCount > 1 || desc.arrayLength > 1 ||
             desc.width > 4096 || desc.height > 4096 ||
-            IOSurfaceGetPixelFormat(iosurface) != 0x62336138u ||
+            IOSurfaceGetPixelFormat(iosurface) != code ||
             IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr10a8_descriptor", desc, 0, -1);
             return nil;
@@ -35572,16 +35597,22 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         const uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(iosurface);
         const size_t alloc = IOSurfaceGetAllocSize(iosurface);
         const size_t width = desc.width, height = desc.height;
-        const uintptr_t rgb = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, 0);
-        const uintptr_t alpha = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, 1);
-        NMV2XR10Planes planes{width, rawFormat, rgb >= base ? rgb - base : SIZE_MAX,
-            alpha >= base ? alpha - base : SIZE_MAX, IOSurfaceGetBytesPerRowOfPlane(iosurface, 0),
-            IOSurfaceGetBytesPerRowOfPlane(iosurface, 1)};
-        if (!planes.rgbPitch || !planes.alphaPitch) {
-            planes.rgbPitch = (width * 4 + 63) & ~(size_t)63;
-            planes.alphaPitch = (width + 63) & ~(size_t)63;
-            planes.rgbOffset = 0;
-            planes.alphaOffset = planes.rgbPitch * height;
+        NMV2XR10Planes planes{width, rawFormat, 0, 0, IOSurfaceGetBytesPerRow(iosurface), 0};
+        if (split || planeCount) {
+            const uintptr_t rgb = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, 0);
+            planes.rgbOffset = rgb >= base ? rgb - base : SIZE_MAX;
+            planes.rgbPitch = IOSurfaceGetBytesPerRowOfPlane(iosurface, 0);
+        }
+        if (split) {
+            const uintptr_t alpha = (uintptr_t)IOSurfaceGetBaseAddressOfPlane(iosurface, 1);
+            planes.alphaOffset = alpha >= base ? alpha - base : SIZE_MAX;
+            planes.alphaPitch = IOSurfaceGetBytesPerRowOfPlane(iosurface, 1);
+            if (!planes.rgbPitch || !planes.alphaPitch) {
+                planes.rgbPitch = (width * 4 + 63) & ~(size_t)63;
+                planes.alphaPitch = (width + 63) & ~(size_t)63;
+                planes.rgbOffset = 0;
+                planes.alphaOffset = planes.rgbPitch * height;
+            }
         }
         const bool valid = base && IOSurfaceGetWidth(iosurface) == width &&
             IOSurfaceGetHeight(iosurface) == height && planes.fits(alloc, height);
@@ -35591,7 +35622,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             return nil;
         }
         const size_t first = std::min(planes.rgbOffset, planes.alphaOffset);
-        const size_t end = std::max(planes.rgbOffset + (height - 1) * planes.rgbPitch + width * 4,
+        const size_t end = !split ? alloc : std::max(planes.rgbOffset + (height - 1) * planes.rgbPitch + width * 4,
                                     planes.alphaOffset + (height - 1) * planes.alphaPitch + width);
         const uint32_t sid = IOSurfaceGetID(iosurface);
         const NMV2PhysRange range = nm_v2_make_phys_range(sid, sid ? 0 : (uintptr_t)iosurface,
@@ -35604,7 +35635,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "xr10a8_shadow", desc, 0, rc);
             return nil;
         }
-        const uint16_t fmt = nm_v2_map_mtl_pixel_format(rawFormat);
+        const uint16_t fmt = NM_FMT_RGBA16_FLOAT;
         NmV2ResourceInfo view{};
         rc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
             root->_res.token_kind, root->_res.token_flags, NM_RES_TEXTURE_2D, 0, root->_shadowViewBytes,
@@ -38761,7 +38792,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     const BOOL hasSpecOpts = (specOpts != nullptr) &&
         (specOpts->cubicSamplerMask != 0u ||
-         specOpts->bgr10XrTextureMask != 0ULL ||
+         specOpts->bgr10XrTextureMask || specOpts->bgra10XrTextureMask || specOpts->xrSrgbTextureMask ||
          specOpts->bgr10XrRenderMask != 0u ||
          specOpts->csRequiredThreads != 0u ||
          specOpts->stageInput != nullptr ||
@@ -38859,6 +38890,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (specOpts && specOpts->stageInput) ? (0x80000000u | specOpts->stageInput->region_buffer) : 0u,
         };
         CC_SHA256_Update(&ctx, specExtra, (CC_LONG)sizeof(specExtra));
+        const uint64_t xrExtra[] = {specOpts ? specOpts->bgra10XrTextureMask : 0,
+                                    specOpts ? specOpts->xrSrgbTextureMask : 0};
+        CC_SHA256_Update(&ctx, xrExtra, sizeof(xrExtra));
         CC_SHA256_Final(specHash, &ctx);
     }
     uint8_t cacheDigest[16]{};
@@ -39182,12 +39216,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error {
     return [self _newRenderPipelineStateWithDescriptor:descriptor
+                                               xrInputs:NMV2XRMasks{}
                                                options:MTLPipelineOptionNone
                                         storeToArchive:nil
                                                  error:error];
 }
 
 - (id<MTLRenderPipelineState>)_newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                            xrInputs:(NMV2XRMasks)inputs
                                                             options:(MTLPipelineOption)options
                                                      storeToArchive:(NMV2BinaryArchive *)storeToArchive
                                                               error:(NSError **)error {
@@ -39288,24 +39324,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             return nil;
         }
     }
+    NMV2XRMasks outputs{};
+    for (unsigned i = 0; i < 8; ++i)
+        outputs.add(nm_v2_map_mtl_pixel_format(descriptor.colorAttachments[i].pixelFormat), i);
+    NmV2AirSpecOpts fsSpecOpts = vsArchOpts;
+    fsSpecOpts.bgr10XrRenderMask = (uint32_t)outputs.packed;
+    fsSpecOpts.bgra10XrRenderMask = (uint32_t)outputs.words;
+    fsSpecOpts.xrSrgbRenderMask = (uint32_t)outputs.srgb;
+    fsSpecOpts.bgr10XrTextureMask = inputs.packed;
+    fsSpecOpts.bgra10XrTextureMask = inputs.words;
+    fsSpecOpts.xrSrgbTextureMask = inputs.srgb;
+    const bool specialized = outputs.packed || outputs.words || inputs.packed || inputs.words || hasRenderArchiveOpts;
     uint32_t fsCompileSamples = 1u;
     if (!synthesizedEmptyDepthFs) {
         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_device_chip_id(self));
-        uint32_t bgr10XrRenderMask = 0u;
-        for (NSUInteger ci = 0; ci < 8; ++ci) {
-            MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[ci];
-            if (ca && (uint64_t)ca.pixelFormat == 554ULL /* MTLPixelFormatBGR10_XR */) {
-                bgr10XrRenderMask |= (1u << (uint32_t)ci);
-            }
-        }
-        NmV2AirSpecOpts fsSpecOpts{};
-        fsSpecOpts.bgr10XrRenderMask = bgr10XrRenderMask;
-        fsSpecOpts.binaryArchives = descriptor.binaryArchives;
-        fsSpecOpts.failOnBinaryArchiveMiss = ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0);
-        fsSpecOpts.storeToArchive = storeToArchive;
-        const NmV2AirSpecOpts *fsSpecPtr = (bgr10XrRenderMask != 0u || hasRenderArchiveOpts) ? &fsSpecOpts : nullptr;
-        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u || bgr10XrRenderMask != 0u || hasRenderArchiveOpts);
+        const NmV2AirSpecOpts *fsSpecPtr = specialized ? &fsSpecOpts : nullptr;
+        const BOOL needSampleClone = pipelineSamples > 1 || specialized;
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             fsCompileSamples = pipelineSamples;
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
@@ -39346,7 +39381,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if ((trim & NM_AIR_TRIM_VS) != 0u && vsHasAirSource) {
             NMV2Function *safeVs = nm_v2_clone_function_for_compile(vsFn);
             if (!nm_v2_compile_air_function_ex(st, safeVs, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
-                                               error, 1u, nullptr, vsPreloaded, NM_AIR_FLAG_SAFE_CONSTLEN)) {
+                                               error, 1u, nullptr, vsPreloaded, NM_AIR_FLAG_SAFE_CONSTLEN, vsArchPtr)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (vs safe-constlen compile failed vs=%s err=%s)",
                                 vsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39355,20 +39390,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             vsFn = safeVs;
         }
         if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
-            uint32_t trimBgr10Mask = 0u;
-            for (NSUInteger ci = 0; ci < 8; ++ci) {
-                MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[ci];
-                if (ca && (uint64_t)ca.pixelFormat == 554ULL) {
-                    trimBgr10Mask |= (1u << (uint32_t)ci);
-                }
-            }
-            NmV2AirSpecOpts trimFsOpts{};
-            trimFsOpts.bgr10XrRenderMask = trimBgr10Mask;
             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
             if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
                                                error, fsCompileSamples, nullptr, fsPreloaded,
                                                NM_AIR_FLAG_SAFE_CONSTLEN,
-                                               (trimBgr10Mask != 0u) ? &trimFsOpts : nullptr)) {
+                                               specialized ? &fsSpecOpts : nullptr)) {
                 nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
                                 fsFn->_name.UTF8String ?: "",
                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39632,6 +39658,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         };
         CC_SHA256_Update(&ctx, extraWords, sizeof(extraWords));
         CC_SHA256_Update(&ctx, &mrtExt, sizeof(mrtExt));
+        CC_SHA256_Update(&ctx, &inputs, sizeof(inputs));
+        for (unsigned i = 0; i < 8; ++i) {
+            const NSUInteger fmt = descriptor.colorAttachments[i].pixelFormat;
+            CC_SHA256_Update(&ctx, &fmt, sizeof(fmt));
+        }
         // Stage B Run #9: include non-bytecode shader state (inline samplers, FS hardware prefetch,
         // immediate constant pools, VPC linkage/sysvals, and binding reflection masks) so two PSOs
         // with identical IR3 bytecode bytes but distinct prefetch/sampler/constant metadata NEVER collide!
@@ -40025,6 +40056,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     tpl.alpha_blend_op = alphaOp;
 
     NMV2RenderPipelineState *pso = [[NMV2RenderPipelineState alloc] init];
+    pso->_xrDescriptor = [descriptor copy];
+    pso->_xrInputs = inputs;
     pso->_device = (id<MTLDevice>)self;
     pso->_backendBox = st->_backendBox;
     pso->_vertexFunction = vsFn;
@@ -40207,6 +40240,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     if (reflection) *reflection = nil;
     id<MTLRenderPipelineState> pso = [self _newRenderPipelineStateWithDescriptor:descriptor
+                                                                         xrInputs:NMV2XRMasks{}
                                                                          options:options
                                                                   storeToArchive:nil
                                                                            error:error];
