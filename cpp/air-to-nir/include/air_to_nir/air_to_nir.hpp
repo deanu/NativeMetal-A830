@@ -54,6 +54,7 @@ struct LoweringOptions {
     const NmAirStageInput *stage_input = nullptr;
     uint64_t bgr10_xr_texture_mask = 0;
     uint32_t bgr10_xr_render_mask = 0;
+    uint32_t cs_required_threads = 0;
     bool single_sample = false;
     bool cs_mip_views = false;
     bool tier2_argbuf = false;

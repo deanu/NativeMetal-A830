@@ -5541,6 +5541,78 @@ static bool test_infinite_varyings(ir3_compiler *ir3, float w) {
 }
 
 #ifdef NM_AIR_HAS_MESA
+static bool test_cs_residency(ir3_compiler *ir3, bool wait, unsigned requested) {
+    ModBuilder m;
+    auto tv = m.t_void(), u = m.t_int(32), vec = m.t_vec(u, 4), ptr = m.t_ptr(vec, 1);
+    auto bar = m.add_func("air.wg.barrier", m.t_fn(tv, {u,u}), true);
+    auto f = m.add_func("pressure", m.t_fn(tv, {ptr,ptr,u}), false);
+    uint32_t constants[32];
+    for (unsigned i = 0; i < 32; ++i) constants[i] = m.add_const_int(u, i);
+    m.begin_func_body(f, 1);
+    auto args = m.mod.functions[f].arg_value_ids;
+    auto address = [&](unsigned buffer, unsigned i) {
+        AirInst add{};
+        add.kind = InstKind::BinOp;
+        add.type_id = u;
+        add.operands = {args[2], constants[i]};
+        AirInst gep{};
+        gep.kind = InstKind::Gep;
+        gep.type_id = ptr;
+        gep.aux_type_id = vec;
+        gep.operands = {args[buffer], m.emit(f, 0, add)};
+        return m.emit(f, 0, gep);
+    };
+    uint32_t values[32];
+    for (unsigned i = 0; i < 32; ++i) {
+        AirInst ld{};
+        ld.kind = InstKind::Load;
+        ld.type_id = vec;
+        ld.operands = {address(0,i)};
+        values[i] = m.emit(f, 0, ld);
+    }
+    if (wait) {
+        AirInst call{};
+        call.kind = InstKind::Call;
+        call.type_id = tv;
+        call.callee_val_id = m.mod.functions[bar].value_id;
+        call.operands = {constants[2],constants[1]};
+        m.emit(f, 0, call, false);
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        AirInst st{};
+        st.kind = InstKind::Store;
+        st.type_id = tv;
+        st.operands = {address(1,i), values[i]};
+        m.emit(f, 0, st, false);
+    }
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_name = "pressure";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    ep.inputs = {make_buf_arg(0,0,1),make_buf_arg(1,1,1),make_sys_arg(2,AirArgKind::ThreadPosInGrid)};
+    LoweringOptions opts{};
+    opts.cs_required_threads = requested;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    auto &ref = r.reflection;
+    unsigned limit = ref.cs_max_total_threads;
+    printf("pressure wait=%d requested=%u regs=%u waves=%u limit=%u private=%u %s\n",
+           wait, requested, ref.full_reg_footprint, ref.max_waves, limit, ref.pvtmem_size_bytes,
+           r.error_detail.c_str());
+    if (r.status || bool(ref.flags & NM_AIR_REFL_CS_HAS_BARRIER) != wait) return false;
+    if (wait && !requested) return limit >= 256 && limit < 1024 && limit == ref.max_waves * 64;
+    if (limit != 1024) return false;
+    if (requested) {
+        ep.max_total_threads_per_threadgroup = 96;
+        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts).status ==
+               NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    return true;
+}
+
 static bool test_stage_input(ir3_compiler *ir3, bool pair) {
     ModBuilder m;
     auto tv = m.t_void(), ty = pair ? m.t_vec(m.t_float(), 2) : m.t_int(32);
@@ -5609,6 +5681,9 @@ int main() {
     gen8_opts.push_ubo_with_preamble = false;
     auto *gen8 = ir3_compiler_create(nullptr, &gen8_id, gen8_info, &gen8_opts);
     if (!gen8) return 1;
+    if (!test_cs_residency(gen8, false, 0)) ++failures;
+    if (!test_cs_residency(gen8, true, 0)) ++failures;
+    if (!test_cs_residency(gen8, true, 1024)) ++failures;
     for (bool pair : {false,true}) if (!test_stage_input(gen8, pair)) ++failures;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;

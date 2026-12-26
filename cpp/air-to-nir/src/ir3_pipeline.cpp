@@ -908,6 +908,37 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.nir_text = nir_to_string(nir);
     }
 
+    // Variable workgroups otherwise force IR3 RA to reserve registers for
+    // 1024 threads even when the application never requested that occupancy.
+    // Keep the shared compiler immutable across concurrent pipeline builds.
+    const bool cs830 = simd32 && entry.stage == AirStage::Compute;
+    const unsigned air_limit = res.meta.max_total_threads_per_threadgroup;
+    unsigned ceiling = air_limit ? std::min(air_limit, 1024u) : 1024u;
+    using CompilerPtr = std::unique_ptr<ir3_compiler, decltype(&ir3_compiler_destroy)>;
+    CompilerPtr local(nullptr, ir3_compiler_destroy);
+    if (cs830) {
+        if (opts.cs_required_threads > ceiling) {
+            ralloc_free(nir);
+            res.status = NM_AIR_ERR_INVALID_ARGUMENT;
+            res.error_detail = "requested group size exceeds AIR or device limit";
+            return res;
+        }
+        if (opts.cs_required_threads) ceiling = opts.cs_required_threads;
+        const unsigned budget = opts.cs_required_threads ? ceiling : std::min(256u, ceiling);
+        if (nir->info.workgroup_size_variable && nir->info.uses_control_barrier &&
+            budget != compiler->max_variable_workgroup_size) {
+            local.reset(ir3_compiler_create(nullptr, compiler->dev_id, compiler->info, &compiler->options));
+            if (!local) {
+                ralloc_free(nir);
+                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "cannot allocate variable workgroup compiler";
+                return res;
+            }
+            local->max_variable_workgroup_size = budget;
+            compiler = local.get();
+        }
+    }
+
     struct ir3_shader_options sh_opts{};
     if (!compiler->info->props.supports_double_threadsize ||
         (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
@@ -1023,6 +1054,20 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    if (cs830 && v->has_barrier) {
+        // max_waves includes RA footprint and branch stack. Only a barrier
+        // needs all waves resident. Use physical lanes, never SIMD32 here.
+        const unsigned gran = compiler->info->wave_granularity;
+        const unsigned waves = v->info.max_waves / gran * gran;
+        ceiling = std::min(ceiling, waves * v->info.subgroup_size);
+        if (!ceiling || ceiling < opts.cs_required_threads) {
+            ir3_shader_destroy(shader);
+            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.error_detail = "insufficient resident waves for requested workgroup";
+            return res;
+        }
+    }
+
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
@@ -1047,7 +1092,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.pvtmem_size_bytes = v->pvtmem_size;
     refl.subgroup_size = simd32 ? 32u : v->info.subgroup_size;
     refl.max_waves = v->info.max_waves;
-    refl.cs_max_total_threads = res.meta.max_total_threads_per_threadgroup;
+    refl.cs_max_total_threads = cs830 ? ceiling : air_limit;
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];

@@ -237,6 +237,7 @@ typedef struct NmAirCompileRequest {
     const NmAirStageInput *stage_input;
     uint64_t bgr10_xr_texture_mask;
     uint32_t bgr10_xr_render_mask;
+    uint32_t cs_required_threads; /* A830 descriptor maximum, 0 = infer from IR3 */
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):
@@ -444,7 +445,7 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
-    uint32_t            cs_max_total_threads;        /* [[max_total_threads_per_threadgroup(N)]] (0 if unset) */
+    uint32_t            cs_max_total_threads;        /* Effective CS ceiling including A830 barrier residency */
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
