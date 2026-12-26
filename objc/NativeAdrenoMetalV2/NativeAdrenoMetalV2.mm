@@ -2773,6 +2773,9 @@ struct NMV2AirInFlightCompile {
     std::vector<NMV2InFlightDirectLease> _directLeasePool;        // R5: reusable lease buffers (cap 16, protected by _shadowCond)
     std::vector<NMV2CommittedDirectWrite> _committedDirectWrites; // #510 P1 #6: late shadow root visibility
     std::vector<NMV2CpuPrepHold> _activeCpuPrepHolds;             // #510 P1 #8: serializes whole-root prepare_cpu_read vs direct writes
+    id<MTLComputePipelineState> _tessQuadPso;
+    id<MTLComputePipelineState> _tessTriPso;
+    id<MTLBuffer> _tessDummyCpBuf;
     std::vector<NMV2PhysRange> _faultedDirectRanges;              // #510 P1 #12: quarantined until device teardown
     BOOL _shadowClosing;
     std::atomic<uint64_t> _diagDirectIoSurfaceImports;
@@ -10195,6 +10198,19 @@ struct NMV2ArgBufTable {
 @end
 
 #include "PipelineKey.h"
+#include "Tessellation.h"
+
+struct NMV2SavedPassBegin {
+    NmV2RenderPassDesc rp;
+    NmV2RenderAttachmentDesc resolveColors[8];
+    uint32_t resolveMask;
+    BOOL hasSepStencil;
+    NmV2RenderAttachmentDesc sepStencilAtt;
+    uint32_t renderArrayLen;
+    BOOL hasVisDesc;
+    NmV2VisibilityPassDesc visDesc;
+    BOOL valid;
+};
 #include "DescriptorPair.h"
 
 struct NMV2XRMasks {
@@ -10358,6 +10374,14 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
     BOOL _vsUsesArgbufSlots;
     BOOL _fsUsesArgbufSlots;
     BOOL _vsUsesBufferVaTable;
+    BOOL _isPostTessVertex;
+    uint8_t _tessPatchType;
+    uint8_t _tessControlPointCount;
+    BOOL _tessUsesCpTable;
+    MTLTessellationPartitionMode _tessPartitionMode;
+    MTLTessellationControlPointIndexType _tessCpIndexType;
+    MTLWinding _tessOutputWinding;
+    BOOL _tessFactorScaleEnabled;
     BOOL _fsUsesBufferVaTable;
     BOOL _fsUsesDescSet1;
     BOOL _hasBindingReflection;
@@ -11383,6 +11407,11 @@ struct NMV2SingleSampleResolveCopy {
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     uint32_t _vsBufMask;
     uint32_t _vsDirtyBufMask;
+    NMV2SavedPassBegin _savedPass;
+    __unsafe_unretained NMV2Buffer *_tessFactorBuffer;
+    NSUInteger _tessFactorOffset;
+    NSUInteger _tessFactorInstanceStride;
+    float _tessFactorScale;
     uint32_t _vsStrideMask;
     uint32_t _vsVftMask;
     uint32_t _fsBufMask;
@@ -25427,6 +25456,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
 
     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
     enc->_cmdBuf = self;
+    enc->_tessFactorScale = 1.0f;
+    enc->_savedPass.rp = rp;
+    for (int i = 0; i < 8; ++i) enc->_savedPass.resolveColors[i] = resolveColors[i];
+    enc->_savedPass.resolveMask = resolveMask;
+    enc->_savedPass.hasSepStencil = hasSepStencil;
+    if (hasSepStencil) enc->_savedPass.sepStencilAtt = sepStencilAtt;
+    enc->_savedPass.renderArrayLen = renderArrayLen;
+    enc->_savedPass.hasVisDesc = hasVisDesc;
+    if (hasVisDesc) enc->_savedPass.visDesc = visDesc;
+    enc->_savedPass.valid = YES;
     enc->_visibilityResultBuffer = visBuf;
     enc->_visibilityMode = MTLVisibilityResultModeDisabled;
     enc->_visibilityOffset = 0u;
@@ -33021,9 +33060,239 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer
                              offset:(NSUInteger)offset
                      instanceStride:(NSUInteger)instanceStride {
-    (void)buffer; (void)offset; (void)instanceStride;
+    if (_ended) return;
+    __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(buffer);
+    _tessFactorBuffer = b;
+    _tessFactorOffset = offset;
+    _tessFactorInstanceStride = instanceStride;
+    if (b) nm_v2_cb_retain_fast(_cmdBuf, b);
 }
-- (void)setTessellationFactorScale:(float)scale { (void)scale; }
+- (void)setTessellationFactorScale:(float)scale {
+    if (_ended) return;
+    _tessFactorScale = scale;
+}
+- (BOOL)_ensureTessellatorPipelines:(NMV2DeviceState *)st
+                            quadPso:(id<MTLComputePipelineState> *)outQuad
+                             triPso:(id<MTLComputePipelineState> *)outTri
+                           dummyBuf:(id<MTLBuffer> *)outDummy {
+    if (!st || !_cmdBuf || !_cmdBuf->_device) return NO;
+    id<MTLComputePipelineState> qp = nil, tp = nil;
+    id<MTLBuffer> db = nil;
+    NMV2_LOCK(st) {
+        qp = st->_tessQuadPso;
+        tp = st->_tessTriPso;
+        db = st->_tessDummyCpBuf;
+    }
+    if (!qp || !tp || !db) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [_cmdBuf->_device newLibraryWithSource:kNMV2TessellationMslSource options:nil error:&err];
+        if (!lib) {
+            [self _recordError:NM_V2_ERR_BACKEND message:[NSString stringWithFormat:@"tessellation MSL compile failed: %@", err.localizedDescription ?: @"unknown"]];
+            return NO;
+        }
+        id<MTLFunction> qf = [lib newFunctionWithName:@"nm_tess_quad_expand"];
+        id<MTLFunction> tf = [lib newFunctionWithName:@"nm_tess_tri_expand"];
+        qp = qf ? [_cmdBuf->_device newComputePipelineStateWithFunction:qf error:&err] : nil;
+        tp = tf ? [_cmdBuf->_device newComputePipelineStateWithFunction:tf error:&err] : nil;
+        db = [_cmdBuf->_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!qp || !tp || !db) {
+            [self _recordError:NM_V2_ERR_BACKEND message:[NSString stringWithFormat:@"tessellation PSO build failed: %@", err.localizedDescription ?: @"unknown"]];
+            return NO;
+        }
+        NMV2_LOCK(st) {
+            if (!st->_tessQuadPso) st->_tessQuadPso = qp;
+            if (!st->_tessTriPso) st->_tessTriPso = tp;
+            if (!st->_tessDummyCpBuf) st->_tessDummyCpBuf = db;
+            qp = st->_tessQuadPso;
+            tp = st->_tessTriPso;
+            db = st->_tessDummyCpBuf;
+        }
+    }
+    if (outQuad) *outQuad = qp;
+    if (outTri) *outTri = tp;
+    if (outDummy) *outDummy = db;
+    return YES;
+}
+- (void)_drawPatchesImpl:(NSUInteger)numberOfPatchControlPoints
+              patchStart:(NSUInteger)patchStart
+              patchCount:(NSUInteger)patchCount
+        patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
+  patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
+ controlPointIndexBuffer:(id<MTLBuffer>)controlPointIndexBuffer
+controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+           instanceCount:(NSUInteger)instanceCount
+            baseInstance:(NSUInteger)baseInstance {
+    if (_ended || !_cmdBuf || !_slots || patchCount == 0 || instanceCount == 0) return;
+    if (patchIndexBuffer != nil) {
+        (void)patchIndexBufferOffset;
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation patchIndexBuffer is unsupported"];
+        return;
+    }
+    if (!_pipeline || !_pipeline->_isPostTessVertex) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"drawPatches requires a post-tessellation render pipeline"];
+        return;
+    }
+    if (!_tessFactorBuffer) {
+        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"drawPatches requires setTessellationFactorBuffer:"];
+        return;
+    }
+    if (!_savedPass.valid) {
+        [self _recordError:NM_V2_ERR_BACKEND message:@"drawPatches missing saved render pass descriptor"];
+        return;
+    }
+    NMV2DeviceState *st = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+    id<MTLComputePipelineState> quadPso = nil, triPso = nil;
+    id<MTLBuffer> dummyCp = nil;
+    if (![self _ensureTessellatorPipelines:st quadPso:&quadPso triPso:&triPso dummyBuf:&dummyCp]) {
+        return;
+    }
+
+    const BOOL isQuad = (_pipeline->_tessPatchType == 2u);
+    const uint32_t numCP = (uint32_t)(numberOfPatchControlPoints ? numberOfPatchControlPoints : _pipeline->_tessControlPointCount);
+    const uint32_t maxVertsPerPatch = isQuad ? (65u * 65u) : 2300u;
+    const uint32_t maxIndicesPerPatch = isQuad ? (64u * 64u * 6u) : (4096u * 3u);
+    if (patchCount > 1024u) {
+        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"drawPatches exceeds 1024-patch software limit"];
+        return;
+    }
+    const uint32_t maxVerts = (uint32_t)patchCount * maxVertsPerPatch;
+    const uint32_t maxIndices = (uint32_t)patchCount * maxIndicesPerPatch;
+    const uint32_t cpEntries = std::max<uint32_t>(1u, (uint32_t)(patchStart + patchCount) * std::max<uint32_t>(1u, numCP));
+
+    id<MTLBuffer> domainVertsBuf = [_cmdBuf->_device newBufferWithLength:(NSUInteger)maxVerts * 16u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> indexBuf = [_cmdBuf->_device newBufferWithLength:(NSUInteger)maxIndices * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> cpTableBuf = [_cmdBuf->_device newBufferWithLength:(NSUInteger)cpEntries * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> countersBuf = [_cmdBuf->_device newBufferWithLength:64u options:MTLResourceStorageModeShared];
+    if (!domainVertsBuf || !indexBuf || !cpTableBuf || !countersBuf) {
+        [self _recordError:NM_V2_ERR_BACKEND message:@"tessellation scratch buffer allocation failed"];
+        return;
+    }
+    memset(countersBuf.contents, 0, 64u);
+    nm_v2_cb_retain_fast(_cmdBuf, domainVertsBuf);
+    nm_v2_cb_retain_fast(_cmdBuf, indexBuf);
+    nm_v2_cb_retain_fast(_cmdBuf, cpTableBuf);
+    nm_v2_cb_retain_fast(_cmdBuf, countersBuf);
+    if (controlPointIndexBuffer) nm_v2_cb_retain_fast(_cmdBuf, controlPointIndexBuffer);
+
+    // 1. Pause current render pass so GPU compute tessellator runs cleanly before drawing.
+    const int32_t endRc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
+    if (endRc != NM_V2_OK) {
+        [self _recordError:endRc message:@"tessellation pause end_render_pass failed"];
+        return;
+    }
+    _cmdBuf->_inRenderPass = NO;
+
+    // 2. Dispatch GPU compute tessellator (reads GPU factors directly, incl. StorageModePrivate).
+    uint32_t cpIdxType = 0u;
+    if (controlPointIndexBuffer != nil) {
+        cpIdxType = (_pipeline->_tessCpIndexType == MTLTessellationControlPointIndexTypeUInt32) ? 2u : 1u;
+    }
+    NMV2TessParams params{};
+    params.patchStart = (uint32_t)patchStart;
+    params.patchCount = (uint32_t)patchCount;
+    params.numControlPoints = numCP;
+    params.partitionMode = (uint32_t)_pipeline->_tessPartitionMode;
+    params.windingCCW = (_pipeline->_tessOutputWinding == MTLWindingCounterClockwise) ? 1u : 0u;
+    params.cpIndexType = cpIdxType;
+    params.factorScaleEnabled = _pipeline->_tessFactorScaleEnabled ? 1u : 0u;
+    params.factorScale = _tessFactorScale;
+    params.maxVerts = maxVerts;
+    params.maxIndices = maxIndices;
+    params.instanceCount = (uint32_t)instanceCount;
+    params.baseInstance = (uint32_t)baseInstance;
+
+    id<MTLComputeCommandEncoder> ce = [_cmdBuf computeCommandEncoder];
+    if (!ce) {
+        [self _recordError:NM_V2_ERR_BACKEND message:@"tessellation compute encoder creation failed"];
+        return;
+    }
+    [ce setComputePipelineState:(isQuad ? quadPso : triPso)];
+    [ce setBuffer:_tessFactorBuffer offset:_tessFactorOffset atIndex:0];
+    [ce setBuffer:domainVertsBuf offset:0 atIndex:1];
+    [ce setBuffer:indexBuf offset:0 atIndex:2];
+    [ce setBuffer:countersBuf offset:0 atIndex:3];
+    [ce setBuffer:cpTableBuf offset:0 atIndex:4];
+    [ce setBuffer:(controlPointIndexBuffer ? controlPointIndexBuffer : dummyCp)
+           offset:(controlPointIndexBuffer ? controlPointIndexBufferOffset : 0)
+          atIndex:5];
+    [ce setBuffer:(controlPointIndexBuffer ? controlPointIndexBuffer : dummyCp)
+           offset:(controlPointIndexBuffer ? controlPointIndexBufferOffset : 0)
+          atIndex:6];
+    [ce setBytes:&params length:sizeof(params) atIndex:7];
+    [ce dispatchThreads:MTLSizeMake(patchCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [ce endEncoding];
+
+    // 3. Re-open render pass with LOAD on all active attachments so cleared/prior pixels persist.
+    NmV2RenderPassDesc resumeRp = _savedPass.rp;
+    for (uint32_t i = 0; i < resumeRp.color_count && i < 8u; ++i) {
+        if (resumeRp.colors[i].token_id != 0) {
+            resumeRp.colors[i].load_action = NM_LOAD_ACTION_LOAD;
+        }
+    }
+    if (resumeRp.has_depth_stencil && resumeRp.depth_stencil.token_id != 0) {
+        resumeRp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+    }
+    NmV2RenderAttachmentDesc resumeSep = _savedPass.sepStencilAtt;
+    if (_savedPass.hasSepStencil && resumeSep.token_id != 0) {
+        resumeSep.load_action = NM_LOAD_ACTION_LOAD;
+    }
+    const int32_t begRc = (_savedPass.hasSepStencil || _savedPass.hasVisDesc)
+        ? nm_v2_batch_begin_render_pass_mrt_full(
+              _cmdBuf->_batch, &resumeRp,
+              _savedPass.resolveMask ? _savedPass.resolveColors : nullptr, _savedPass.resolveMask,
+              _savedPass.hasSepStencil ? &resumeSep : nullptr, _savedPass.renderArrayLen,
+              _savedPass.hasVisDesc ? &_savedPass.visDesc : nullptr)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _cmdBuf->_batch, &resumeRp,
+              _savedPass.resolveMask ? _savedPass.resolveColors : nullptr, _savedPass.resolveMask,
+              _savedPass.renderArrayLen);
+    if (begRc != NM_V2_OK) {
+        [self _recordError:begRc message:@"tessellation resume begin_render_pass failed"];
+        return;
+    }
+    _cmdBuf->_inRenderPass = YES;
+    _pipelineStateDirty = YES;
+    _viewportScissorDirty = YES;
+    _blendColorDirty = YES;
+    _depthBiasDirty = YES;
+    _depthStencilDirty = YES;
+    _vsBindlessDirty = YES;
+    _fsBindlessDirty = YES;
+    _hasEmittedVsBindless = NO;
+    _hasEmittedFsBindless = NO;
+    _tier2HeapsBound = NO;
+
+    // 4. Bind internal slots 29 (CP table) & 30 (domain verts), draw indirect indexed triangles, restore.
+    __unsafe_unretained NMV2Buffer *savedBuf29 = _slots->vertexBuffers[kNMV2TessCpTableSlot];
+    __unsafe_unretained NMV2TransientBO *savedTbo29 = _slots->vertexTransientBuffers[kNMV2TessCpTableSlot];
+    uint64_t savedOff29 = _slots->vertexOffsets[kNMV2TessCpTableSlot];
+    uint64_t savedSz29 = _slots->vertexSizes[kNMV2TessCpTableSlot];
+    __unsafe_unretained NMV2Buffer *savedBuf30 = _slots->vertexBuffers[kNMV2TessDomainVertSlot];
+    __unsafe_unretained NMV2TransientBO *savedTbo30 = _slots->vertexTransientBuffers[kNMV2TessDomainVertSlot];
+    uint64_t savedOff30 = _slots->vertexOffsets[kNMV2TessDomainVertSlot];
+    uint64_t savedSz30 = _slots->vertexSizes[kNMV2TessDomainVertSlot];
+    const uint32_t savedMask = _vsBufMask;
+
+    [self setVertexBuffer:cpTableBuf offset:0 atIndex:kNMV2TessCpTableSlot];
+    [self setVertexBuffer:domainVertsBuf offset:0 atIndex:kNMV2TessDomainVertSlot];
+    [self drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                      indexType:MTLIndexTypeUInt32
+                    indexBuffer:indexBuf
+              indexBufferOffset:0
+                 indirectBuffer:countersBuf
+           indirectBufferOffset:0];
+
+    _slots->vertexBuffers[kNMV2TessCpTableSlot] = savedBuf29;
+    _slots->vertexTransientBuffers[kNMV2TessCpTableSlot] = savedTbo29;
+    _slots->vertexOffsets[kNMV2TessCpTableSlot] = savedOff29;
+    _slots->vertexSizes[kNMV2TessCpTableSlot] = savedSz29;
+    _slots->vertexBuffers[kNMV2TessDomainVertSlot] = savedBuf30;
+    _slots->vertexTransientBuffers[kNMV2TessDomainVertSlot] = savedTbo30;
+    _slots->vertexOffsets[kNMV2TessDomainVertSlot] = savedOff30;
+    _slots->vertexSizes[kNMV2TessDomainVertSlot] = savedSz30;
+    _vsBufMask = savedMask;
+    _vsBindlessDirty = YES;
+}
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
             patchStart:(NSUInteger)patchStart
             patchCount:(NSUInteger)patchCount
@@ -33031,9 +33300,15 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
-    (void)patchIndexBufferOffset; (void)instanceCount; (void)baseInstance;
-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+    [self _drawPatchesImpl:numberOfPatchControlPoints
+                patchStart:patchStart
+                patchCount:patchCount
+          patchIndexBuffer:patchIndexBuffer
+    patchIndexBufferOffset:patchIndexBufferOffset
+   controlPointIndexBuffer:nil
+controlPointIndexBufferOffset:0
+             instanceCount:instanceCount
+              baseInstance:baseInstance];
 }
 - (void)drawPatches:(NSUInteger)numberOfPatchControlPoints
       patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
@@ -33042,7 +33317,7 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
     (void)numberOfPatchControlPoints; (void)patchIndexBuffer; (void)patchIndexBufferOffset;
     (void)indirectBuffer; (void)indirectBufferOffset;
-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawPatches) is unsupported"];
+    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (indirect drawPatches) is unsupported"];
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
                    patchStart:(NSUInteger)patchStart
@@ -33053,10 +33328,15 @@ patchIndexBufferOffset:(NSUInteger)patchIndexBufferOffset
 controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
                 instanceCount:(NSUInteger)instanceCount
                  baseInstance:(NSUInteger)baseInstance {
-    (void)numberOfPatchControlPoints; (void)patchStart; (void)patchCount; (void)patchIndexBuffer;
-    (void)patchIndexBufferOffset; (void)controlPointIndexBuffer; (void)controlPointIndexBufferOffset;
-    (void)instanceCount; (void)baseInstance;
-    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tessellation (drawIndexedPatches) is unsupported"];
+    [self _drawPatchesImpl:numberOfPatchControlPoints
+                patchStart:patchStart
+                patchCount:patchCount
+          patchIndexBuffer:patchIndexBuffer
+    patchIndexBufferOffset:patchIndexBufferOffset
+   controlPointIndexBuffer:controlPointIndexBuffer
+controlPointIndexBufferOffset:controlPointIndexBufferOffset
+             instanceCount:instanceCount
+              baseInstance:baseInstance];
 }
 - (void)drawIndexedPatches:(NSUInteger)numberOfPatchControlPoints
              patchIndexBuffer:(id<MTLBuffer>)patchIndexBuffer
@@ -34235,7 +34515,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)maxFunctionConstantIndices { return 65536; }
 - (NSUInteger)maxVertexAmplificationCount { return 1; }
 - (NSUInteger)maxVertexAmplificationFactor { return 1; }
-- (NSUInteger)maxTessellationFactor { return 0; }
+- (NSUInteger)maxTessellationFactor { return kNMV2MaxTessellationFactor; }
 - (NSUInteger)maxCustomSamplePositions { return 0; }
 - (float)maxLineWidth { return 1.0f; }
 - (float)maxPointSize { return 511.0f; }
@@ -39591,7 +39871,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     if (!storeToArchive && !descriptor.binaryArchives.count && options == MTLPipelineOptionNone &&
         !synthesizedEmptyDepthFs && vsFn->_stageSerial && fsFn->_stageSerial &&
         !descriptor.label && !descriptor.vertexLinkedFunctions && !descriptor.fragmentLinkedFunctions &&
-        !descriptor.vertexPreloadedLibraries.count && !descriptor.fragmentPreloadedLibraries.count) {
+        !descriptor.vertexPreloadedLibraries.count && !descriptor.fragmentPreloadedLibraries.count &&
+        descriptor.tessellationPartitionMode == MTLTessellationPartitionModePow2 &&
+        descriptor.tessellationControlPointIndexType == MTLTessellationControlPointIndexTypeNone &&
+        descriptor.tessellationOutputWindingOrder == MTLWindingClockwise &&
+        !descriptor.isTessellationFactorScaleEnabled &&
+        !(vsFn->_hasAirCompiled && vsFn->_airCompiled.reflection.is_post_tess_vertex)) {
         auto enabled = [&](const char *name) {
             SEL sel = sel_registerName(name);
             return [descriptor respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, sel);
@@ -39669,8 +39954,39 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     vsArchOpts.binaryArchives = descriptor.binaryArchives;
     vsArchOpts.failOnBinaryArchiveMiss = ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0);
     vsArchOpts.storeToArchive = storeToArchive;
-    const NmV2AirSpecOpts *vsArchPtr = hasRenderArchiveOpts ? &vsArchOpts : nullptr;
-    if (((vsResolvedLinked.count > 0 && vsMissingLinked == 0) || hasRenderArchiveOpts) && vsHasAirSource) {
+    NmAirStageInput tessStageInput{};
+    BOOL hasTessStageInput = NO;
+    if (MTLVertexDescriptor *tvd = descriptor.vertexDescriptor) {
+        for (NSUInteger a = 0; a < 31; ++a) {
+            MTLVertexAttributeDescriptor *ad = tvd.attributes[a];
+            if (!ad || ad.format == MTLVertexFormatInvalid || ad.bufferIndex >= 31) continue;
+            MTLVertexBufferLayoutDescriptor *ld = tvd.layouts[ad.bufferIndex];
+            if (!ld) continue;
+            uint32_t sf = 0u;
+            if (ld.stepFunction == MTLVertexStepFunctionPerPatch) sf = 3u;
+            else if (ld.stepFunction == MTLVertexStepFunctionPerPatchControlPoint) sf = 4u;
+            else continue;
+            uint32_t fmt = 0u;
+            if (ad.format == MTLVertexFormatFloat) fmt = NM_STAGE_FLOAT;
+            else if (ad.format == MTLVertexFormatFloat2) fmt = NM_STAGE_FLOAT2;
+            else if (ad.format == MTLVertexFormatFloat3) fmt = NM_STAGE_FLOAT3;
+            else if (ad.format == MTLVertexFormatFloat4) fmt = NM_STAGE_FLOAT4;
+            if (fmt != 0u) {
+                tessStageInput.attributes[a].format = fmt;
+                tessStageInput.attributes[a].buffer_index = (uint32_t)ad.bufferIndex;
+                tessStageInput.attributes[a].offset = (uint32_t)ad.offset;
+                tessStageInput.attributes[a].stride = (uint32_t)ld.stride;
+                tessStageInput.attributes[a].axis = 0u;
+                tessStageInput.attributes[a].step_function = sf;
+                hasTessStageInput = YES;
+            }
+        }
+    }
+    if (hasTessStageInput) {
+        vsArchOpts.stageInput = &tessStageInput;
+    }
+    const NmV2AirSpecOpts *vsArchPtr = (hasRenderArchiveOpts || hasTessStageInput) ? &vsArchOpts : nullptr;
+    if (((vsResolvedLinked.count > 0 && vsMissingLinked == 0) || hasRenderArchiveOpts || hasTessStageInput) && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
         if (!nm_v2_compile_air_function_ex(st, linkedVs, nil, descriptor.vertexLinkedFunctions,
                                            NO, NO, nullptr, error, 1u, nullptr, vsPreloaded, 0u, vsArchPtr)) {
@@ -39804,7 +40120,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
     uint32_t attrCount = 0;
 
-    MTLVertexDescriptor *vdesc = descriptor.vertexDescriptor;
+    const BOOL vsIsPostTess = (vsFn->_hasAirCompiled && vsFn->_airCompiled.reflection.is_post_tess_vertex != 0);
+    MTLVertexDescriptor *vdesc = vsIsPostTess ? nil : descriptor.vertexDescriptor;
     if (vdesc) {
         int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
         for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
@@ -40520,6 +40837,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_fsUsesArgbufSlots = fsFn->_usesArgbufSlots;
     pso->_vsUsesBufferVaTable = vsFn->_usesBufferVaTable;
     pso->_fsUsesBufferVaTable = fsFn->_usesBufferVaTable;
+    pso->_isPostTessVertex = vsIsPostTess;
+    if (vsIsPostTess) {
+        const NmAirReflection &vr = vsFn->_airCompiled.reflection;
+        pso->_tessPatchType = vr.tess_patch_type;
+        pso->_tessControlPointCount = vr.tess_control_point_count;
+        pso->_tessUsesCpTable = (vr.tess_uses_cp_table != 0);
+        pso->_tessPartitionMode = descriptor.tessellationPartitionMode;
+        pso->_tessCpIndexType = descriptor.tessellationControlPointIndexType;
+        pso->_tessOutputWinding = descriptor.tessellationOutputWindingOrder;
+        pso->_tessFactorScaleEnabled = descriptor.isTessellationFactorScaleEnabled;
+        earlyKey = nil;
+    }
     pso->_fsUsesDescSet1 = fsFn->_usesDescSet1;
     pso->_vsMaxBindlessSlot = vsFn->_maxReflectedBindlessSlot;
     pso->_fsMaxBindlessSlot = fsFn->_maxReflectedBindlessSlot;
