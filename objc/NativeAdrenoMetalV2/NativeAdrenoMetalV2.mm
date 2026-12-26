@@ -11233,6 +11233,7 @@ struct NMV2RenderSlotTable {
     BOOL _hasEventWaits;
     BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
     BOOL _retainedReferences;
+    NSMutableArray<NSString *> *_msaaPassLog;
     uint32_t _diagDrawCount;
     uint32_t _diagDispatchCount;
     uint32_t _diagLastRpW;
@@ -11539,6 +11540,7 @@ struct NMV2SingleSampleResolveCopy {
     BOOL _primitiveRestartEnabled;
     BOOL _hasCustomPrimitiveRestartIndex;
     uint32_t _primitiveRestartIndex;
+    uint32_t _msaaDrawStart;
     BOOL _hasDrawnInPass;
     BOOL _ended;
     // nm03 P0-4 (Switch UseMemo): Direct-mapped per-encoder useResource: deduplication cache
@@ -23317,6 +23319,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 
     // D2-P0.3 / D2-P0.4 / #510: Execute any earlier ordered segments (split GPU batches, mid-CB
     // event waits, and deferred CPU blit fallbacks) strictly in program order BEFORE committing tail.
+    if (!hasExistingError && _msaaPassLog) {
+        for (NSString *line in _msaaPassLog) nm_v2_diag_logf("%s", line.UTF8String);
+        _msaaPassLog = nil;
+    }
     if (!hasExistingError && segs.count > 0) {
         if (!st || !st->_dev) {
             hasExistingError = YES;
@@ -25521,6 +25527,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     enc->_cmdBuf = self;
     enc->_tessFactorScale = 1.0f;
     enc->_savedPass.rp = rp;
+    if (rp.sample_count > 1) enc->_msaaDrawStart = _diagDrawCount;
     for (int i = 0; i < 8; ++i) enc->_savedPass.resolveColors[i] = resolveColors[i];
     enc->_savedPass.resolveMask = resolveMask;
     enc->_savedPass.hasSepStencil = hasSepStencil;
@@ -32910,6 +32917,39 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         const int32_t rc = nm_v2_batch_end_render_pass(_cmdBuf->_batch);
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
+        } else if (_savedPass.rp.sample_count > 1) {
+            static const bool logMsaa = [] {
+                const char *v = getenv("NM_V2_LOG_MSAA_PASS");
+                return v && strcmp(v, "1") == 0;
+            }();
+            if (logMsaa) {
+                const auto &rp = _savedPass.rp;
+                auto describe = [](NMV2Texture *t) -> NSString * {
+                    if (!t) return @"none";
+                    return [NSString stringWithFormat:@"fmt=%u,lay=%u,sm=%u,va=%#llx,sz=%llu,stride=%llu",
+                        (unsigned)t->_nmPixelFormat, (unsigned)t->_layout, (unsigned)t->_desc.storageMode,
+                        (unsigned long long)t->_res.gpu_va, (unsigned long long)t->_res.size_bytes,
+                        (unsigned long long)t->_bytesPerRow];
+                };
+                auto scratch = [](NMV2TransientBO *bo) -> unsigned long long {
+                    return bo ? bo->_res.gpu_va : 0;
+                };
+                if (!_cmdBuf->_msaaPassLog) _cmdBuf->_msaaPassLog = [NSMutableArray array];
+                [_cmdBuf->_msaaPassLog addObject:[NSString stringWithFormat:
+                    @"MSAA_PASS cmd=%p sample_count=%u render_mode=%u %ux%u color[0]=(%@,load=%u,store=%u) "
+                    @"resolve[0]=(%@) ds=(%@,dload=%u,dstore=%u,sload=%u,sstore=%u) sep_s=(%@) "
+                    @"pvt=(vs=%#llx,fs=%#llx) draws=%u",
+                    (__bridge void *)_cmdBuf, rp.sample_count, rp.render_mode, rp.render_width, rp.render_height,
+                    describe(_colorAttachments[0]), rp.colors[0].load_action, rp.colors[0].store_action,
+                    describe((_savedPass.resolveMask & 1u) ? _resolveAttachments[0] : nil),
+                    describe(_depthAttachment ?: _stencilAttachment), rp.depth_stencil.load_action,
+                    rp.depth_stencil.store_action,
+                    (rp.stencil_flags >> NM_V2_STENCIL_LOAD_SHIFT) & NM_V2_STENCIL_LOAD_MASK,
+                    (rp.stencil_flags >> NM_V2_STENCIL_STORE_SHIFT) & NM_V2_STENCIL_STORE_MASK,
+                    describe(_savedPass.hasSepStencil ? _stencilAttachment : nil),
+                    scratch(_pipeline ? _pipeline->_vsPvtMemBO : nil),
+                    scratch(_pipeline ? _pipeline->_fsPvtMemBO : nil), _cmdBuf->_diagDrawCount - _msaaDrawStart]];
+            }
         }
     }
     memset(_useMemo, 0, sizeof(_useMemo));
