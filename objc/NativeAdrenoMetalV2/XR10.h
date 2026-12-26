@@ -69,6 +69,8 @@ static void nm_v2_transfer_xr10(const NMV2XR10Planes &p, uint8_t *surface, uint8
                 else memcpy(rgb + 4 * x, &packed, 4);
                 if (p.format < 552)
                     alpha[x] = (uint8_t)roundf(fminf(1.f, fmaxf(0.f, (float)rgba[4 * x + 3])) * 255.f);
+                else if (p.format >= 554)
+                    rgba[4 * x + 3] = (_Float16)1;
             } else if (!words) {
                 rgba[4 * x + 3] = p.format < 552 ? (_Float16)(alpha[x] / 255.f) : (_Float16)1;
             }
