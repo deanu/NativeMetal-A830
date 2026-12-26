@@ -1553,6 +1553,94 @@ void test_a830_msaa() {
                 auto bad = emit(NM_ADRENO830_CHIP_ID, true, make_batch(pass), &words);
                 CHECK(bad != NM_EMIT_OK, "truncated 4x D32S8 accepted mode=%u", mode);
             }
+
+            // A830 L1 SKIP_SAVE_RESTORE preemption: both GMEM passes and SYSMEM 4x MSAA GMEM clear
+            // prepasses MUST install a valid CP_SET_AMBLE(BIN_PREAMBLE_AMBLE_TYPE) IB2 restoring
+            // GMEM CCU/VPC + RB_BUFFER_CNTL(0) + RB_CLEAR_TARGET(GMEM) + pass MRT state (without
+            // CP_THREAD_CONTROL / CP_SET_MARKER / CP_INDIRECT_BUFFER / WFI), and disarm it at epilogue.
+            {
+                pass.truncated_ds = false;
+                const auto b = make_batch(pass);
+                auto cfg = live_cfg(NM_ADRENO830_CHIP_ID);
+                NmPm4SegmentedResult r{};
+                const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(b.data(), b.size(), kAsGen, &cfg, &r);
+                CHECK(rc == NM_EMIT_OK && r.segment_count == 1u, "amble check emit failed mode=%u fmt=%u", mode, fmt);
+                if (rc == NM_EMIT_OK && r.segment_count == 1u) {
+                    const uint32_t amble_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
+                    unsigned bin_set_count = 0u;
+                    unsigned bin_clear_after_set = 0u;
+                    for (uint32_t i = 0; i < r.ib2_patch_count; ++i) {
+                        const auto &p = r.ib2_patches[i];
+                        if (p.ib1_word_offset == 0u || p.ib1_word_offset + 2u >= r.word_count) continue;
+                        if (r.words[p.ib1_word_offset - 1u] != amble_hdr) continue;
+                        const uint32_t meta = r.words[p.ib1_word_offset + 2u];
+                        const uint32_t atype = (meta >> 20u) & 0x3u;
+                        const uint32_t adw = meta & 0xFFFFFu;
+                        CHECK(atype == BIN_PREAMBLE_AMBLE_TYPE && adw == p.ib2_word_count,
+                              "bad CP_SET_AMBLE metadata 0x%x vs count %u", meta, p.ib2_word_count);
+                        CHECK(uint64_t(p.ib2_word_offset) + p.ib2_word_count <= r.ib2_word_count,
+                              "CP_SET_AMBLE IB2 slice OOB");
+                        ++bin_set_count;
+                        // Inspect the BIN_PREAMBLE IB2 contents.
+                        std::vector<uint32_t> amble_words(
+                            r.ib2_words + p.ib2_word_offset,
+                            r.ib2_words + p.ib2_word_offset + p.ib2_word_count);
+                        const auto aregs = reg_writes(amble_words);
+                        const auto want_buf = RB_BUFFER_CNTL(A8XX, .dword = 0u);
+                        const auto want_clr = RB_CLEAR_TARGET(A8XX, .clear_mode = CLEAR_MODE_GMEM);
+                        const auto want_ccu = RB_CCU_CACHE_CNTL(A8XX, .dword = 0u);
+                        bool has_buf_cntl_0 = false;
+                        bool has_clear_gmem = false;
+                        bool has_ccu_cache = false;
+                        bool has_mrt0 = false;
+                        for (auto [ar, av] : aregs) {
+                            if (ar == want_buf.reg && av == static_cast<uint32_t>(want_buf.value)) has_buf_cntl_0 = true;
+                            if (ar == want_clr.reg && av == static_cast<uint32_t>(want_clr.value)) has_clear_gmem = true;
+                            if (ar == want_ccu.reg) has_ccu_cache = true;
+                            if (ar == 0x8822u) has_mrt0 = true;
+                        }
+                        CHECK(has_buf_cntl_0, "BIN_PREAMBLE missing RB_BUFFER_CNTL(0)");
+                        CHECK(has_clear_gmem, "BIN_PREAMBLE missing RB_CLEAR_TARGET(GMEM)");
+                        CHECK(has_ccu_cache, "BIN_PREAMBLE missing RB_CCU_CACHE_CNTL");
+                        CHECK(has_mrt0, "BIN_PREAMBLE missing RB_MRT[0]_BUF_INFO");
+                        // Ensure no illegal nested IB2 / thread control / marker / WFI inside amble IB2.
+                        size_t k = 0;
+                        while (k < amble_words.size()) {
+                            const uint32_t hw = amble_words[k];
+                            const uint32_t ht = hw >> 28u;
+                            if (ht == 7u) {
+                                const uint32_t op = (hw >> 16u) & 0x7fu;
+                                const uint32_t cnt = hw & 0x7fffu;
+                                CHECK(op != CP_THREAD_CONTROL && op != CP_SET_MARKER &&
+                                          op != CP_INDIRECT_BUFFER && op != CP_SET_AMBLE &&
+                                          op != CP_WAIT_FOR_IDLE,
+                                      "illegal PKT7 opcode 0x%x inside BIN_PREAMBLE IB2", op);
+                                k += 1u + cnt;
+                            } else if (ht == 4u) {
+                                k += 1u + (hw & 0x7fu);
+                            } else {
+                                CHECK(false, "unexpected packet type %u in BIN_PREAMBLE IB2", ht);
+                                break;
+                            }
+                        }
+                        // Confirm BIN_PREAMBLE is disarmed after this point in IB1.
+                        for (uint32_t j = p.ib1_word_offset + 3u; j + 3u < r.word_count; ++j) {
+                            if (r.words[j] == amble_hdr &&
+                                r.words[j + 1u] == 0u &&
+                                r.words[j + 2u] == 0u &&
+                                r.words[j + 3u] == CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE)) {
+                                ++bin_clear_after_set;
+                                break;
+                            }
+                        }
+                    }
+                    CHECK(bin_set_count == 1u, "expected 1 BIN_PREAMBLE install, got %u (mode=%u fmt=%u)",
+                          bin_set_count, mode, fmt);
+                    CHECK(bin_clear_after_set == 1u, "expected BIN_PREAMBLE clear after epilogue (mode=%u fmt=%u)",
+                          mode, fmt);
+                }
+                nm_pm4_a8xx_release_borrowed();
+            }
         }
     }
 }

@@ -850,6 +850,82 @@ uint32_t pack_set_marker(enum a6xx_marker mode) {
     return A6XX_CP_SET_MARKER_0_MODE(mode);
 }
 
+constexpr uint32_t kA8xxBinPreambleIb1Dwords = 12u;
+constexpr uint32_t kA8xxBinPreambleIb2Dwords = 768u;
+
+// Build and install a pass-specific Gen8 BIN_PREAMBLE_AMBLE_TYPE IB2 before GMEM tiling.
+// Sm8750Gpu v0.16.0 enables L1 preemption with SKIP_SAVE_RESTORE (CP_CONTEXT_SWITCH_CNTL=0x341),
+// so switching back after a preemption at CP_SET_MARKER(RM6_BIN_RENDER_END) skips hardware
+// context restore and executes BIN_PREAMBLE_AMBLE_TYPE on BR instead. Restoring static regs,
+// GMEM CCU/VPC carveouts, RB_BUFFER_CNTL(0), RB_CLEAR_TARGET(GMEM), and the pass preamble
+// (MRT/DS/MSAA/dynamic defaults) here prevents resumed tiles from executing in stale SYSMEM
+// state left by Ring 0 (WindowServer) and writing via CCU to VA 0x0.
+NmEmitStatus emit_a8xx_gmem_bin_preamble(IbWriter &writer,
+                                         const IbLimits &limits,
+                                         const NmRenderPassBeginPayload &rp,
+                                         const NmA740GmemTilePlan &plan,
+                                         bool raster_order_feedback,
+                                         bool run_hw_vsc,
+                                         const NmRenderPassAttachmentDesc *sep_stencil) {
+    if constexpr (!nm::kPm4Gen8) {
+        (void)writer;
+        (void)limits;
+        (void)rp;
+        (void)plan;
+        (void)raster_order_feedback;
+        (void)run_hw_vsc;
+        (void)sep_stencil;
+        return NM_EMIT_OK;
+    } else {
+        IbLimits pre_lim = limits;
+        pre_lim.max_segments = 1u;
+        pre_lim.emit_ib1_preamble = false;
+        pre_lim.max_dwords_per_ib = 2048u;
+        pre_lim.skip_reloc_tables = true;
+        static thread_local SegmentedBatch tls_bin_pre_batch;
+        if (tls_bin_pre_batch.words.capacity() > 4096u) {
+            std::vector<uint32_t>().swap(tls_bin_pre_batch.words);
+        }
+        IbWriter pre(pre_lim, std::move(tls_bin_pre_batch));
+        NmEmitStatus st = pre.ensure_budget(1280u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_a8xx_static_regs();
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_disable_all_draw_states();
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t zero = 0u;
+        st = pre.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1);
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &zero, 1);
+        if (st != NM_EMIT_OK) return st;
+        if (!run_hw_vsc) {
+            const uint32_t one = 1u;
+            st = pre.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &one, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = pre.emit_a8xx_ccu_vpc(true, true);
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_reg32(RB_BUFFER_CNTL(NM_PM4_CHIP, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_reg32(RB_CLEAR_TARGET(NM_PM4_CHIP, .clear_mode = CLEAR_MODE_GMEM));
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_reg32(GRAS_BIN_FOVEAT(NM_PM4_CHIP, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        st = pre.emit_reg32(RB_BIN_FOVEAT(NM_PM4_CHIP, .dword = 0u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_gmem_pass_preamble(pre, rp, plan, raster_order_feedback, true, sep_stencil);
+        if (st != NM_EMIT_OK) return st;
+        st = pre.finish(tls_bin_pre_batch);
+        if (st != NM_EMIT_OK) return st;
+        const uint32_t cnt = static_cast<uint32_t>(tls_bin_pre_batch.words.size());
+        if (cnt == 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+        uint32_t off = 0u;
+        st = writer.append_ib2_block(tls_bin_pre_batch.words.data(), cnt, &off);
+        if (st != NM_EMIT_OK) return st;
+        return writer.emit_set_amble(off, cnt, BIN_PREAMBLE_AMBLE_TYPE);
+    }
+}
+
 void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *data, uint32_t size) {
     const uint32_t hdr[2] = {type, size};
     const size_t off = out.size();
@@ -4349,8 +4425,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else {
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
-                        } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > UINT32_MAX ||
-                                   gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw > limits.max_dwords_per_ib) {
+                        } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw + (nm::kPm4Gen8 ? (kA8xxBinPreambleIb1Dwords + kA8xxBinPreambleIb2Dwords) : 0ULL) > UINT32_MAX ||
+                                   gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw + (nm::kPm4Gen8 ? (kA8xxBinPreambleIb1Dwords + kA8xxBinPreambleIb2Dwords) : 0ULL) > limits.max_dwords_per_ib) {
                             if (log_vsc_enabled()) g_vsc_diag_over_budget.fetch_add(1u, std::memory_order_relaxed);
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
@@ -4376,8 +4452,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return unseen;
                             };
                             const uint32_t req_ib1 = static_cast<uint32_t>(
-                                gmem_budget.ib1_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw + gmem_lrz_dw);
-                            const uint32_t req_ib2 = static_cast<uint32_t>(gmem_budget.ib2_words + vsc_bin_ib2_dw);
+                                gmem_budget.ib1_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + oq_gmem_dw + gmem_lrz_dw + (nm::kPm4Gen8 ? kA8xxBinPreambleIb1Dwords : 0ULL));
+                            const uint32_t req_ib2 = static_cast<uint32_t>(
+                                gmem_budget.ib2_words + vsc_bin_ib2_dw + (nm::kPm4Gen8 ? kA8xxBinPreambleIb2Dwords : 0ULL));
                             // If CCU is currently in GMEM mode from the prior pass and this pass
                             // requires a segment split, flush the GMEM epilogue onto the closing
                             // segment BEFORE splitting so no IB1 ever ends in GMEM CCU mode!
@@ -4589,6 +4666,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else {
                                 g_hw_vsc_non_vsc_gmem.fetch_add(1u, std::memory_order_relaxed);
                             }
+                            st = emit_a8xx_gmem_bin_preamble(writer, limits, rp, plan, gmem_fb_order,
+                                                             run_hw_vsc, sep_stencil_ptr);
+                            if (st != NM_EMIT_OK) return st;
                             const NmA740GmemClipRect *tile_clip =
                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
                             bool is_first_tile = true;
@@ -4713,7 +4793,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
                     const NmA740GmemTilePlan &clear_prepass_plan = pre_plan.tile_plan;
-                    uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+                    uint32_t clear_prepass_dwords = pre_plan.est_dwords +
+                        ((nm::kPm4Gen8 && need_msaa_gmem_clear_prepass) ? kA8xxBinPreambleIb1Dwords : 0u);
+                    const uint32_t prepass_bin_preamble_ib2_dw =
+                        (nm::kPm4Gen8 && need_msaa_gmem_clear_prepass) ? kA8xxBinPreambleIb2Dwords : 0u;
                     if (rp.reserved > 1u && !need_msaa_gmem_clear_prepass) {
                         if (rp.reserved > 2048u) return NM_EMIT_ERR_INVALID_ARGUMENT;
                         for (uint32_t i = 0; i < rp.color_count; ++i) {
@@ -4838,7 +4921,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 static_cast<uint32_t>(unseen_bos.size()),
                                 pass_relocs,
                                 NM_IB_SEG_CONTAINS_RENDER_PASS,
-                                static_cast<uint32_t>(sys_fb_desc_words.size()));
+                                static_cast<uint32_t>(sys_fb_desc_words.size()) + prepass_bin_preamble_ib2_dw);
                             if (st != NM_EMIT_OK) return st;
                         }
                     }
@@ -4852,7 +4935,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.ensure_budget(1820u + clear_prepass_dwords + oq_init_dw,
                                               count_new_bos_for(writer, ci) + oq_extra_bo, n_relocs,
                                               NM_IB_SEG_CONTAINS_RENDER_PASS,
-                                              static_cast<uint32_t>(sys_fb_desc_words.size()));
+                                              static_cast<uint32_t>(sys_fb_desc_words.size()) + prepass_bin_preamble_ib2_dw);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.begin_pass(pass_id, unsplittable);
                     if (st != NM_EMIT_OK) return st;
@@ -4869,6 +4952,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         st = writer.ensure_a740_3d_static_init();
                         if (st != NM_EMIT_OK) return st;
                         st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
+                        if (st != NM_EMIT_OK) return st;
+                        st = emit_a8xx_gmem_bin_preamble(writer, limits, clear_prepass_rp,
+                                                         clear_prepass_plan, false, false, pre_sep_ptr);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
                             for (uint32_t ix = 0; ix < clear_prepass_plan.tile_count_x; ++ix) {
@@ -7581,6 +7667,7 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     uint64_t cur_va = base_ib_va;
     std::vector<std::pair<uint64_t, uint32_t>> cs_entries;
     const uint32_t ib2_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_INDIRECT_BUFFER), 3u);
+    const uint32_t set_amble_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
     const uint32_t load_tex_pkt7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_LOAD_STATE6_FRAG), 3u);
     const uint32_t ps_tex_base_pkt4_hdr = pm4_pkt4_hdr(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 2u);
     const uint32_t load_tex_state_mask =
@@ -7661,6 +7748,17 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                 uint32_t sz_w = 0u;
                 std::memcpy(&sz_w, bo_data.data() + (p->ib1_word_offset + 2u) * 4u, 4u);
                 if (sz_w == p->ib2_word_count) {
+                    pkt_start = p->ib1_word_offset - 1u;
+                    pkt_end = p->ib1_word_offset + 3u;
+                    ok = true;
+                }
+            } else if (static_cast<uint64_t>(p->ib1_word_offset) + 3ULL <= seg.word_count &&
+                       prev1 == set_amble_pkt7_hdr) {
+                uint32_t sz_w = 0u;
+                std::memcpy(&sz_w, bo_data.data() + (p->ib1_word_offset + 2u) * 4u, 4u);
+                if ((sz_w & 0xFFFFFu) == p->ib2_word_count &&
+                    ((sz_w >> 20u) & 0x3u) <= 2u &&
+                    (sz_w >> 22u) == 0u) {
                     pkt_start = p->ib1_word_offset - 1u;
                     pkt_end = p->ib1_word_offset + 3u;
                     ok = true;

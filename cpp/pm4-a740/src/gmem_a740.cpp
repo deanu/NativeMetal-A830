@@ -3107,7 +3107,14 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    return writer.emit_context_reg_bunch(restore_wo, 5);
+    st = writer.emit_context_reg_bunch(restore_wo, 5);
+    if (st != NM_EMIT_OK) return st;
+    if constexpr (nm::kPm4Gen8) {
+        // Disarm pass-specific BIN_PREAMBLE once GMEM tiling is complete and SYSMEM state is active.
+        st = writer.emit_set_amble(0u, 0u, BIN_PREAMBLE_AMBLE_TYPE);
+        if (st != NM_EMIT_OK) return st;
+    }
+    return NM_EMIT_OK;
 }
 
 } // namespace nm::pm4

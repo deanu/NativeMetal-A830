@@ -73,6 +73,8 @@ pub struct IbSubmitSegment<'a> {
 
 /// Exact A7XX PM4 Type-7 packet header for `CP_INDIRECT_BUFFER` (opcode `0x3f`, count `3`).
 pub const CP_INDIRECT_BUFFER_PKT7_HDR_3: u32 = 0x70bf_8003;
+/// Exact A6XX/A7XX/A8XX PM4 Type-7 packet header for `CP_SET_AMBLE` (opcode `0x55`, count `3`).
+pub const CP_SET_AMBLE_PKT7_HDR_3: u32 = 0x70d5_8003;
 /// Exact A7XX PM4 Type-7 packet header for `CP_LOAD_STATE6_FRAG` (opcode `0x34`, count `3`).
 pub const CP_LOAD_STATE6_FRAG_PKT7_HDR_3: u32 = 0x7034_8003;
 /// Exact A7XX PM4 Type-4 packet header for `REG_A6XX_SP_PS_TEXMEMOBJ_BASE` (`0xa9e4`, count `2`).
@@ -2664,6 +2666,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     let pkt_span = if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
                         && ib1_words[ib1_off - 1] == CP_INDIRECT_BUFFER_PKT7_HDR_3
                         && ib1_words[ib1_off + 2] == p.ib2_word_count
+                    {
+                        Some((ib1_off - 1, ib1_off + 3))
+                    } else if ib1_off.checked_add(3).is_some_and(|e| e <= ib1_words.len())
+                        && ib1_words[ib1_off - 1] == CP_SET_AMBLE_PKT7_HDR_3
+                        && (ib1_words[ib1_off + 2] & 0x000f_ffff) == p.ib2_word_count
+                        && (ib1_words[ib1_off + 2] >> 22) == 0
+                        && ((ib1_words[ib1_off + 2] >> 20) & 0x3) <= 2
                     {
                         Some((ib1_off - 1, ib1_off + 3))
                     } else if ib1_off >= 2
@@ -5493,6 +5502,66 @@ mod tests {
         assert_eq!(read_u32_2(off_desc), 0xCC00_0000);
         assert_eq!(read_u32_2(off_desc + 15 * 4), 0xCC00_000F);
         let _ = backend.retire(f2).unwrap();
+
+        // A830 L1 preemption: CP_SET_AMBLE(BIN_PREAMBLE_AMBLE_TYPE = 1) must patch its
+        // 64-bit GPU address to the 64B-aligned IB2 block, while rejecting KMD_AMBLE_TYPE (3)
+        // and mismatched word counts.
+        let amble_type_bin: u32 = 1u32 << 20;
+        let amble_type_kmd: u32 = 3u32 << 20;
+        let ib1_amble = [
+            CP_SET_AMBLE_PKT7_HDR_3, 0u32, 0u32, amble_type_bin | 8u32, // patch @ off 1
+            0x7010_0001u32, 0u32,
+        ];
+        let mut amble_ib2 = vec![0u32; 8];
+        for i in 0..8u32 { amble_ib2[i as usize] = 0xDD00_0000 | i; }
+        let amble_patches = [
+            Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 8 },
+        ];
+        let f3 = backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_amble, ib2_words: &amble_ib2, ib2_patches: &amble_patches }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .unwrap();
+        let sb3 = backend.transport().last_submitted_buffers[0];
+        let bo3 = backend.transport().bo_bytes(sb3.handle).unwrap();
+        let read_u32_3 = |byte_off: usize| -> u32 {
+            u32::from_le_bytes(bo3[byte_off..byte_off + 4].try_into().unwrap())
+        };
+        let off_amble = (ib1_amble.len() * 4 + 63) & !63;
+        let va_amble = sb3.iova + off_amble as u64;
+        assert_eq!(read_u32_3(1 * 4), va_amble as u32);
+        assert_eq!(read_u32_3(2 * 4), (va_amble >> 32) as u32);
+        assert_eq!(read_u32_3(3 * 4), amble_type_bin | 8u32);
+        assert_eq!(read_u32_3(off_amble), 0xDD00_0000);
+        assert_eq!(read_u32_3(off_amble + 7 * 4), 0xDD00_0007);
+        let _ = backend.retire(f3).unwrap();
+
+        let ib1_amble_kmd = [
+            CP_SET_AMBLE_PKT7_HDR_3, 0u32, 0u32, amble_type_kmd | 8u32,
+            0x7010_0001u32, 0u32,
+        ];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_amble_kmd, ib2_words: &amble_ib2, ib2_patches: &amble_patches }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
+        let bad_amble_cnt = [
+            Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 7 },
+        ];
+        assert!(backend
+            .submit_ib_segments_with_manifest(
+                &[IbSubmitSegment { ib1_words: &ib1_amble, ib2_words: &amble_ib2, ib2_patches: &bad_amble_cnt }],
+                &[],
+                None,
+                5_000_000_000,
+            )
+            .is_err());
     }
 
     #[test]
