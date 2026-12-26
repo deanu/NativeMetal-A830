@@ -6938,6 +6938,24 @@ pub extern "C" fn nm_v2_batch_barrier(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_compute_concurrent(
+    batch: *mut NmV2CommandBatch,
+    enabled: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        p.set_compute_concurrent(enabled != 0);
+        NM_V2_OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
     batch: *mut NmV2CommandBatch,
     desc: *const NmV2RenderPipelineDesc,
