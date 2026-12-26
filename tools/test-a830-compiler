@@ -56,3 +56,6 @@ for test in desc_rd desc_route pipe_limits; do
         "${objects[@]}" -o "$out/$test"
     "$out/$test" "$out/$test.rd"
 done
+"${cxx[@]}" "${PM4_FLAGS[@]}" cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp \
+    "${objects[@]}" -o "$out/perf_rules"
+"$out/perf_rules" a830-fbf
