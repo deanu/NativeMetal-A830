@@ -5259,6 +5259,54 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     return true;
 }
 
+static bool test_infinite_varyings(ir3_compiler *ir3, float w) {
+    ModBuilder m;
+    const auto fp = m.t_float(), half = m.t_half(), pos = m.t_vec(fp, 4);
+    const auto result = m.t_struct({pos, fp, fp, half});
+    const auto f = m.add_func("finite_vs", m.t_fn(result, {}), false);
+    const auto zero = m.add_const_float(fp, 0);
+    const auto position = m.add_const_agg(pos, {zero, zero, zero, m.add_const_float(fp, w)});
+    const auto inf = m.add_const_float(fp, __builtin_inff());
+    const auto neg = m.add_const_float(fp, -__builtin_inff());
+    const auto narrow = m.add_const_float(half, 0);
+    m.mod.constants.back().int_val = 0x7c00;
+    auto value = m.add_const_undef(result);
+    m.begin_func_body(f, 1);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Vertex;
+    ep.func_name = "finite_vs";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    unsigned index = 0;
+    for (auto field : {position, inf, neg, narrow}) {
+        AirInst insert{};
+        insert.kind = InstKind::InsertValue;
+        insert.type_id = result;
+        insert.operands = {value, field};
+        insert.indices = {index};
+        value = m.emit(f, 0, insert);
+        AirOutputMeta o{};
+        o.struct_elem_index = index;
+        o.kind = index ? AirOutputKind::VertexOutput : AirOutputKind::Position;
+        o.stage_io_tag = "user(locn" + std::to_string(index) + ")";
+        ep.outputs.push_back(o);
+        ++index;
+    }
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = result;
+    ret.operands = {value};
+    m.emit(f, 0, ret, false);
+    LoweringOptions opts{};
+    opts.capture_nir = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    if (r.status == NM_AIR_OK && !r.ir3_bytes.empty() &&
+        r.nir_text.find("0x7f7fffff") != std::string::npos &&
+        r.nir_text.find("0xff7fffff") != std::string::npos &&
+        r.nir_text.find("0x477fe000") != std::string::npos) return true;
+    std::fprintf(stderr, "[FAIL] finite_vs w=%g %s\n%s\n", w, r.error_detail.c_str(), r.nir_text.c_str());
+    return false;
+}
+
 int main() {
 #ifndef NM_AIR_HAS_MESA
     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
@@ -5294,6 +5342,8 @@ int main() {
     if (!test_fill_shuffle(gen8, true)) ++failures;
     if (!test_simd32(gen8, false)) ++failures;
     if (!test_simd32(gen8, true)) ++failures;
+    for (float w : {1.f, 4.f, 2.f})
+        if (!test_infinite_varyings(gen8, w)) ++failures;
     ir3_compiler_destroy(gen8);
     if (!test_quad_integer_builtins(ir3)) ++failures;
     if (!test_ptr_expected_cmpxchg(ir3)) ++failures;
