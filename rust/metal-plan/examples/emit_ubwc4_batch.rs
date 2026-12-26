@@ -290,7 +290,7 @@ fn main() {
             buffer: vb,
             offset: 0,
             stride: 16,
-            per_instance: false,
+            instance_step_rate: 0,
         }],
         vec![VertexAttributeSpec {
             buffer_index: 0,

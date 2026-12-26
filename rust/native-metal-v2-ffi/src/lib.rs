@@ -5183,7 +5183,7 @@ impl VertexInput {
                 buffer: token_from_raw(0, 0, 0, 0),
                 offset: 0,
                 stride: 0,
-                per_instance: false,
+                instance_step_rate: 0,
             }; 16],
             sizes: [0; 16],
             attrs: [VertexAttributeSpec {
@@ -5205,7 +5205,7 @@ impl VertexInput {
                 buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
                 offset: v.offset,
                 stride: v.stride,
-                per_instance: v.per_instance != 0,
+                instance_step_rate: v.per_instance,
             };
             if vi.has_sizes {
                 vi.sizes[i] = unsafe { *binding_sizes.add(i) };
