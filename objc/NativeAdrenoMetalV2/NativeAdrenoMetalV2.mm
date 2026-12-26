@@ -11962,7 +11962,12 @@ static BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (MTLStorageMode)storageMode {
     return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
 }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    if (_heap) return [_heap hazardTrackingMode];
+    const MTLResourceOptions htm = _options & MTLResourceHazardTrackingModeMask;
+    if (htm == MTLResourceHazardTrackingModeUntracked) return MTLHazardTrackingModeUntracked;
+    return MTLHazardTrackingModeTracked;
+}
 - (MTLResourceOptions)resourceOptions { return _options; }
 - (MTLResourceOptions)unfilteredResourceOptions { return _options; }
 - (NSUInteger)protectionOptions { return 0; }
@@ -13462,7 +13467,11 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         ? MTLStorageModePrivate
         : MTLStorageModeShared;
 }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLHazardTrackingMode)hazardTrackingMode {
+    if (_heap) return [_heap hazardTrackingMode];
+    if (_desc && _desc.hazardTrackingMode == MTLHazardTrackingModeUntracked) return MTLHazardTrackingModeUntracked;
+    return MTLHazardTrackingModeTracked;
+}
 - (MTLResourceOptions)resourceOptions {
     const MTLStorageMode sm = [self storageMode];
     if (sm == MTLStorageModeMemoryless) return MTLResourceStorageModeMemoryless;
@@ -33139,7 +33148,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport {
-    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+    return (nm_v2_device_chip_id(self) == NM_ADRENO840_CHIP_ID) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
 }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
