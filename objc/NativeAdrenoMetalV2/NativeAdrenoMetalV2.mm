@@ -10473,6 +10473,11 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
 @interface NMV2BinaryArchive : NMV2Object <MTLBinaryArchive> {
 @public
     __weak id<MTLDevice> _device;
+    NSString *_label;
+    NMV2Lock _lock;
+#if NM_V2_HAS_AIR_CACHE
+    NmAirArchive *_archive;
+#endif
 }
 @property(copy, nullable) NSString *label;
 @end
@@ -11425,6 +11430,8 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
     return [obj isKindOfClass:sCls] ? (NMV2RenderPipelineState *)obj : nil;
 }
 
+@class NMV2BinaryArchive;
+
 struct NmV2AirSpecOpts {
     uint32_t cubicSamplerMask = 0u;
 #if NM_V2_HAS_AIR_COMPILER
@@ -11433,6 +11440,10 @@ struct NmV2AirSpecOpts {
     uint64_t bgr10XrTextureMask = 0ULL;
     uint32_t bgr10XrRenderMask = 0u;
     uint32_t csRequiredThreads = 0u;
+    NSArray *binaryArchives = nil;
+    BOOL failOnBinaryArchiveMiss = NO;
+    NMV2BinaryArchive *storeToArchive = nil;
+    BOOL *outArchiveStoreFailed = nullptr;
 };
 
 // Method template class copied onto our dynamic `_MTLDevice` subclass `"NMV2MetalDevice"`.
@@ -11443,6 +11454,10 @@ struct NmV2AirSpecOpts {
                                                               label:(NSString *)label
                                                   localSizeOverride:(const uint32_t *)localSizeOverride
                                                            specOpts:(const NmV2AirSpecOpts *)specOpts
+                                                              error:(NSError **)error;
+- (id<MTLRenderPipelineState>)_newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                            options:(MTLPipelineOption)options
+                                                     storeToArchive:(NMV2BinaryArchive *)storeToArchive
                                                               error:(NSError **)error;
 @end
 
@@ -17363,12 +17378,39 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         bool haveKey = false;
         bool cacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+        const BOOL wantArchiveKey = (specOpts != nullptr) &&
+            (specOpts->binaryArchives.count > 0 || specOpts->failOnBinaryArchiveMiss || specOpts->storeToArchive != nil);
+        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || wantArchiveKey)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
         }
-        if (haveKey && cacheDir) {
+        if (haveKey && specOpts && specOpts->binaryArchives.count > 0) {
+            for (id archObj in specOpts->binaryArchives) {
+                if (![archObj isKindOfClass:[NMV2BinaryArchive class]]) continue;
+                NMV2BinaryArchive *arch = (NMV2BinaryArchive *)archObj;
+                NmAirCacheStatus arSt = NM_AIR_CACHE_MISS;
+                NMV2_LOCK(arch) {
+                    if (arch->_archive) {
+                        arSt = nm_air_archive_lookup(arch->_archive, &cacheKey, &compiled);
+                    }
+                }
+                if (arSt == NM_AIR_CACHE_HIT) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    break;
+                }
+            }
+        }
+        if (!cacheHit && specOpts && specOpts->failOnBinaryArchiveMiss) {
+            if (error) {
+                *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                             code:MTLBinaryArchiveErrorCompilationFailure
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Pipeline function not found in binary archive"}];
+            }
+            return NO;
+        }
+        if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
                 cacheHit = true;
@@ -17519,6 +17561,18 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         [st _scheduleDebouncedMallocRelief];
                     }
                 }
+            }
+        }
+        if (ast == NM_AIR_OK && haveKey && specOpts && specOpts->storeToArchive) {
+            NMV2BinaryArchive *arch = specOpts->storeToArchive;
+            NmAirCacheStatus addSt = NM_AIR_CACHE_ERR_INVALID;
+            NMV2_LOCK(arch) {
+                if (arch->_archive) {
+                    addSt = nm_air_archive_add_compiled(arch->_archive, &cacheKey, &compiled);
+                }
+            }
+            if (addSt != NM_AIR_CACHE_STORED && specOpts->outArchiveStoreFailed) {
+                *specOpts->outArchiveStoreFailed = YES;
             }
         }
 #else
@@ -17824,6 +17878,170 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
                                          nullptr, preloadedLibraries);
 }
 #endif
+
+@implementation NMV2BinaryArchive
+@synthesize label = _label;
++ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
+- (id<MTLDevice>)device { return _device; }
+- (void)dealloc {
+#if NM_V2_HAS_AIR_CACHE
+    NMV2_LOCK(self) {
+        if (_archive) {
+            nm_air_archive_destroy(_archive);
+            _archive = nullptr;
+        }
+    }
+#endif
+}
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                            error:(NSError **)error {
+#if NM_V2_HAS_AIR_CACHE
+    id<MTLDevice> dev = _device;
+    if (!dev || !descriptor || !descriptor.computeFunction) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid compute pipeline descriptor for binary archive");
+        return NO;
+    }
+    NmV2AirSpecOpts opts{};
+    BOOL storeFailed = NO;
+    opts.storeToArchive = self;
+    opts.outArchiveStoreFailed = &storeFailed;
+    if (descriptor.maxTotalThreadsPerThreadgroup > 0) {
+        opts.csRequiredThreads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
+    }
+    NmAirStageInput stageInput{};
+    if (descriptor.stageInputDescriptor) {
+        MTLStageInputOutputDescriptor *sid = descriptor.stageInputDescriptor;
+        uint32_t usedBufMask = 0u;
+        BOOL anyStageAttr = NO;
+        for (NSUInteger a = 0; a < 31; ++a) {
+            MTLAttributeDescriptor *ad = sid.attributes[a];
+            if (!ad || ad.format == MTLAttributeFormatInvalid) continue;
+            uint32_t fmt = 0u;
+            if (ad.format == MTLAttributeFormatUShort2Normalized) {
+                fmt = NM_STAGE_USHORT2_UNORM;
+            } else if (ad.format == MTLAttributeFormatUChar) {
+                fmt = NM_STAGE_UCHAR;
+            } else {
+                if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported compute stage_in attribute format");
+                return NO;
+            }
+            const NSUInteger bi = ad.bufferIndex;
+            if (bi >= 31) {
+                if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"compute stage_in bufferIndex out of range");
+                return NO;
+            }
+            MTLBufferLayoutDescriptor *bl = sid.layouts[bi];
+            stageInput.attributes[a].format = fmt;
+            stageInput.attributes[a].buffer_index = (uint32_t)bi;
+            stageInput.attributes[a].offset = (uint32_t)ad.offset;
+            stageInput.attributes[a].stride = bl ? (uint32_t)bl.stride : 0u;
+            stageInput.attributes[a].axis = (bl && bl.stepFunction == MTLStepFunctionThreadPositionInGridY) ? 1u : 0u;
+            usedBufMask |= (1u << (uint32_t)bi);
+            anyStageAttr = YES;
+        }
+        if (anyStageAttr) {
+            uint32_t freeSlot = 30u;
+            while (freeSlot > 0u && (usedBufMask & (1u << freeSlot)) != 0u) --freeSlot;
+            stageInput.region_buffer = freeSlot;
+            opts.stageInput = &stageInput;
+        }
+    }
+    id<MTLComputePipelineState> pso =
+        [(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:descriptor.computeFunction
+                                                       linkedFunctions:descriptor.linkedFunctions
+                                                    preloadedLibraries:descriptor.preloadedLibraries
+                                                                 label:descriptor.label
+                                                     localSizeOverride:nullptr
+                                                              specOpts:&opts
+                                                                 error:error];
+    if (!pso || storeFailed) {
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorCompilationFailure
+                                     userInfo:@{NSLocalizedDescriptionKey: @"failed to add compute pipeline to binary archive"}];
+        }
+        return NO;
+    }
+    return YES;
+#else
+    (void)descriptor;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+    return NO;
+#endif
+}
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                           error:(NSError **)error {
+#if NM_V2_HAS_AIR_CACHE
+    id<MTLDevice> dev = _device;
+    if (!dev || !descriptor) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"invalid render pipeline descriptor for binary archive");
+        return NO;
+    }
+    id<MTLRenderPipelineState> pso =
+        [(NMV2DeviceMethods *)dev _newRenderPipelineStateWithDescriptor:descriptor
+                                                                options:MTLPipelineOptionNone
+                                                         storeToArchive:self
+                                                                  error:error];
+    return (pso != nil);
+#else
+    (void)descriptor;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+    return NO;
+#endif
+}
+- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+#if NM_V2_HAS_AIR_CACHE
+    if (!url) {
+        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"binary archive URL is nil");
+        return NO;
+    }
+    uint8_t *bytes = nullptr;
+    size_t size = 0u;
+    NmAirCacheStatus sst = NM_AIR_CACHE_ERR_INVALID;
+    NMV2_LOCK(self) {
+        if (_archive) {
+            sst = nm_air_archive_serialize(_archive, &bytes, &size);
+        }
+    }
+    if (sst != NM_AIR_CACHE_STORED || !bytes || size == 0u) {
+        if (bytes) nm_air_archive_free_bytes(bytes);
+        if (error) {
+            *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                         code:MTLBinaryArchiveErrorInternalError
+                                     userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"binary archive serialize failed (status=%d)", (int)sst]}];
+        }
+        return NO;
+    }
+    NSData *data = [NSData dataWithBytes:bytes length:size];
+    nm_air_archive_free_bytes(bytes);
+    return [data writeToURL:url options:NSDataWritingAtomic error:error];
+#else
+    (void)url;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
+    return NO;
+#endif
+}
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"tile pipelines in binary archive are unsupported");
+    return NO;
+}
+- (BOOL)addMeshRenderPipelineFunctionsWithDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"mesh pipelines in binary archive are unsupported");
+    return NO;
+}
+- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor library:(id<MTLLibrary>)library error:(NSError **)error {
+    (void)descriptor; (void)library;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"standalone functions in binary archive are unsupported");
+    return NO;
+}
+- (BOOL)addLibraryWithDescriptor:(MTLStitchedLibraryDescriptor *)descriptor error:(NSError **)error {
+    (void)descriptor;
+    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"stitched libraries in binary archive are unsupported");
+    return NO;
+}
+@end
 
 @implementation NMV2FunctionConstant
 - (NSString *)name { return _name; }
@@ -20396,36 +20614,6 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 @implementation NMV2Fence
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalFence"; }
 - (id<MTLDevice>)device { return _device; }
-@end
-
-@implementation NMV2BinaryArchive
-+ (const char *)nmV2ReferenceIOGPUClassName { return "_MTLBinaryArchive"; }
-- (id<MTLDevice>)device { return _device; }
-- (NSUInteger)options { return 0; }
-- (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
-                                            error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
-}
-- (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
-                                           error:(NSError **)error {
-    (void)descriptor;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
-}
-- (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
-                          library:(id<MTLLibrary>)library
-                            error:(NSError **)error {
-    (void)descriptor; (void)library;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
-}
-- (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
-    (void)url;
-    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
-    return NO;
-}
 @end
 
 @implementation NMV2CommandQueue
@@ -38576,7 +38764,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          specOpts->bgr10XrTextureMask != 0ULL ||
          specOpts->bgr10XrRenderMask != 0u ||
          specOpts->csRequiredThreads != 0u ||
-         specOpts->stageInput != nullptr);
+         specOpts->stageInput != nullptr ||
+         specOpts->binaryArchives.count > 0 ||
+         specOpts->failOnBinaryArchiveMiss ||
+         specOpts->storeToArchive != nil);
     const BOOL needsCloneCompile =
         hasAirSource && (hasLocalOverride || hasSpecOpts || (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
@@ -38902,6 +39093,14 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         descOpts.csRequiredThreads = (uint32_t)descriptor.maxTotalThreadsPerThreadgroup;
         useDescOpts = YES;
     }
+    if (descriptor.binaryArchives.count > 0) {
+        descOpts.binaryArchives = descriptor.binaryArchives;
+        useDescOpts = YES;
+    }
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0) {
+        descOpts.failOnBinaryArchiveMiss = YES;
+        useDescOpts = YES;
+    }
 #if NM_V2_HAS_AIR_COMPILER
     NmAirStageInput stageInput{};
     if (descriptor.stageInputDescriptor) {
@@ -38982,6 +39181,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error {
+    return [self _newRenderPipelineStateWithDescriptor:descriptor
+                                               options:MTLPipelineOptionNone
+                                        storeToArchive:nil
+                                                 error:error];
+}
+
+- (id<MTLRenderPipelineState>)_newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                            options:(MTLPipelineOption)options
+                                                     storeToArchive:(NMV2BinaryArchive *)storeToArchive
+                                                              error:(NSError **)error {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
@@ -39048,9 +39257,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return has;
     };
     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
-    if (vsResolvedLinked.count > 0 && vsMissingLinked == 0 && vsHasAirSource) {
+    const BOOL hasRenderArchiveOpts =
+        (descriptor.binaryArchives.count > 0 ||
+         (options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0 ||
+         storeToArchive != nil);
+    NmV2AirSpecOpts vsArchOpts{};
+    vsArchOpts.binaryArchives = descriptor.binaryArchives;
+    vsArchOpts.failOnBinaryArchiveMiss = ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0);
+    vsArchOpts.storeToArchive = storeToArchive;
+    const NmV2AirSpecOpts *vsArchPtr = hasRenderArchiveOpts ? &vsArchOpts : nullptr;
+    if (((vsResolvedLinked.count > 0 && vsMissingLinked == 0) || hasRenderArchiveOpts) && vsHasAirSource) {
         NMV2Function *linkedVs = nm_v2_clone_function_for_compile(vsFn);
-        if (!nm_v2_compile_air_function(st, linkedVs, nil, descriptor.vertexLinkedFunctions, error, vsPreloaded)) {
+        if (!nm_v2_compile_air_function_ex(st, linkedVs, nil, descriptor.vertexLinkedFunctions,
+                                           NO, NO, nullptr, error, 1u, nullptr, vsPreloaded, 0u, vsArchPtr)) {
             nm_v2_diag_logf("newRenderPipelineState -> nil (vs linked compile failed vs=%s err=%s)",
                             vsFn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -39082,8 +39301,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         NmV2AirSpecOpts fsSpecOpts{};
         fsSpecOpts.bgr10XrRenderMask = bgr10XrRenderMask;
-        const NmV2AirSpecOpts *fsSpecPtr = (bgr10XrRenderMask != 0u) ? &fsSpecOpts : nullptr;
-        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u || bgr10XrRenderMask != 0u);
+        fsSpecOpts.binaryArchives = descriptor.binaryArchives;
+        fsSpecOpts.failOnBinaryArchiveMiss = ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0);
+        fsSpecOpts.storeToArchive = storeToArchive;
+        const NmV2AirSpecOpts *fsSpecPtr = (bgr10XrRenderMask != 0u || hasRenderArchiveOpts) ? &fsSpecOpts : nullptr;
+        const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u || bgr10XrRenderMask != 0u || hasRenderArchiveOpts);
         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
             fsCompileSamples = pipelineSamples;
             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
@@ -39983,9 +40205,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                              error:(NSError **)error {
-    (void)options;
     if (reflection) *reflection = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+    id<MTLRenderPipelineState> pso = [self _newRenderPipelineStateWithDescriptor:descriptor
+                                                                         options:options
+                                                                  storeToArchive:nil
+                                                                           error:error];
     if (pso && reflection) *reflection = ((NMV2RenderPipelineState *)pso).reflection;
     return pso;
 }
@@ -40304,12 +40528,52 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
+#if NM_V2_HAS_AIR_CACHE
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+        return nil;
+    }
+    const uint32_t chipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+    NmAirArchive *raw = nm_air_archive_create(chipId);
+    if (!raw) {
+        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"failed to allocate binary archive");
+        return nil;
+    }
+    if (descriptor && descriptor.url) {
+        NSError *ioErr = nil;
+        NSData *data = [NSData dataWithContentsOfURL:descriptor.url options:0 error:&ioErr];
+        if (!data) {
+            nm_air_archive_destroy(raw);
+            if (error) {
+                *error = ioErr ?: [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                                      code:MTLBinaryArchiveErrorInvalidFile
+                                                  userInfo:@{NSLocalizedDescriptionKey: @"failed to read binary archive file"}];
+            }
+            return nil;
+        }
+        const NmAirCacheStatus lst = nm_air_archive_load_bytes(raw, (const uint8_t *)data.bytes, data.length);
+        if (lst != NM_AIR_CACHE_STORED) {
+            nm_air_archive_destroy(raw);
+            if (error) {
+                *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+                                             code:MTLBinaryArchiveErrorInvalidFile
+                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"invalid or incompatible binary archive (status=%d)", (int)lst]}];
+            }
+            return nil;
+        }
+    }
+    NMV2BinaryArchive *arch = [[NMV2BinaryArchive alloc] init];
+    arch->_device = (id<MTLDevice>)self;
+    arch->_archive = raw;
+    return arch;
+#else
     (void)descriptor;
-    // Contract 7 honesty: do not return a fake empty binary archive claiming success.
     if (error) {
         *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"MTLBinaryArchive is unsupported");
     }
     return nil;
+#endif
 }
 
 // nm03 P0-1: Populate `_MTLDevice`'s embedded limits struct (read directly by macOS IconRendering /
