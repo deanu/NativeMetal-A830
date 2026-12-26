@@ -27773,6 +27773,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 @end
 
+#include "IndirectCommandBuffer.h"
+
 @implementation NMV2ComputeCommandEncoder
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalComputeCommandEncoder"; }
 - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
@@ -29504,7 +29506,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 21u;
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
-    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 22u;
+    nm_v2_icb_compute(self, nm_v2_icb_snapshot(indirectCommandBuffer, executionRange, YES));
 }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
     static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 23u);
@@ -33044,7 +33046,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 31u;
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
-    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 32u;
+    nm_v2_icb_render(self, nm_v2_icb_snapshot(indirectCommandBuffer, executionRange, NO));
 }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
     static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 33u);
@@ -33657,7 +33659,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; (void)indirectRangeBuffer; sSink = (uint32_t)indirectBufferOffset + 31u;
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
-    static volatile uint32_t sSink = 0; (void)indirectCommandBuffer; sSink = (uint32_t)executionRange.length + 32u;
+    auto commands = nm_v2_icb_snapshot(indirectCommandBuffer, executionRange, NO);
+    [self _push:^(NMV2RenderCommandEncoder *e) { nm_v2_icb_render(e, commands); }];
 }
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
     static volatile uint32_t sSink = 0; (void)sampleBuffer; sSink = (uint32_t)(sampleIndex + (barrier ? 1u : 0u) + 33u);
@@ -40944,18 +40947,16 @@ static void nm_v2_fill_base_limits(id device);
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self bufferBinding:bufferBinding];
 }
-// No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+// CPU replay only. Keep GPU indirect command generation capabilities disabled.
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                                        maxCommandCount:(NSUInteger)maxCount
                                                                options:(MTLResourceOptions)options {
-    (void)descriptor; (void)maxCount; (void)options;
-    return nil;
+    return nm_v2_icb((id<MTLDevice>)self, descriptor, maxCount, options);
 }
 - (id)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
                                     maxCount:(NSUInteger)maxCount
                                      options:(MTLResourceOptions)options {
-    (void)descriptor; (void)maxCount; (void)options;
-    return nil;
+    return nm_v2_icb((id<MTLDevice>)self, descriptor, maxCount, options);
 }
 - (id)newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer {
     (void)buffer;
@@ -41142,6 +41143,8 @@ static void nm_v2_register_spi_protocols(void) {
     const Entry entries[] = {
         {[NMV2CommandQueue class], "MTLCommandQueueSPI"},
         {[NMV2CommandBuffer class], "MTLCommandBufferSPI"},
+        {[NMV2IndirectCommandBuffer class], "MTLResourceSPI"},
+        {[NMV2IndirectCommandBuffer class], "MTLIndirectCommandBufferSPI"},
         {[NMV2Buffer class], "MTLResourceSPI"},
         {[NMV2Buffer class], "MTLBufferSPI"},
         {[NMV2Texture class], "MTLResourceSPI"},
