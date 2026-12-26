@@ -62,6 +62,9 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    /* Opt in only when CS texture(0) has 16 one-level storage views at
+     * set 0 slots 232..247 (cube faces addressed as 2D array layers). */
+    NM_AIR_FLAG_CS_MIP_VIEWS      = 1u << 11,
     NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
 };
 
@@ -96,6 +99,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_ROUND_ROBIN         = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
     NM_AIR_REFL_CS_HAS_BARRIER         = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
     NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 23, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
+    NM_AIR_REFL_CS_MIP_VIEWS           = 1u << 25, /* Populate all 16 CS texture(0) views. */
     NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 24, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
 };
 

@@ -5336,6 +5336,70 @@ static bool test_sample_levels(ir3_compiler *ir3, const char *name, bool fragmen
     return true;
 }
 
+static bool test_mip_write(ir3_compiler *ir3, unsigned dim, bool array, bool enable, unsigned slot = 0) {
+    ModBuilder m;
+    const auto tv = m.t_void(), u = m.t_int(32), rgba = m.t_vec(u, 4);
+    const auto coord = dim == 1 ? u : m.t_vec(u, dim == 3 ? 3 : 2);
+    const std::string shape = (dim == 4 ? "cube" : std::to_string(dim) + "d") +
+                              (array ? "_array" : std::string{});
+    const auto tp = m.t_ptr(m.t_opaque("struct._texture_" + shape + "_t"), 1);
+    const auto one = m.add_const_int(u, 1), write = m.add_const_int(u, 2);
+    const auto tag = m.add_const_agg(rgba, {one,one,one,one});
+    std::vector<uint32_t> sig{tp,coord};
+    if (dim == 4) sig.push_back(u);
+    if (array) sig.push_back(u);
+    sig.push_back(rgba);
+    if (dim != 1) sig.push_back(u);
+    sig.push_back(u);
+    auto wr = m.add_func("air.write_texture_" + shape + ".u.v4i32", m.t_fn(tv,sig), true);
+    auto f = m.add_func("dimensions_write", m.t_fn(tv,{tp,coord,u}), false);
+    m.begin_func_body(f, 1);
+    const auto &args = m.mod.functions[f].arg_value_ids;
+    AirInst c{};
+    c.kind = InstKind::Call;
+    c.type_id = tv;
+    c.callee_val_id = m.mod.functions[wr].value_id;
+    c.operands = {args[0],args[1]};
+    if (dim == 4) c.operands.push_back(write); // face 2
+    if (array) c.operands.push_back(one);
+    c.operands.push_back(tag);
+    if (dim != 1) c.operands.push_back(args[2]); // dynamic level
+    c.operands.push_back(write);
+    m.emit(f, 0, c, false);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_name = "dimensions_write";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    AirArgMeta tex{};
+    tex.kind = AirArgKind::Texture;
+    tex.has_location_index = true;
+    tex.location_index = slot;
+    tex.tex_dim = dim;
+    tex.tex_array = array;
+    tex.access = NM_AIR_ACCESS_WRITE;
+    ep.inputs = {tex, make_sys_arg(1, AirArgKind::ThreadPosInGrid),
+                 make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup)};
+    LoweringOptions opts{};
+    opts.cs_mip_views = enable;
+    opts.capture_nir = opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    const bool expect = enable && dim != 1 && slot == 0;
+    const auto &n = r.nir_text;
+    if (r.status != NM_AIR_OK || !!(r.reflection.flags & NM_AIR_REFL_CS_MIP_VIEWS) != expect ||
+        (n.find("000000e8") != std::string::npos) != expect ||
+        (expect && n.find("umin") == std::string::npos) ||
+        r.disasm_text.find("stib") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] %s mip views=%d slot=%u %s\n%s\n%s\n",
+                     shape.c_str(), enable, slot, r.error_detail.c_str(), n.c_str(), r.disasm_text.c_str());
+        return false;
+    }
+    return true;
+}
+
 static bool test_image_fence(ir3_compiler *ir3, bool fp) {
     ModBuilder m;
     const auto tv = m.t_void(), u = m.t_int(32), xy = m.t_vec(u, 2);
@@ -5473,6 +5537,12 @@ int main() {
     if (!gen8) return 1;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;
+    for (unsigned dim : {1,2,3,4}) {
+        if (!test_mip_write(gen8, dim, false, true)) ++failures;
+        if (dim != 3 && !test_mip_write(gen8, dim, true, true)) ++failures;
+    }
+    if (!test_mip_write(gen8, 2, false, false)) ++failures;
+    if (!test_mip_write(gen8, 2, false, true, 1)) ++failures;
     for (const char *grad : {"air.sample_texture_2d_grad.v4f32", "air.sample_texture_2d.grad.v4f32"})
         if (!test_sample_levels(gen8, grad, false)) ++failures;
     if (!test_sample_levels(gen8, "air.sample_texture_2d_grad.v4f32", false, true)) ++failures;
