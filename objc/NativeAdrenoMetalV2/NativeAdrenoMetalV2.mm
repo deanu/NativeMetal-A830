@@ -2664,7 +2664,7 @@ struct NMV2AirInFlightCompile {
     dispatch_source_t _ioSurfaceSweepTimer;
     dispatch_source_t _ioSurfaceMemPressureSource;
     NSObject *_ioSurfaceTimerLock;
-    NSMutableDictionary<NSString *, id> *_pipelineCache;
+    NSMutableDictionary *_pipelineCache;
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
@@ -9981,6 +9981,7 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
     // frees it; see nm_v2_clone_compiled_function().
     NMV2Function *_airCompiledOwner;
 #endif
+    uint64_t _stageSerial;
 }
 @property(copy, nullable) NSString *label;
 - (const void *)bitCodeHash;
@@ -10099,6 +10100,8 @@ struct NMV2ArgBufTable {
 }
 @property(copy, nullable) NSString *label;
 @end
+
+#include "PipelineKey.h"
 
 struct NMV2XRMasks {
     uint64_t packed = 0, words = 0, srgb = 0;
@@ -17600,6 +17603,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (fn->_hasAirCompiled) {
             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
             fn->_airCompiledOwner = nil;
+            fn->_stageSerial = 0;
             fn->_hasAirCompiled = NO;
         }
         fn->_airCompiled = compiled;
@@ -19421,6 +19425,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
     }
 #endif
+    fn->_stageSerial = src->_stageSerial;
     return fn;
 }
 
@@ -19473,6 +19478,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
                 dropped = _specializedFuncCache; // released after the lock is dropped
                 _specializedFuncCache = [[NSMutableDictionary alloc] init];
             }
+            static std::atomic<uint64_t> nextSerial{1};
+            fn->_stageSerial = nextSerial.fetch_add(1, std::memory_order_relaxed);
             _specializedFuncCache[cacheKey] = fn;
         }
     }
@@ -34152,7 +34159,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (void)unloadShaderCaches {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st) return;
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
     NMV2_LOCK(st) {
         if (st->_pipelineCache.count > 0u) {
@@ -38777,6 +38784,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         (localSizeOverride != nullptr) &&
         (localSizeOverride[0] != 0u || localSizeOverride[1] != 0u || localSizeOverride[2] != 0u);
     NMV2Function *fn = (NMV2Function *)computeFunction;
+    NSData *earlyKey = nil;
+#if NM_V2_HAS_AIR_COMPILER
+    // All specializations, including archive checks, still take the full path.
+    if (!specOpts && !hasLocalOverride && !linkedFunctions && !preloadedLibraries.count &&
+        !label && fn->_stageSerial) {
+        earlyKey = [NSData dataWithBytes:&fn->_stageSerial length:sizeof(fn->_stageSerial)];
+        NMV2_LOCK(st) {
+            if (id hit = st->_pipelineCache[earlyKey]) return hit;
+        }
+    }
+#endif
     std::vector<uint8_t> linkedHashes;
     uint32_t missingLinked = 0;
     NSArray<NMV2Function *> *resolvedLinked = nm_v2_collect_linked_functions(
@@ -38789,6 +38807,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_metallibData && fn->_metallibData.length > 0) ||
             (fn->_glirData && fn->_glirData.length > 0) ||
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+    }
+    if (!hasAirSource && specOpts && specOpts->failOnBinaryArchiveMiss) {
+        if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+            code:MTLBinaryArchiveErrorCompilationFailure userInfo:nil];
+        return nil;
     }
     const BOOL hasSpecOpts = (specOpts != nullptr) &&
         (specOpts->cubicSamplerMask != 0u ||
@@ -38893,6 +38916,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const uint64_t xrExtra[] = {specOpts ? specOpts->bgra10XrTextureMask : 0,
                                     specOpts ? specOpts->xrSrgbTextureMask : 0};
         CC_SHA256_Update(&ctx, xrExtra, sizeof(xrExtra));
+#if NM_V2_HAS_AIR_COMPILER
+        if (specOpts && specOpts->stageInput)
+            CC_SHA256_Update(&ctx, specOpts->stageInput, sizeof(*specOpts->stageInput));
+#endif
         CC_SHA256_Final(specHash, &ctx);
     }
     uint8_t cacheDigest[16]{};
@@ -38911,7 +38938,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         return nil;
     }
-    NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
+    id cacheKey = earlyKey ?: (id)[NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
     NMV2_LOCK(st) {
         id cached = st->_pipelineCache[cacheKey];
         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
@@ -39048,7 +39075,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_stageInLayout = *specOpts->stageInput;
     }
 #endif
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
     NMV2_LOCK(st) {
         if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
             dropPipelines = st->_pipelineCache;
@@ -39075,6 +39102,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                              error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
+    if (options & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+        // The function-only API supplies no archives.
+        if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+            code:MTLBinaryArchiveErrorCompilationFailure userInfo:nil];
+        return nil;
+    }
     id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:computeFunction error:error];
     if (pso && reflection) *reflection = ((NMV2ComputePipelineState *)pso).reflection;
     return pso;
@@ -39269,6 +39302,53 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         fsFn = (NMV2Function *)descriptor.fragmentFunction;
     }
 
+    NSData *earlyKey = nil;
+#if NM_V2_HAS_AIR_COMPILER
+    // Use the existing bounded per-device dictionary and its eviction lock. An
+    // archive lookup/store must run even if a matching ordinary PSO is resident.
+    if (!storeToArchive && !descriptor.binaryArchives.count && options == MTLPipelineOptionNone &&
+        !synthesizedEmptyDepthFs && vsFn->_stageSerial && fsFn->_stageSerial &&
+        !descriptor.label && !descriptor.vertexLinkedFunctions && !descriptor.fragmentLinkedFunctions &&
+        !descriptor.vertexPreloadedLibraries.count && !descriptor.fragmentPreloadedLibraries.count) {
+        auto enabled = [&](const char *name) {
+            SEL sel = sel_registerName(name);
+            return [descriptor respondsToSelector:sel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, sel);
+        };
+        if (!enabled("isLogicOperationEnabled") && !enabled("openGLModeEnabled")) {
+            NMV2RenderKey k{};
+            k.vs = vsFn->_stageSerial;
+            k.fs = fsFn->_stageSerial;
+            k.packed = inputs.packed;
+            k.words = inputs.words;
+            k.srgb = inputs.srgb;
+            k.samples = descriptor.rasterSampleCount;
+            k.depth = descriptor.depthAttachmentPixelFormat;
+            k.stencil = descriptor.stencilAttachmentPixelFormat;
+            k.topology = descriptor.inputPrimitiveTopology;
+            k.coverage = descriptor.isAlphaToCoverageEnabled;
+            k.alphaOne = descriptor.isAlphaToOneEnabled;
+            k.raster = descriptor.isRasterizationEnabled;
+            for (unsigned i = 0; i < 8; ++i) {
+                auto c = descriptor.colorAttachments[i];
+                k.colors[i] = {c.pixelFormat, c.writeMask, (uint64_t)c.isBlendingEnabled,
+                    c.sourceRGBBlendFactor, c.destinationRGBBlendFactor, c.rgbBlendOperation,
+                    c.sourceAlphaBlendFactor, c.destinationAlphaBlendFactor, c.alphaBlendOperation};
+            }
+            if (auto vd = descriptor.vertexDescriptor) {
+                k.hasVertexDescriptor = 1;
+                for (unsigned i = 0; i < 31; ++i) {
+                    auto a = vd.attributes[i];
+                    auto l = vd.layouts[i];
+                    k.vertex[i] = {a.format, a.offset, a.bufferIndex, l.stride, l.stepFunction, l.stepRate};
+                }
+            }
+            earlyKey = [NSData dataWithBytes:&k length:k.size()];
+            NMV2_LOCK(st) {
+                if (id hit = st->_pipelineCache[earlyKey]) return hit;
+            }
+        }
+    }
+#endif
     std::vector<uint8_t> linkedHashes;
     uint32_t vsMissingLinked = 0, fsMissingLinked = 0;
     NSArray *vsPreloaded = descriptor.vertexPreloadedLibraries;
@@ -39293,6 +39373,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         return has;
     };
     const BOOL vsHasAirSource = fnHasAirSource(vsFn);
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) &&
+        (!vsHasAirSource || (!synthesizedEmptyDepthFs && !fnHasAirSource(fsFn)))) {
+        if (error) *error = [NSError errorWithDomain:MTLBinaryArchiveDomain
+            code:MTLBinaryArchiveErrorCompilationFailure userInfo:nil];
+        return nil;
+    }
     const BOOL hasRenderArchiveOpts =
         (descriptor.binaryArchives.count > 0 ||
          (options & MTLPipelineOptionFailOnBinaryArchiveMiss) != 0 ||
@@ -39803,7 +39889,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         keyBuf[3u + i * 2u] = kHexDigits[(cacheDigest[i] >> 4u) & 0xFu];
         keyBuf[4u + i * 2u] = kHexDigits[cacheDigest[i] & 0xFu];
     }
-    NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
+    id cacheKey = earlyKey ?: (id)[[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
     NMV2_LOCK(st) {
         id cached = st->_pipelineCache[cacheKey];
         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
@@ -40222,7 +40308,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
     NMV2_LOCK(st) {
         if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
             dropPipelines = st->_pipelineCache;
