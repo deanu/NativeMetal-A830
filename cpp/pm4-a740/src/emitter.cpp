@@ -774,6 +774,7 @@ enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
         case NM_FMT_R32_UINT:
         case NM_FMT_RG16_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
@@ -6663,9 +6664,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                 }
                 const uint64_t tex_pixel_va = tex_ubwc ? (cp.tex_va + tex_ubwc_layout.pixel_offset) : cp.tex_va;
-                // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
-                const enum a6xx_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
-                const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
+                // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4),
+                // and reinterpret RGB9E5_FLOAT as R32_UINT per Mesa tu_clear_blit.cc:2302 (A2D cannot copy E5B9G9R9).
+                const bool rgb9e5_as_u32 = (cp.pixel_format == NM_FMT_RGB9E5_FLOAT);
+                const uint16_t eff_copy_nm_fmt = rgb9e5_as_u32 ? NM_FMT_R32_UINT : cp.pixel_format;
+                const enum a6xx_2d_ifmt raw_ifmt = rgb9e5_as_u32
+                    ? R2D_INT32
+                    : ((fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt);
+                const enum a6xx_format copy_hw_fmt = rgb9e5_as_u32
+                    ? FMT6_32_UINT
+                    : map_a2d_raw_copy_fmt(hw_fmt);
                 const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : fmt_swap;
 
                 const bool src_ubwc = (!b2t) && tex_ubwc;
@@ -6710,8 +6718,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (st != NM_EMIT_OK) return st;
                 st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
                     NM_PM4_CHIP,
-                    .half_precision = map_a2d_is_half_precision(cp.pixel_format),
-                    .ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format),
+                    .half_precision = map_a2d_is_half_precision(eff_copy_nm_fmt),
+                    .ifmt_type = map_a2d_output_ifmt_type(eff_copy_nm_fmt),
                     .color_format = map_a2d_sp_fmt(copy_hw_fmt),
                     .srgb = false,
                     .mask = 0xFu));
@@ -6719,7 +6727,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                 enum a3xx_color_swap tpl_src_swap = src_swap;
                 const enum a6xx_format tpl_src_fmt =
-                    map_a2d_src_fmt(cp.pixel_format, src_tile, copy_hw_fmt, tpl_src_swap);
+                    map_a2d_src_fmt(eff_copy_nm_fmt, src_tile, copy_hw_fmt, tpl_src_swap);
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     NM_PM4_CHIP,
                     .color_format = tpl_src_fmt,
@@ -6841,11 +6849,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
-                // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
-                // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
+                // Mesa tu_clear_blit.cc:2289-2303 (#240.4): reinterpret same-format raw SNORM8 as UNORM8
+                // and RGB9E5_FLOAT as R32_UINT (A2D cannot copy E5B9G9R9 natively).
+                const bool rgb9e5_copy = (src_fmt == NM_FMT_RGB9E5_FLOAT && dst_fmt == NM_FMT_RGB9E5_FLOAT);
+                const uint16_t eff_src_nm_fmt = rgb9e5_copy ? NM_FMT_R32_UINT : src_fmt;
+                const uint16_t eff_dst_nm_fmt = rgb9e5_copy ? NM_FMT_R32_UINT : dst_fmt;
+                if (rgb9e5_copy) {
+                    src_ifmt = R2D_INT32;
+                    dst_ifmt = R2D_INT32;
+                }
                 const bool raw_snorm_copy = (raw_src_fmt == raw_dst_fmt);
-                const auto hw_src_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
-                const auto hw_dst_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
+                const auto hw_src_fmt = rgb9e5_copy ? FMT6_32_UINT
+                                                    : (raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt);
+                const auto hw_dst_fmt = rgb9e5_copy ? FMT6_32_UINT
+                                                    : (raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt);
                 bool src_ubwc = false, dst_ubwc = false;
                 const auto src_tile = map_tile_mode(src_layout, src_ubwc);
                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);
@@ -6920,8 +6937,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                 const auto sp_out = SP_A2D_OUTPUT_INFO(
                     NM_PM4_CHIP,
-                    .half_precision = map_a2d_is_half_precision(dst_fmt),
-                    .ifmt_type = map_a2d_output_ifmt_type(dst_fmt),
+                    .half_precision = map_a2d_is_half_precision(eff_dst_nm_fmt),
+                    .ifmt_type = map_a2d_output_ifmt_type(eff_dst_nm_fmt),
                     .color_format = map_a2d_sp_fmt(hw_dst_fmt),
                     .srgb = dst_srgb,
                     .mask = 0xFu,
@@ -6934,7 +6951,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
                 const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR) ? WZYX : dst_swap;
                 const enum a6xx_format tpl_src_fmt =
-                    map_a2d_src_fmt(src_fmt, src_tile, hw_src_fmt, eff_src_swap);
+                    map_a2d_src_fmt(eff_src_nm_fmt, src_tile, hw_src_fmt, eff_src_swap);
 
                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
                     NM_PM4_CHIP,

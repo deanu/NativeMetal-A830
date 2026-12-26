@@ -744,6 +744,7 @@ static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
         case NM_FMT_RG16_UINT:
         case NM_FMT_RG32_UINT:
         case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGB10A2_UINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA32_UINT:
             return YES;
@@ -23615,7 +23616,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     enc->_cmdBuf = self;
     enc->_dispatchType = dispatchType;
     enc->_csBindlessDirty = YES;
+    if (_batch) {
+        nm_v2_batch_set_compute_concurrent(_batch, dispatchType == MTLDispatchTypeConcurrent ? 1u : 0u);
+    }
     return enc;
+}
+- (nullable id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)resourceStatePassDescriptor {
+    (void)resourceStatePassDescriptor;
+    NM_V2_NOTE_UNSUPPORTED("resourceStateCommandEncoderWithDescriptor:");
+    return nil;
+}
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
+    NM_V2_NOTE_UNSUPPORTED("accelerationStructureCommandEncoder");
+    return nil;
+}
+- (nullable id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("accelerationStructureCommandEncoderWithDescriptor:");
+    return nil;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType
                                                        substreamCount:(uint32_t)substreamCount {
@@ -27312,6 +27330,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 - (void)insertCompressedTextureReinterpretationFlush {}
 - (void)insertUncompressedToCompressedFlush {}
 - (void)endEncoding {
+    if (_cmdBuf && _cmdBuf->_batch && _dispatchType == MTLDispatchTypeConcurrent) {
+        nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 0u);
+    }
     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
         _boundTransientBuffers[i] = nil;
     }
@@ -39139,6 +39160,37 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
     NSError *err = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"mesh render pipelines are not supported");
     if (completionHandler) completionHandler(nil, nil, err);
+}
+
+- (nullable id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
+    (void)function;
+    NM_V2_NOTE_UNSUPPORTED("device functionHandleWithFunction:");
+    return nil;
+}
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("accelerationStructureSizesWithDescriptor:");
+    return MTLAccelerationStructureSizes{0, 0, 0};
+}
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size {
+    (void)size;
+    NM_V2_NOTE_UNSUPPORTED("newAccelerationStructureWithSize:");
+    return nil;
+}
+- (nullable id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("newAccelerationStructureWithDescriptor:");
+    return nil;
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size {
+    (void)size;
+    NM_V2_NOTE_UNSUPPORTED("heapAccelerationStructureSizeAndAlignWithSize:");
+    return MTLSizeAndAlign{0, 0};
+}
+- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor {
+    (void)descriptor;
+    NM_V2_NOTE_UNSUPPORTED("heapAccelerationStructureSizeAndAlignWithDescriptor:");
+    return MTLSizeAndAlign{0, 0};
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor {

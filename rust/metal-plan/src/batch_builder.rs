@@ -444,6 +444,9 @@ enum PlannedOp {
         /// Index into `PlanArenas::compute_pipelines`.
         pipeline: u32,
     },
+    SetComputeConcurrent {
+        enabled: bool,
+    },
     DispatchCompute { dispatch: usize },
     DispatchComputeIndirect {
         indirect_buffer: NmResourceToken,
@@ -2419,6 +2422,12 @@ impl CommandPlan {
         self.explicit_barrier_scoped(flush_cache, invalidate_cache, fb_fetch_only, false);
     }
 
+    /// Enables or disables Metal `MTLDispatchTypeConcurrent` mode for subsequent compute
+    /// dispatches until the next explicit memory barrier or encoder end.
+    pub fn set_compute_concurrent(&mut self, enabled: bool) {
+        self.ops.push(PlannedOp::SetComputeConcurrent { enabled });
+    }
+
     pub fn explicit_barrier_scoped(
         &mut self,
         flush_cache: bool,
@@ -3110,7 +3119,25 @@ impl CommandPlan {
         let resolve_atts = &mut scratch.resolve_atts;
         let pass_att_domains = &mut scratch.pass_att_domains;
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
+        let mut compute_concurrent = false;
+        let mut concurrent_synced_toks: Vec<u64> = Vec::new();
         for (op_idx, &op) in self.ops.iter().enumerate() {
+            if !matches!(
+                op,
+                PlannedOp::SetComputeConcurrent { .. }
+                    | PlannedOp::BindComputePipeline { .. }
+                    | PlannedOp::DispatchCompute { .. }
+                    | PlannedOp::DispatchComputeIndirect { .. }
+                    | PlannedOp::SetComputeBindless { .. }
+                    | PlannedOp::SetGraphicsConstants { stage: 5, .. }
+                    | PlannedOp::SetGraphicsConstantsIndirect { stage: 5, .. }
+                    | PlannedOp::SetShaderUbo { stage: 5, .. }
+                    | PlannedOp::UseResource { .. }
+                    | PlannedOp::ExplicitBarrier { .. }
+            ) {
+                compute_concurrent = false;
+                concurrent_synced_toks.clear();
+            }
             if !matches!(op, PlannedOp::DrawIndexedPrimitives { .. }) {
                 last_ib_read = None;
             }
@@ -4838,15 +4865,22 @@ impl CommandPlan {
                     for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         ref_indices.push((idx, access));
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            tok,
-                            stage_mask::COMPUTE,
-                            access,
-                        );
+                        if compute_concurrent && concurrent_synced_toks.contains(&tok.id) {
+                            let _ = hazards.record_access(registry, tok, stage_mask::COMPUTE, access);
+                        } else {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                tok,
+                                stage_mask::COMPUTE,
+                                access,
+                            );
+                            if compute_concurrent {
+                                concurrent_synced_toks.push(tok.id);
+                            }
+                        }
                     }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -4898,15 +4932,22 @@ impl CommandPlan {
                         5 => stage_mask::COMPUTE,
                         _ => stage_mask::ALL_COMMANDS,
                     };
-                    emit_barrier_if_needed(
-                        hazards,
-                        &mut commands,
-                        cur_pass_id,
-                        cur_pass_unsplittable,
-                        buffer,
-                        ubo_stage,
-                        ACCESS_READ,
-                    );
+                    if stage == 5 && compute_concurrent && concurrent_synced_toks.contains(&buffer.id) {
+                        let _ = hazards.record_access(registry, buffer, ubo_stage, ACCESS_READ);
+                    } else {
+                        emit_barrier_if_needed(
+                            hazards,
+                            &mut commands,
+                            cur_pass_id,
+                            cur_pass_unsplittable,
+                            buffer,
+                            ubo_stage,
+                            ACCESS_READ,
+                        );
+                        if stage == 5 && compute_concurrent {
+                            concurrent_synced_toks.push(buffer.id);
+                        }
+                    }
                     let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -5351,8 +5392,17 @@ impl CommandPlan {
                         });
                     }
                 }
+                PlannedOp::SetComputeConcurrent { enabled } => {
+                    compute_concurrent = enabled;
+                    concurrent_synced_toks.clear();
+                }
                 PlannedOp::DispatchCompute { dispatch } => {
-                    let DirectDispatch { grid, bindless_pool, bound_resources, push_constants } =
+                    let DirectDispatch {
+                        grid,
+                        bindless_pool,
+                        bound_resources,
+                        push_constants,
+                    } =
                         *arenas.dispatches.get(dispatch).ok_or_else(|| {
                             note_reject_detail(format!(
                                 "op={op_idx} field=dispatch index={dispatch} available={}",
@@ -5382,15 +5432,25 @@ impl CommandPlan {
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         bound_indices.push((ridx, mask));
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            tok,
-                            stage_mask::COMPUTE,
-                            mask,
-                        );
+                        if compute_concurrent && concurrent_synced_toks.contains(&tok.id) {
+                            // Inside a Metal `MTLDispatchTypeConcurrent` section, dispatches execute
+                            // concurrently without implicit intra-group barriers; still record the
+                            // access so any subsequent barrier, pass, or blit synchronizes properly.
+                            let _ = hazards.record_access(registry, tok, stage_mask::COMPUTE, mask);
+                        } else {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                tok,
+                                stage_mask::COMPUTE,
+                                mask,
+                            );
+                            if compute_concurrent {
+                                concurrent_synced_toks.push(tok.id);
+                            }
+                        }
                     }
                     let pay_off = payload.len() as u32;
                     let pay_len = push_constants.len() as u32;
@@ -5521,15 +5581,22 @@ impl CommandPlan {
                     for &(tok, mask) in bound_resources {
                         let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
                         bound_indices.push((ridx, mask));
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            tok,
-                            stage_mask::COMPUTE,
-                            mask,
-                        );
+                        if compute_concurrent && concurrent_synced_toks.contains(&tok.id) {
+                            let _ = hazards.record_access(registry, tok, stage_mask::COMPUTE, mask);
+                        } else {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                tok,
+                                stage_mask::COMPUTE,
+                                mask,
+                            );
+                            if compute_concurrent {
+                                concurrent_synced_toks.push(tok.id);
+                            }
+                        }
                     }
                     let pay_off = payload.len() as u32;
                     let pay_len = push_constants.len() as u32;
@@ -9637,5 +9704,88 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn concurrent_compute_omits_intra_group_barriers_until_explicit_barrier_or_end() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let shader = reg_buf(&mut reg, 11, 256);
+        let pool = reg_buf(&mut reg, 12, 4096);
+
+        let make_plan = |concurrent: bool, explicit_mid_barrier: bool| {
+            let mut plan = CommandPlan::new(30, BackendKind::XnuAdreno, 0, 0);
+            plan.set_compute_concurrent(concurrent);
+            plan.bind_compute_pipeline(shader, 0, 4, 4, 0, 0);
+            plan.set_compute_bindless_with_refs(
+                0,
+                pool,
+                vec![(buf, ACCESS_READ | ACCESS_WRITE)],
+            )
+            .unwrap();
+            plan.set_shader_ubo(5, 0, buf, 0, 64).unwrap();
+            plan.dispatch_compute(
+                [1, 1, 1],
+                [64, 1, 1],
+                None,
+                vec![(buf, ACCESS_READ | ACCESS_WRITE)],
+                Vec::new(),
+            );
+            if explicit_mid_barrier {
+                plan.explicit_barrier_scoped(true, true, false, false);
+            }
+            plan.set_compute_bindless_with_refs(
+                0,
+                pool,
+                vec![(buf, ACCESS_READ | ACCESS_WRITE)],
+            )
+            .unwrap();
+            plan.set_shader_ubo(5, 0, buf, 0, 64).unwrap();
+            plan.dispatch_compute(
+                [1, 1, 1],
+                [64, 1, 1],
+                None,
+                vec![(buf, ACCESS_READ | ACCESS_WRITE)],
+                Vec::new(),
+            );
+            plan.set_compute_concurrent(false);
+            plan.dispatch_compute(
+                [1, 1, 1],
+                [64, 1, 1],
+                None,
+                vec![(buf, ACCESS_READ | ACCESS_WRITE)],
+                Vec::new(),
+            );
+            let mut cache = CacheOwnershipTracker::default();
+            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+            let (cmds, _) = decode_batch(&frozen.batch_bytes);
+            cmds.to_vec()
+        };
+
+        let count_barriers_between_dispatches = |cmds: &[NmCommandRecord]| {
+            let d_pos: Vec<usize> = cmds
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| (c.opcode == CommandOpcode::DispatchCompute as u16).then_some(i))
+                .collect();
+            assert_eq!(d_pos.len(), 3);
+            let b01 = cmds[d_pos[0]..d_pos[1]]
+                .iter()
+                .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
+                .count();
+            let b12 = cmds[d_pos[1]..d_pos[2]]
+                .iter()
+                .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
+                .count();
+            (b01, b12)
+        };
+
+        // Serial encoder: emits barrier(s) before both dispatch #2 and dispatch #3.
+        let (ser01, ser12) = count_barriers_between_dispatches(&make_plan(false, false));
+        assert!(ser01 >= 1 && ser12 == 1, "serial expected (>=1, 1), got ({ser01}, {ser12})");
+        // Concurrent encoder: 0 barriers inside concurrent group, 1 barrier after ending concurrent mode.
+        assert_eq!(count_barriers_between_dispatches(&make_plan(true, false)), (0, 1));
+        // Concurrent encoder with explicit memoryBarrier: exact 1 explicit barrier, plus post-concurrent barrier.
+        assert_eq!(count_barriers_between_dispatches(&make_plan(true, true)), (1, 1));
     }
 }

@@ -527,6 +527,10 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
             out_dw[0] = u10_unorm(c[0]) | (u10_unorm(c[1]) << 10u) |
                         (u10_unorm(c[2]) << 20u) | (u2_unorm(c[3]) << 30u);
             break;
+        case NM_FMT_RGB10A2_UINT:
+            out_dw[0] = (clear_bits[0] & 0x3FFu) | ((clear_bits[1] & 0x3FFu) << 10u) |
+                        ((clear_bits[2] & 0x3FFu) << 20u) | ((clear_bits[3] & 0x3u) << 30u);
+            break;
         case NM_FMT_RG11B10_FLOAT:
             out_dw[0] = float32_to_uf11(c[0]) | (float32_to_uf11(c[1]) << 11u) |
                         (float32_to_uf10(c[2]) << 22u);
@@ -1087,6 +1091,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_RG16_SINT:
         case NM_FMT_RGBA16_UINT:
         case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGB10A2_UINT:
             return R2D_INT16;
         case NM_FMT_R32_UINT:
         case NM_FMT_R32_SINT:
@@ -1100,11 +1105,14 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
         case NM_FMT_RGBA16_FLOAT:
         case NM_FMT_RGB10A2_UNORM:
         case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_BGR10_XR_UNORM:
+        case NM_FMT_BGR10_XR_SRGB:
         case NM_FMT_RG11B10_FLOAT:
             return R2D_FLOAT16;
         case NM_FMT_R16_UNORM:
         case NM_FMT_RG16_UNORM:
         case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGB9E5_FLOAT:
         case NM_FMT_R32_FLOAT:
         case NM_FMT_RG32_FLOAT:
         case NM_FMT_RGBA32_FLOAT:
