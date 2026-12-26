@@ -5411,9 +5411,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (st != NM_EMIT_OK) return st;
                 }
 
-                const uint32_t marker = pack_set_marker(RM6_COMPUTE);
-                st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
-                if (st != NM_EMIT_OK) return st;
+                if (!same_grid || cs_instrlen_wa) {
+                    const uint32_t marker = pack_set_marker(RM6_COMPUTE);
+                    st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+                    if (st != NM_EMIT_OK) return st;
+                }
 
                 if (!same_grid) {
                     // SP_CS_NDRANGE_0..6 (A7XX: 0xa9d4..0xa9da)
