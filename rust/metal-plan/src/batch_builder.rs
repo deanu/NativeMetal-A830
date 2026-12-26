@@ -1349,7 +1349,7 @@ impl CommandPlan {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
-        if bindings.len() > 16 || attrs.len() > 16 {
+        if bindings.len() > 32 || attrs.len() > 32 {
             return Err(EmitStatus::InvalidArgument.into());
         }
         if !binding_sizes.is_empty() && binding_sizes.len() != bindings.len() {
