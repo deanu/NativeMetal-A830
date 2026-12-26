@@ -2825,8 +2825,16 @@ fn resource_create_view_impl(
             return NM_V2_ERR_UNSUPPORTED;
         }
     } else if view_layout != ImageLayout::Linear as u16 {
-        g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
-        return NM_V2_ERR_UNSUPPORTED;
+        let external_ubwc_ok = view_layout == ImageLayout::Ubwc4 as u16
+            && parent_kind == ResourceKind::ExternalIoSurface as u16
+            && view_kind == ResourceKind::ExternalIoSurface as u16
+            && (byte_offset & 4095) == 0
+            && metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
+                .is_some_and(|u| u.pixel_pitch == stride_bytes && view_size_bytes >= u.total_bo_bytes);
+        if !external_ubwc_ok {
+            g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
+            return NM_V2_ERR_UNSUPPORTED;
+        }
     }
     if let Err(status) = validate_compressed_storage(pixel_format, view_layout, width, height, stride_bytes, view_size_bytes) {
         return status;
