@@ -71,7 +71,7 @@ def delta(a, b):
 
 def jobs():
     s = command('sysctl', '-n', 'machdep.sm8750_gpu_memory')
-    return {p: int(v) for p, v in re.findall('^(WindowServer|NeteaseMusic Hel|WorkBuddy Helper|System Settings|Safari|com.apple.WebKit)\\[\\d+\\].*?jobs (\\d+)', s, re.M)}
+    return {p: int(v) for p, v in re.findall('^(WindowServer|NeteaseMusic Hel|WorkBuddy Helper|System Settings|App Store|Safari|com.apple.WebKit)\\[\\d+\\].*?jobs (\\d+)', s, re.M)}
 
 def pct(v, p):
     return round(sorted(v)[math.ceil(p * len(v)) - 1], 2) if v else None
@@ -85,7 +85,8 @@ def show(app):
             return w[0]
         time.sleep(0.05)
     return None
-names = {'Safari': ['Safari', 'Safari浏览器'], 'WorkBuddy': ['WorkBuddy'], 'NeteaseMusic': ['网易云音乐', 'NeteaseMusic'], 'System Settings': ['系统设置', 'System Settings']}
+APPS = ('App Store', 'NeteaseMusic', 'WorkBuddy', 'System Settings', 'Safari')
+names = {'App Store': ['App Store'], 'Safari': ['Safari', 'Safari浏览器'], 'WorkBuddy': ['WorkBuddy'], 'NeteaseMusic': ['网易云音乐', 'NeteaseMusic'], 'System Settings': ['系统设置', 'System Settings']}
 absolute = f(c.CDLL(None), 'mach_absolute_time', c.c_uint64)
 
 def measure(tag, duration, act=None):
@@ -196,7 +197,7 @@ def main():
     initial = snapshot()
     if len(initial) != 10:
         raise RuntimeError('missing health counters')
-    log(case='start', os_build=command('sw_vers','-buildVersion'), time=time.strftime('%F %T'), refresh=dp()['refresh-mhz'] / 1000, stage=command('defaults', 'read', 'com.apple.WindowManager', 'GloballyEnabled'), post=cg.CGPreflightPostEventAccess(), health=initial)
+    log(case='start', apps=APPS, os_build=command('sw_vers','-buildVersion'), time=time.strftime('%F %T'), refresh=dp()['refresh-mhz'] / 1000, stage=command('defaults', 'read', 'com.apple.WindowManager', 'GloballyEnabled'), post=cg.CGPreflightPostEventAccess(), health=initial)
     server = HTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     sp.run(['open', '-a', 'Safari', 'http://127.0.0.1:%d%s' % (server.server_port, token)], check=True)
@@ -217,7 +218,7 @@ def main():
     server.shutdown()
     server.server_close()
     apps = []
-    for app in ['NeteaseMusic', 'WorkBuddy', 'System Settings', 'Safari']:
+    for app in APPS:
         w = show(app)
         log(case='activate', app=app, ok=bool(w))
         if w:
@@ -232,9 +233,10 @@ def main():
         for i in range(args.switches):
             if any(delta(initial, snapshot()).values()):
                 break
-            # Euler circuit over four apps, covering all 12 directed transitions.
-            route = (0, 1, 2, 3, 1, 0, 2, 1, 3, 2, 0, 3)
-            app = apps[route[i % len(route)]] if len(apps) == 4 else apps[i % len(apps)]
+            # Each nonzero stride visits all five apps, starting from Safari.
+            stride = 1 + (i // 5) % 4
+            dest = (stride * (i % 5 + 1) - 1) % 5
+            app = apps[dest] if len(apps) == 5 else apps[i % len(apps)]
             t = []
             result = []
 
@@ -301,7 +303,7 @@ def touch(app):
 def touch_suite():
     global initial
     initial = snapshot()
-    log(case='touch-start',time=time.strftime('%F %T'),health=initial,refresh=dp()['refresh-mhz']/1000)
+    log(case='touch-start',apps=APPS,time=time.strftime('%F %T'),health=initial,refresh=dp()['refresh-mhz']/1000)
     if len(initial) != 10:
         raise RuntimeError('missing health counters')
     server = HTTPServer(('127.0.0.1', 0), Handler)
@@ -312,7 +314,7 @@ def touch_suite():
             break
         time.sleep(.1)
     if state and touch('Safari'):
-        for app in ['NeteaseMusic','WorkBuddy','System Settings']:
+        for app in APPS[:-1]:
             touch(app)
             if any(delta(initial,snapshot()).values()):
                 break

@@ -14,13 +14,15 @@ def gaps(t):
     return [b - a for a, b in zip(t, t[1:])]
 
 
+LEGACY = ('Safari', 'NeteaseMusic', 'WorkBuddy', 'System Settings')
+
 def touch_summary(rows, index):
     health = index.get('touch-end', {}).get('delta', {})
     issues = []
     if len(health) != 10 or any(health.values()):
         issues.append('health or incomplete run')
     print('health delta', health)
-    for app in ('Safari', 'NeteaseMusic', 'WorkBuddy', 'System Settings'):
+    for app in index['touch-start'].get('apps', LEGACY):
         idle = index.get(app + '-idle', {}).get('hz')
         gestures = [r for r in rows if r['case'] == 'gesture' and r['app'] == app and r['valid']]
         samples = [r for r in rows if r['case'].startswith(app + '-touch-')]
@@ -57,7 +59,8 @@ def summarize(path):
     print('Safari wheel events', wheels)
     if wheels <= 10:
         issues.append('wheel calibration failed')
-    for app in ['Safari', 'WorkBuddy', 'NeteaseMusic', 'System Settings']:
+    apps = by_case['start'].get('apps', LEGACY)
+    for app in apps:
         r = by_case.get(app + '-scroll')
         idle = by_case.get(app + '-idle', {}).get('hz', 0)
         if not r or by_case.get(app, {}).get('aborted', True) or r['hz'] < idle + 5:
@@ -67,8 +70,15 @@ def summarize(path):
     front = [r for r in rows if r['case'] == 'front']
     good = [r['front_ms'] for r in front if r['ok'] and r['front_ms'] is not None]
     print('switches, front p50/p95/max ms', len(good), pct(good, .5), pct(good, .95), pct(good, 1))
-    if len(good) != 50 or len(set(r['app'] for r in front)) != 4 or by_case['start']['stage'] != '1':
+    if len(good) != 50 or set(r['app'] for r in front) != set(apps) or by_case['start']['stage'] != '1':
         issues.append('stage coverage')
+    if 'apps' in by_case['start']:
+        path_apps = ['Safari'] + [r['app'] for r in front if r['ok']]
+        edges = set(zip(path_apps, path_apps[1:]))
+        expected = {(a, b) for a in apps for b in apps if a != b}
+        print('directions', len(edges), '/', len(expected))
+        if edges != expected:
+            issues.append('missing switch directions')
     switches = [r for r in rows if r['case'].startswith('switch-')]
     for app in sorted(set(r['app'] for r in front)):
         samples = [r for r in switches if r['case'].endswith('-' + app)]
