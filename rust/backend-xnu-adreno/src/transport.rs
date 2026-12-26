@@ -68,6 +68,11 @@ pub trait XnuAdrenoTransport: Send {
         false
     }
 
+    /// Shared-reference struct calls never use the mutable legacy mailbox.
+    fn window_call(&self, method: u32, _input: &[u8], _output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
+        Err(XnuAdrenoError::UnsupportedMethod(method))
+    }
+
     /// Maps a BO's CPU view (`IOConnectMapMemory64` using token returned by `BoCpuMap`).
     fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError>;
 
@@ -605,6 +610,14 @@ pub mod iokit {
 
         fn gpu_abi_v16(&self) -> bool {
             matches!(self.channel, TransportChannel::GpuAbiV16)
+        }
+
+        fn window_call(&self, method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
+            use crate::gpu_abi_v16::method::{WINDOW, WINDOW_IMAGE};
+            if !self.gpu_abi_v16() || !matches!(method, WINDOW | WINDOW_IMAGE) {
+                return Err(XnuAdrenoError::UnsupportedMethod(method));
+            }
+            direct_call_v16(self.connect, method, input, output)
         }
 
         fn supports_submit(&self) -> bool {
