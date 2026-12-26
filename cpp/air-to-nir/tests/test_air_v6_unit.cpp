@@ -5123,7 +5123,8 @@ static bool test_fill_shuffle(ir3_compiler *ir3, bool half) {
     const auto tv = m.t_void(), scalar = half ? m.t_half() : m.t_float();
     const auto p = m.t_ptr(scalar, 1), u16 = m.t_int(16);
     const auto shift = m.add_const_int(u16, 3);
-    const auto sig = m.t_fn(scalar, {scalar, scalar, u16});
+    const auto width = m.add_const_int(u16, 16);
+    const auto sig = m.t_fn(scalar, {scalar, scalar, u16, u16});
     const auto down = m.add_func(half ? "air.simd_shuffle_and_fill_down.f16" :
                                       "air.simd_shuffle_and_fill_down.f32", sig, true);
     const auto up = m.add_func(half ? "air.simd_shuffle_and_fill_up.f16" :
@@ -5142,10 +5143,10 @@ static bool test_fill_shuffle(ir3_compiler *ir3, bool half) {
     c.kind = InstKind::Call;
     c.type_id = scalar;
     c.callee_val_id = m.mod.functions[down].value_id;
-    c.operands = {x,y,shift};
+    c.operands = {x,y,shift,width};
     const auto d = m.emit(f, 0, c);
     c.callee_val_id = m.mod.functions[up].value_id;
-    c.operands = {d,x,shift};
+    c.operands = {d,x,shift,width};
     AirInst st{};
     st.kind = InstKind::Store;
     st.type_id = tv;
@@ -5175,6 +5176,13 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     auto decl = [&](const char *name, uint32_t result, std::vector<uint32_t> args) {
         return m.add_func(name, m.t_fn(result, args), true);
     };
+    auto quad = decl("air.quad_sum.u.i32", u, {u});
+    auto mask = decl("air.quad_active_threads_mask", u, {});
+    auto qfirst = decl("air.quad_broadcast_first.i32", u, {u});
+    auto qfill = decl("air.quad_shuffle_and_fill_up.i32", u, {u,u,u,u});
+    auto rot = decl("air.quad_shuffle_rotate_down.i32", u, {u,u});
+    auto lane = decl("air.get_thread_index_in_simdgroup", u, {});
+    auto four = m.add_const_int(u, 4);
     auto sum = decl("air.simd_sum.u.i32", u, {u});
     auto scan = decl("air.simd_prefix_exclusive_sum.u.i32", u, {u});
     auto down = decl("air.simd_shuffle_and_fill_down.i32", u, {u,u,u});
@@ -5209,6 +5217,10 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     auto bits = m.emit(f, 0, trunc);
     auto v = add(call(sum, u, {args[0]}), args[1]);
     v = add(v, call(first, u, {bits}));
+    auto q = call(quad, u, {call(lane, u, {})});
+    auto leader = call(qfirst, u, {call(mask, u, {})});
+    auto filled = call(qfill, u, {q,leader,delta,four});
+    v = add(v, call(rot, u, {filled,delta}));
     AirEntryPointMeta ep{};
     ep.stage = fragment ? AirStage::Fragment : AirStage::Compute;
     ep.func_val_id = m.mod.functions[f].value_id;
@@ -5248,6 +5260,7 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
         (flags & NM_AIR_REFL_DOUBLE_THREADSIZE) || !(flags & NM_AIR_REFL_USES_SUBGROUPS) ||
         (!fragment && !(flags & NM_AIR_REFL_CS_FORCE_LINEAR)) ||
         r.nir_text.find("cluster_size=32") == std::string::npos ||
+        r.nir_text.find("cluster_size=4") == std::string::npos ||
         r.nir_text.find("ballot") == std::string::npos ||
         r.disasm_text.find("shfl") == std::string::npos ||
         (!fragment && r.nir_text.find("exclusive_scan") == r.nir_text.rfind("exclusive_scan"))) {

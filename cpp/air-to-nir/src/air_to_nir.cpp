@@ -6288,17 +6288,27 @@ private:
             return true;
         }
         if ((starts_with(op, "air.simd_shuffle_and_fill_down.") ||
-             starts_with(op, "air.simd_shuffle_and_fill_up.")) && a0() && a1() && a2()) {
+             starts_with(op, "air.simd_shuffle_and_fill_up.") ||
+             starts_with(op, "air.quad_shuffle_and_fill_down.") ||
+             starts_with(op, "air.quad_shuffle_and_fill_up.")) && a0() && a1() && a2()) {
             meta_.uses_subgroups = true;
-            const bool down = starts_with(op, "air.simd_shuffle_and_fill_down.");
+            const bool down = contains(op, "_down.");
+            nir_def *width = starts_with(op, "air.quad_") ? nir_imm_int(&b_, 4) : simd_width();
+            // New AIR passes an explicit segment width. The legacy form
+            // covers the whole Metal simdgroup (or quad).
+            if (args.size() > 3 && args[3].ssa) {
+                width = nir_umin(&b_, width, nir_umax(&b_, as_u32(args[3].ssa), nir_imm_int(&b_, 1)));
+            }
             nir_def *delta = as_u32(a2());
-            nir_def *pos = down ? nir_iadd(&b_, simd_lane(), delta) : nir_isub(&b_, simd_lane(), delta);
-            nir_def *width = simd_width();
-            nir_def *target = physical_lane(nir_iand(&b_, pos, nir_iadd_imm(&b_, width, -1)));
+            nir_def *lane = simd_lane();
+            nir_def *at = nir_umod(&b_, lane, width);
+            nir_def *base = nir_isub(&b_, lane, at);
+            nir_def *pos = down ? nir_iadd(&b_, at, delta) : nir_isub(&b_, at, delta);
+            nir_def *inside = nir_ult(&b_, pos, width);
+            nir_def *wrap = down ? nir_isub(&b_, pos, width) : nir_iadd(&b_, pos, width);
+            nir_def *target = physical_lane(nir_iadd(&b_, base, nir_bcsel(&b_, inside, pos, wrap)));
             auto read = [&](nir_def *c) { return _nir_build_shuffle(&b_, c, target); };
-            // Both shuffles must see the same active lanes, before choosing the fill.
-            out.ssa = nir_bcsel(&b_, nir_ult(&b_, pos, width),
-                                apply_per_comp(a0(), read), apply_per_comp(a1(), read));
+            out.ssa = nir_bcsel(&b_, inside, apply_per_comp(a0(), read), apply_per_comp(a1(), read));
             return true;
         }
         if ((starts_with(op, "air.simd_shuffle_rotate_down.") || starts_with(op, "air.simd_shuffle_rotate_up.")) &&
@@ -6396,6 +6406,46 @@ private:
             out.ssa = cast_sysval_to_type(simd_width(), inst.type_id);
             return true;
         }
+        if (op == "air.get_thread_index_in_simdgroup" || op == "air.get_thread_index_in_quadgroup") {
+            meta_.uses_subgroups = true;
+            auto *lane = simd_lane();
+            if (contains(op, "quadgroup")) lane = nir_iand_imm(&b_, lane, 3);
+            out.ssa = cast_sysval_to_type(lane, inst.type_id);
+            return true;
+        }
+        if (simd32_ && entry_.stage == AirStage::Compute &&
+            (op == "air.get_simdgroup_index_in_threadgroup" || op == "air.get_simdgroups_per_threadgroup" ||
+             op == "air.get_dispatch_simdgroups_per_threadgroup")) {
+            meta_.uses_subgroups = true;
+            auto *value = contains(op, "_index_") ? nir_ushr_imm(&b_, local_index(), 5)
+                                                 : simd_count(contains(op, "_dispatch_"));
+            out.ssa = cast_sysval_to_type(value, inst.type_id);
+            return true;
+        }
+        // A quad owns four adjacent bits in the physical ballot, including
+        // when its first lane is inactive. Select its word before shifting.
+        if (op == "air.quad_is_first" || op == "air.quad_active_threads_mask" ||
+            (a0() && (op == "air.quad_any" || op == "air.quad_all" ||
+                      op == "air.quad_ballot" || starts_with(op, "air.quad_broadcast_first.")))) {
+            meta_.uses_subgroups = true;
+            auto *pred = nir_imm_true(&b_);
+            if (op == "air.quad_any" || op == "air.quad_all" || op == "air.quad_ballot")
+                pred = a0()->bit_size == 1 ? a0() : nir_ine_imm(&b_, a0(), 0);
+            if (op == "air.quad_all") pred = nir_inot(&b_, pred);
+            auto *lane = wave_lane();
+            auto *words = _nir_build_ballot(&b_, 4, 32, pred);
+            auto *word = nir_vector_extract(&b_, words, nir_ushr_imm(&b_, lane, 5));
+            auto *bits = nir_iand_imm(&b_, nir_ushr(&b_, word, nir_iand_imm(&b_, lane, 28)), 15);
+            if (op == "air.quad_is_first")
+                out.ssa = nir_ieq(&b_, nir_iand_imm(&b_, lane, 3), nir_find_lsb(&b_, bits));
+            else if (op == "air.quad_any") out.ssa = nir_ine_imm(&b_, bits, 0);
+            else if (op == "air.quad_all") out.ssa = nir_ieq_imm(&b_, bits, 0);
+            else if (starts_with(op, "air.quad_broadcast_first.")) {
+                auto *id = nir_ior(&b_, nir_iand_imm(&b_, lane, ~3), nir_find_lsb(&b_, bits));
+                out.ssa = apply_per_comp(a0(), [&](nir_def *v) { return _nir_build_shuffle(&b_, v, id); });
+            } else out.ssa = cast_sysval_to_type(bits, inst.type_id);
+            return true;
+        }
         // 5. Quad broadcast & shuffles (WebGPU quadSwap* / Dawn-Metal)
         if (starts_with(op, "air.quad_broadcast.") && a0() && a1()) {
             meta_.uses_subgroups = true;
@@ -6442,9 +6492,11 @@ private:
             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
             return true;
         }
-        if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.")) && a0() && a1()) {
+        if ((starts_with(op, "air.quad_shuffle_down.") || starts_with(op, "air.quad_shuffle_up.") ||
+             starts_with(op, "air.quad_shuffle_rotate_down.") || starts_with(op, "air.quad_shuffle_rotate_up.")) &&
+            a0() && a1()) {
             meta_.uses_subgroups = true;
-            const bool is_down = starts_with(op, "air.quad_shuffle_down.");
+            const bool is_down = contains(op, "_down.");
             nir_def *inv = nir_load_subgroup_invocation(&b_);
             nir_def *ql = nir_iand_imm(&b_, inv, 3);
             nir_def *d = as_u32(a1());
