@@ -536,6 +536,40 @@ NmEmitStatus IbWriter::emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word
     return NM_EMIT_OK;
 }
 
+NmEmitStatus IbWriter::emit_set_amble(uint32_t ib2_word_offset, uint32_t ib2_word_count,
+                                      enum amble_type type) {
+    if (!segment_open_ || batch_.segments.empty() ||
+        type == KMD_AMBLE_TYPE ||
+        ib2_word_count > 0xFFFFFu) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (ib2_word_count == 0u) {
+        const uint32_t payload[3] = {0u, 0u, CP_SET_AMBLE_2_TYPE(type)};
+        return emit_pkt7(CP_SET_AMBLE, payload, 3);
+    }
+    if (static_cast<uint64_t>(ib2_word_offset) + ib2_word_count > batch_.ib2_words.size()) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t seg_idx = batch_.segments.back().ib_index;
+    const uint32_t ib1_patch_off = batch_.segments.back().word_count + 1u;
+    const uint32_t payload[3] = {
+        0u,
+        0u,
+        CP_SET_AMBLE_2_DWORDS(ib2_word_count) | CP_SET_AMBLE_2_TYPE(type),
+    };
+    NmEmitStatus st = emit_pkt7(CP_SET_AMBLE, payload, 3);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    NmPm4Ib2Patch patch{};
+    patch.segment_index = seg_idx;
+    patch.ib1_word_offset = ib1_patch_off;
+    patch.ib2_word_offset = ib2_word_offset;
+    patch.ib2_word_count = ib2_word_count;
+    batch_.ib2_patches.push_back(patch);
+    return NM_EMIT_OK;
+}
+
 NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex) {
     if (!segment_open_ || batch_.segments.empty() || num_tex == 0u || num_tex > 8u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -747,6 +781,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_SET_MODE:
             case CP_THREAD_CONTROL:
             case CP_SET_MARKER:
+            case CP_SET_AMBLE:
             case CP_SKIP_IB2_ENABLE_GLOBAL:
             case CP_SKIP_IB2_ENABLE_LOCAL:
             case CP_SET_VISIBILITY_OVERRIDE:
@@ -774,6 +809,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
             case CP_SET_MODE:
             case CP_THREAD_CONTROL:
             case CP_SET_MARKER:
+            case CP_SET_AMBLE:
             case CP_SKIP_IB2_ENABLE_GLOBAL:
             case CP_SKIP_IB2_ENABLE_LOCAL:
             case CP_SET_VISIBILITY_OVERRIDE:
@@ -1799,6 +1835,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if constexpr (nm::kPm4Gen8) {
         // Gen8: tu_init_hw<A8XX> emit_rb_ccu_cntl(sysmem) + emit_vpc_attr_buf(sysmem) on BOTH threads.
         st = emit_a8xx_ccu_vpc(false, true);
+        if (st != NM_EMIT_OK) return st;
+        // Clear any stale userspace preemption ambles on BOTH threads (Mesa tu_init_hw<A8XX>);
+        // GMEM render passes install their pass-specific BIN_PREAMBLE_AMBLE_TYPE before tiling.
+        st = emit_set_amble(0u, 0u, PREAMBLE_AMBLE_TYPE);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_set_amble(0u, 0u, BIN_PREAMBLE_AMBLE_TYPE);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_set_amble(0u, 0u, POSTAMBLE_AMBLE_TYPE);
         if (st != NM_EMIT_OK) return st;
     } else if (a750) {
         const auto ccu_sys = RB_CCU_CACHE_CNTL(

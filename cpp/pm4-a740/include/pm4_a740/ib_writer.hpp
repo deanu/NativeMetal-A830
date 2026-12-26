@@ -232,6 +232,10 @@ public:
     NmEmitStatus append_ib2_block(const uint32_t *words, uint32_t count,
                                   uint32_t *out_ib2_word_offset);
     NmEmitStatus emit_ib2_call(uint32_t ib2_word_offset, uint32_t ib2_word_count);
+    // Emit CP_SET_AMBLE for userspace preemption ambles (PREAMBLE / BIN_PREAMBLE / POSTAMBLE).
+    // Passing ib2_word_count == 0 clears the amble slot (addr=0, dwords=0) with no IB2 patch.
+    NmEmitStatus emit_set_amble(uint32_t ib2_word_offset, uint32_t ib2_word_count,
+                                enum amble_type type);
     NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex);
     // Emit A740 CP_SET_DRAW_STATE for a precompiled immutable state segment (group_id 0..31)
     // enabled for BINNING|GMEM|SYSMEM with DIRTY=1 so CP always executes on bind.
@@ -372,7 +376,7 @@ private:
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
     // A8XX: upper bounds (checked by the host test against the emitted preamble).
-    static constexpr uint32_t kIb1PreambleDwordsA8xx = 448;
+    static constexpr uint32_t kIb1PreambleDwordsA8xx = 464;
     static constexpr uint32_t kStateRestoreReserveDwordsA8xx = 544;
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if constexpr (nm::kPm4Gen8) return kIb1PreambleDwordsA8xx;
