@@ -2548,6 +2548,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
 
+#if NM_PM4_GEN8
+                    // Only the imported scanout view should inherit the large linear FBF rule.
+                    // Internal UBWC intermediates often benefit from tile-local feedback.
+                    const auto large_a830_feedback_target = [&]() {
+                        if ((limits.chip_id != NM_ADRENO830_CHIP_ID && limits.chip_id != NM_ADRENO830_CHIP_ID_KGSL) ||
+                            plan.total_tiles <= 1u || !rp.color_count || !rp.colors[0].va ||
+                            uint64_t(rp.render_width) * rp.render_height < 2000000ULL) return false;
+                        const auto &color = rp.colors[0];
+                        if (color.layout == NM_LAYOUT_LINEAR) return true;
+                        if (color.layout != NM_LAYOUT_UBWC_4 || rp.color_count != 1 || rp.has_depth_stencil ||
+                            color.store_action != NM_STORE_ACTION_STORE) return false;
+                        constexpr uint32_t required = NM_VIS_EXTERNAL_SHARED | NM_VIS_SCANOUT_COMPATIBLE |
+                                                      NM_VIS_UBWC_APPROVED_BY_BACKEND;
+                        for (const auto &rel : cmd_relocs) {
+                            if (!(rel.access_flags & 2u) || rel.expected_va != color.va ||
+                                rel.resource_index >= hdr.resource_count) continue;
+                            const auto &res = resources[rel.resource_index];
+                            if (res.token.kind == NM_RES_EXTERNAL_IOSURFACE && res.layout == color.layout &&
+                                res.gpu_addr.va == color.va && (res.visibility.capability_flags & required) == required)
+                                return true;
+                        }
+                        return false;
+                    };
+#endif
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Locate matching NM_CMD_END_PASS.
                         for (uint32_t j = ci + 1u; j < hdr.command_count; ++j) {
@@ -2817,17 +2841,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             } else if ((a830_fb_sysmem_enabled() ||
                                         (a840_sysmem_first_mode() != 0u &&
                                          (early_draw_count < 5u) &&
-                                         (limits.chip_id == NM_ADRENO830_CHIP_ID ||
-                                          limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
-                                         plan.total_tiles > 1u &&
-                                         rp.color_count > 0u &&
-                                         rp.colors[0].layout == NM_LAYOUT_LINEAR &&
-                                         rp.colors[0].va != 0ULL &&
-                                         static_cast<uint64_t>(rp.render_width) * rp.render_height >= 2000000ULL)) &&
+                                         large_a830_feedback_target())) &&
                                        limits.chip_id != NM_ADRENO840_CHIP_ID) {
                                 // A830 gen1 framebuffer-fetch pass (see a830_fb_sysmem_enabled above): replaying
                                 // every draw and WFI across every GMEM tile is where the black blocks track, and
-                                // for multi-tile >=2MP linear scanout passes (e.g. WindowServer 3392x2400 Liquid
+                                // for multi-tile >=2MP scanout passes (e.g. WindowServer 3392x2400 Liquid
                                 // Glass) GMEM pays 65 MB Load+Store per pass. The sysmem path has the gen8
                                 // framebuffer-feedback drain, which cleans CCU colour and blit and invalidates
                                 // UCHE before each reading draw. The outer branch already required
@@ -2846,14 +2864,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rp.render_mode == NM_RENDER_MODE_GMEM &&
                         (a830_fb_sysmem_enabled() ||
                          (a840_sysmem_first_mode() != 0u &&
-                          (limits.chip_id == NM_ADRENO830_CHIP_ID ||
-                           limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
                           (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-                          plan.total_tiles > 1u &&
-                          rp.color_count > 0u &&
-                          rp.colors[0].layout == NM_LAYOUT_LINEAR &&
-                          rp.colors[0].va != 0ULL &&
-                          static_cast<uint64_t>(rp.render_width) * rp.render_height >= 2000000ULL)) &&
+                          large_a830_feedback_target())) &&
                         limits.chip_id != NM_ADRENO840_CHIP_ID &&
                         (raster_order_feedback || (rp.sample_count ? rp.sample_count : 1u) != 1u) &&
                         can_fallback_to_sysmem(rp)) {
