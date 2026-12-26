@@ -5259,6 +5259,62 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     return true;
 }
 
+static bool test_image_fence(ir3_compiler *ir3, bool fp) {
+    ModBuilder m;
+    const auto tv = m.t_void(), u = m.t_int(32), xy = m.t_vec(u, 2);
+    const auto tp = m.t_ptr(m.t_opaque("struct._texture_2d_t"), 1);
+    const auto scalar = fp ? m.t_float() : u, rgba = m.t_vec(scalar, 4);
+    const auto zero = m.add_const_int(u, 0), rw = m.add_const_int(u, 3);
+    const auto one = fp ? m.add_const_float(scalar, 1) : m.add_const_int(u, 1);
+    const auto color = m.add_const_agg(rgba, {one,one,one,one});
+    auto wr = m.add_func(fp ? "air.write_texture_2d.v4f32" : "air.write_texture_2d.u.v4i32",
+                         m.t_fn(tv,{tp,xy,rgba,u,u}), true);
+    auto rd = m.add_func(fp ? "air.read_texture_2d.v4f32" : "air.read_texture_2d.u.v4i32",
+                         m.t_fn(rgba,{tp,xy,u,u}), true);
+    auto fence = m.add_func("air.fence_texture_2d", m.t_fn(tv,{tp}), true);
+    auto f = m.add_func("image_fence", m.t_fn(tv,{tp,xy}), false);
+    m.begin_func_body(f, 1);
+    const auto &args = m.mod.functions[f].arg_value_ids;
+    auto call = [&](unsigned callee, unsigned type, std::vector<uint32_t> inputs) {
+        AirInst c{};
+        c.kind = InstKind::Call;
+        c.type_id = type;
+        c.callee_val_id = m.mod.functions[callee].value_id;
+        c.operands = inputs;
+        return m.emit(f, 0, c, type != tv);
+    };
+    call(wr, tv, {args[0],args[1],color,zero,rw});
+    call(fence, tv, {args[0]});
+    auto seen = call(rd, rgba, {args[0],args[1],zero,rw});
+    call(wr, tv, {args[0],args[1],seen,zero,rw});
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = tv;
+    m.emit(f, 0, ret, false);
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Compute;
+    ep.func_name = "image_fence";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    AirArgMeta tex{};
+    tex.kind = AirArgKind::Texture;
+    tex.has_location_index = true;
+    tex.tex_dim = 2;
+    tex.access = fp ? 3 : NM_AIR_ACCESS_READ; // exercise the AIR access operand too
+    ep.inputs = {tex, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+    LoweringOptions opts{};
+    opts.bindless = opts.capture_nir = opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    const auto &d = r.disasm_text;
+    if (r.status != NM_AIR_OK || r.nir_text.find("bindless_image_load") == std::string::npos ||
+        d.find("ldib") == std::string::npos || d.find("stib") == std::string::npos ||
+        d.find("fence") == std::string::npos || d.find("isam") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] image fence fp=%d %s\n%s\n%s\n", fp,
+                     r.error_detail.c_str(), r.nir_text.c_str(), d.c_str());
+        return false;
+    }
+    return true;
+}
+
 static bool test_infinite_varyings(ir3_compiler *ir3, float w) {
     ModBuilder m;
     const auto fp = m.t_float(), half = m.t_half(), pos = m.t_vec(fp, 4);
@@ -5340,6 +5396,8 @@ int main() {
     if (!gen8) return 1;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;
+    for (bool fp : {false, true})
+        if (!test_image_fence(gen8, fp)) ++failures;
     if (!test_simd32(gen8, false)) ++failures;
     if (!test_simd32(gen8, true)) ++failures;
     for (float w : {1.f, 4.f, 2.f})
