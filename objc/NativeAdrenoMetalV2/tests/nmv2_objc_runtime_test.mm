@@ -1067,16 +1067,24 @@ static id<MTLLibrary> make_synthetic_visible_library(id<MTLDevice> dev, NSArray<
     return (id<MTLLibrary>)lib;
 }
 
+extern "C" id<MTLDynamicLibrary> nm_v2_host_test_wrap_library(id<MTLDevice>, id<MTLLibrary>);
+
 // Callees can come from MTLDynamicLibrary objects instead of MTLLinkedFunctions: compute
 // preloadedLibraries (insertLibraries is the same property), render vertex/fragmentPreloadedLibraries, and
 // the MTLCompileOptions.libraries a source library was compiled against. Their functions must be linked
 // (sorted by name, deduplicated) like MTLLinkedFunctions entries.
 static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) {
     id<MTLLibrary> visLib = make_synthetic_visible_library(dev, @[@"ToneMap_B", @"ColorConvert_f32", @"ToneMap_A"], 1);
-    NSError *dlErr = nil;
-    id<MTLDynamicLibrary> dynLib = [dev newDynamicLibrary:visLib error:&dlErr];
-    if (!dynLib) fprintf(stderr, "newDynamicLibrary: %s\n", dlErr.localizedDescription.UTF8String ?: "nil");
-    assert(dynLib != nil && dlErr == nil);
+    assert(!dev.supportsDynamicLibraries);
+    NSURL *url = [NSURL fileURLWithPath:@"/missing.metallib"];
+    for (bool fromURL : {false, true}) {
+        NSError *error = nil;
+        id<MTLDynamicLibrary> made = fromURL ? [dev newDynamicLibraryWithURL:url error:&error]
+                                            : [dev newDynamicLibrary:visLib error:&error];
+        assert(!made && [error.domain isEqualToString:MTLDynamicLibraryDomain]);
+        assert(error.code == MTLDynamicLibraryErrorUnsupported && error.localizedDescription.length);
+    }
+    id<MTLDynamicLibrary> dynLib = nm_v2_host_test_wrap_library(dev, visLib);
     assert(dynLib.device == dev);
     assert(dynLib.installName.length > 0);
 
@@ -1099,7 +1107,7 @@ static void test_preloaded_and_compile_option_libraries_link(id<MTLDevice> dev) 
 
     // 2. Compute descriptors: every preloaded library is linked.
     id<MTLLibrary> otherLib = make_synthetic_visible_library(dev, @[@"Blend_Over"], 2);
-    id<MTLDynamicLibrary> otherDyn = [dev newDynamicLibrary:otherLib error:nil];
+    id<MTLDynamicLibrary> otherDyn = nm_v2_host_test_wrap_library(dev, otherLib);
     assert(otherDyn != nil);
     id<MTLLibrary> kernLib = make_synthetic_visible_library(dev, @[@"main_kernel"], 3);
     id<MTLFunction> kernel = [kernLib newFunctionWithName:@"main_kernel"];
