@@ -30351,6 +30351,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_color_store_action failed"];
+    } else {
+        const uint32_t bit = 1u << colorAttachmentIndex;
+        _savedPass.rp.colors[colorAttachmentIndex].store_action = mapped;
+        _savedPass.resolveColors[colorAttachmentIndex] = resolveDesc;
+        _savedPass.resolveMask = (_savedPass.resolveMask & ~bit) | (resolvePtr ? bit : 0u);
     }
 }
 - (void)setColorStoreActionOptions:(MTLStoreActionOptions)storeActionOptions atIndex:(NSUInteger)colorAttachmentIndex {
@@ -30397,6 +30402,8 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     const int32_t rc = nm_v2_batch_set_depth_store_action(_cmdBuf->_batch, mapped);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_depth_store_action failed"];
+    } else {
+        _savedPass.rp.depth_stencil.store_action = mapped;
     }
 }
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
@@ -30439,6 +30446,12 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     const int32_t rc = nm_v2_batch_set_stencil_store_action(_cmdBuf->_batch, mapped);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_stencil_store_action failed"];
+    } else {
+        auto &flags = _savedPass.rp.stencil_flags;
+        flags = (flags & ~(NM_V2_STENCIL_STORE_MASK << NM_V2_STENCIL_STORE_SHIFT)) |
+                NM_V2_STENCIL_FLAG_HAS_ACTIONS |
+                ((mapped & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+        if (_savedPass.hasSepStencil) _savedPass.sepStencilAtt.store_action = mapped;
     }
 }
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
