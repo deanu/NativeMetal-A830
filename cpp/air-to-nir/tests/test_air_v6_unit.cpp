@@ -450,6 +450,17 @@ bool test_b1_p0_4_tex3way_phi_null(struct ir3_compiler *ir3) {
         std::fprintf(stderr, "[FAIL] B1-P0.4 tex3way_phi_fs: st=%d err=%s\n", res.status, res.error_detail.c_str());
         return false;
     }
+    for (unsigned code = 0; code <= 1023; ++code) {
+        double decoded = (code / 1023.0 - xr_zero) / xr_codes_per_unit;
+        double expected = (double(code) - 384.0) / 510.0;
+        double encoded = (expected * xr_codes_per_unit + xr_zero) * 1023;
+        if (std::abs(decoded - expected) > 1e-12 || std::abs(encoded - code) > 1e-10) return false;
+    }
+    opts.bgr10_xr_texture_mask = 1;
+    opts.bgr10_xr_render_mask = 1;
+    auto xr = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (xr.status != NM_AIR_OK || xr.nir_text == res.nir_text) return false;
+    opts.bgr10_xr_texture_mask = opts.bgr10_xr_render_mask = 0;
     opts.cubic_sampler_mask = 1;
     auto spline = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
     if (spline.status != NM_AIR_OK || spline.nir_text.find("ffloor") == std::string::npos ||

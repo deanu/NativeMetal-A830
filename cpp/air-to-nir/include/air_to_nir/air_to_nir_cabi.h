@@ -235,6 +235,8 @@ typedef struct NmAirCompileRequest {
     uint32_t                         stitched_function_count;
     uint32_t cubic_sampler_mask;
     const NmAirStageInput *stage_input;
+    uint64_t bgr10_xr_texture_mask;
+    uint32_t bgr10_xr_render_mask;
 } NmAirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):
