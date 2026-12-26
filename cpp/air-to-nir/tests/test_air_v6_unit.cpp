@@ -5259,6 +5259,83 @@ static bool test_simd32(ir3_compiler *ir3, bool fragment) {
     return true;
 }
 
+static bool test_sample_levels(ir3_compiler *ir3, const char *name, bool fragment, bool malformed = false) {
+    ModBuilder m;
+    const auto tv = m.t_void(), u = m.t_int(32), bit = m.t_int(1), fp = m.t_float();
+    const auto xy = m.t_vec(fp, 2), rgba = m.t_vec(fp, 4), offset = m.t_vec(u, 2);
+    const auto tp = m.t_ptr(m.t_opaque("struct._texture_2d_t"), 1);
+    const auto sp = m.t_ptr(m.t_opaque("struct._sampler_t"), 2);
+    const auto ptr = m.t_ptr(rgba, 1);
+    const auto z = m.add_const_int(u, 0), no = m.add_const_int(bit, 0);
+    const auto zero = m.add_const_float(fp, 0), half = m.add_const_float(fp, 0.5f);
+    const auto uv = m.add_const_agg(xy, {half, half}), off = m.add_const_agg(offset, {z,z});
+    const auto dx = m.add_const_agg(xy, {m.add_const_float(fp, 3.f/32),zero});
+    const auto dy = m.add_const_agg(xy, {zero,m.add_const_float(fp, 3.f/64)});
+    const auto bias = m.add_const_float(fp, 1.25f), least = m.add_const_float(fp, 3.5f);
+    auto sig = fragment ? m.t_fn(rgba,{tp,sp,xy,bit,offset,bit,fp,fp,u}) :
+                          m.t_fn(rgba,{tp,sp,xy,xy,malformed ? fp : xy,fp,bit,offset,u});
+    auto sample = m.add_func(name, sig, true);
+    auto f = m.add_func("levels", fragment ? m.t_fn(rgba,{tp,sp,xy}) : m.t_fn(tv,{tp,sp,ptr}), false);
+    m.begin_func_body(f, 1);
+    const auto &args = m.mod.functions[f].arg_value_ids;
+    AirInst c{};
+    c.kind = InstKind::Call;
+    c.type_id = rgba;
+    c.callee_val_id = m.mod.functions[sample].value_id;
+    if (fragment) c.operands = {args[0],args[1],args[2],no,off,no,bias,least,z};
+    else c.operands = {args[0],args[1],uv,dx,malformed ? zero : dy,zero,no,off,z};
+    auto value = m.emit(f, 0, c);
+    AirInst ret{};
+    ret.kind = InstKind::Ret;
+    ret.type_id = fragment ? rgba : tv;
+    AirEntryPointMeta ep{};
+    ep.stage = fragment ? AirStage::Fragment : AirStage::Compute;
+    ep.func_name = "levels";
+    ep.func_val_id = m.mod.functions[f].value_id;
+    AirArgMeta tex{}, sampler{};
+    tex.kind = AirArgKind::Texture;
+    tex.has_location_index = sampler.has_location_index = true;
+    tex.tex_dim = 2;
+    tex.access = NM_AIR_ACCESS_READ;
+    sampler.arg_index = 1;
+    sampler.kind = AirArgKind::Sampler;
+    ep.inputs = {tex, sampler};
+    if (fragment) {
+        AirArgMeta input{};
+        input.arg_index = 2;
+        input.kind = AirArgKind::FragmentInput;
+        input.stage_io_tag = "user(uv)";
+        ep.inputs.push_back(input);
+        AirOutputMeta rt{};
+        rt.kind = AirOutputKind::RenderTarget;
+        ep.outputs = {rt};
+        ret.operands = {value};
+    } else {
+        ep.inputs.push_back(make_buf_arg(2, 0, 1));
+        AirInst store{};
+        store.kind = InstKind::Store;
+        store.type_id = tv;
+        store.operands = {args[2],value};
+        m.emit(f, 0, store, false);
+    }
+    m.emit(f, 0, ret, false);
+    LoweringOptions opts{};
+    opts.capture_nir = opts.capture_disasm = true;
+    auto r = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts);
+    if (malformed) return r.status == NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+    const auto &n = r.nir_text;
+    auto has = [&](const char *s) { return n.find(s) != std::string::npos; };
+    bool valid = fragment ? has("txb") && has("min_lod") && (r.reflection.flags & NM_AIR_REFL_NEED_PIXLOD)
+                          : has("txd") && has("ddx") && has("ddy") &&
+                            has("3dc00000") && has("3d400000") && r.disasm_text.find("samgq") != std::string::npos;
+    if (r.status != NM_AIR_OK || !valid) {
+        std::fprintf(stderr, "[FAIL] %s flags=%x %s\n%s\n%s\n", name, r.reflection.flags,
+                     r.error_detail.c_str(), n.c_str(), r.disasm_text.c_str());
+        return false;
+    }
+    return true;
+}
+
 static bool test_image_fence(ir3_compiler *ir3, bool fp) {
     ModBuilder m;
     const auto tv = m.t_void(), u = m.t_int(32), xy = m.t_vec(u, 2);
@@ -5396,6 +5473,10 @@ int main() {
     if (!gen8) return 1;
     if (!test_fill_shuffle(gen8, false)) ++failures;
     if (!test_fill_shuffle(gen8, true)) ++failures;
+    for (const char *grad : {"air.sample_texture_2d_grad.v4f32", "air.sample_texture_2d.grad.v4f32"})
+        if (!test_sample_levels(gen8, grad, false)) ++failures;
+    if (!test_sample_levels(gen8, "air.sample_texture_2d_grad.v4f32", false, true)) ++failures;
+    if (!test_sample_levels(gen8, "air.sample_texture_2d.v4f32", true)) ++failures;
     for (bool fp : {false, true})
         if (!test_image_fence(gen8, fp)) ++failures;
     if (!test_simd32(gen8, false)) ++failures;

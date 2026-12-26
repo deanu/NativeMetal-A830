@@ -4786,7 +4786,7 @@ private:
             const PointerRef &stex_ptr = tex_ptr;
             const PointerRef &smp_ptr = args[1].ptr;
             const bool is_gather = starts_with(name, "air.gather_");
-            const bool is_grad = contains(name, "_grad");
+            const bool is_grad = contains(name, "_grad") || contains(name, ".grad.");
             const bool is_compare = starts_with(name, "air.sample_compare_") || contains(name, "compare_");
 
             // Apple AIR signatures (verified against xcrun metal 32023.883):
@@ -4841,7 +4841,16 @@ private:
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid 2D LOD query");
                 }
                 op = nir_texop_lod;
-            } else if (is_grad && ai + 1 < args.size() && args[ai].ssa && args[ai + 1].ssa) {
+            } else if (is_grad) {
+                // Never fall through to implicit LOD (level zero in a kernel).
+                // Derivatives exclude the array layer, including cube arrays.
+                auto gradient = [&](size_t k) {
+                    return k < args.size() && args[k].ssa && is_fp_type(args[k].type_id) &&
+                           args[k].ssa->num_components == spatial_c &&
+                           (args[k].ssa->bit_size == 16 || args[k].ssa->bit_size == 32);
+                };
+                if (!gradient(ai) || !gradient(ai + 1))
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid gradient operands");
                 op = nir_texop_txd;
                 ddx_val = args[ai++].ssa;
                 ddy_val = args[ai++].ssa;
