@@ -925,7 +925,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
              ds.pixel_format != NM_FMT_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH24_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         if (ds_embedded_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
