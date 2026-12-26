@@ -1681,9 +1681,15 @@ private:
         if (domain_ && (arg.kind == AirArgKind::PatchInput ||
                         arg.kind == AirArgKind::PatchControlPointInput ||
                         arg.kind == AirArgKind::VertexInput || arg.kind == AirArgKind::StageIn)) {
-            const auto loc = arg.location_index;
-            if (!arg.has_location_index || !opts_.stage_input || loc >= 31)
-                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "missing patch attribute layout");
+            const auto loc = arg.has_location_index ? arg.location_index : 0u;
+            if (!opts_.stage_input || loc >= 31 || opts_.stage_input->attributes[loc].format == 0u) {
+                char msg[192];
+                std::snprintf(msg, sizeof(msg),
+                              "missing patch attribute layout (kind=%d has_loc=%d loc=%u has_si=%d cp=%u name=%s)",
+                              (int)arg.kind, (int)arg.has_location_index, loc,
+                              opts_.stage_input ? 1 : 0, entry_.control_points, arg.arg_name.c_str());
+                return fail(NM_AIR_ERR_INVALID_ARGUMENT, msg);
+            }
             const auto &a = opts_.stage_input->attributes[loc];
             const bool cp = a.step_function == 4;
             if ((!cp && a.step_function != 3) || !a.stride || ((a.offset | a.stride) & 3) ||
@@ -7901,6 +7907,41 @@ private:
                             if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
                             return true;
                         }
+                    }
+                    if (domain_ && callee->name.size() > 21 &&
+                        callee->name.compare(callee->name.size() - 21, 21, ".MTL_CONTROL_POINT_FN") == 0) {
+                        uint32_t loc = 0u;
+                        nir_def *pt = nullptr;
+                        for (const auto &ca : cargs) {
+                            if (ca.is_ptr && ca.ptr.kind == PtrKind::PatchAttribute) {
+                                loc = ca.ptr.metal_index;
+                            } else if (ca.ssa && ca.ssa->num_components == 1 && !pt) {
+                                pt = nir_u2u32(&b_, ca.ssa);
+                            }
+                        }
+                        if (!pt || !opts_.stage_input || loc >= 31) {
+                            return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                                        "invalid MTL_CONTROL_POINT_FN args (n=" + std::to_string(cargs.size()) + ")");
+                        }
+                        AirVal sub_ret;
+                        sub_ret.type_id = inst.type_id;
+                        if (inst.type_id < cur_mod_->types.size() &&
+                            cur_mod_->types[inst.type_id].kind == TypeKind::Struct) {
+                            const auto &st = cur_mod_->types[inst.type_id];
+                            sub_ret.is_agg = true;
+                            sub_ret.agg.resize(st.fields.size());
+                            for (size_t fi = 0; fi < st.fields.size(); ++fi) {
+                                if (!patch_attribute(loc + (unsigned)fi, st.fields[fi], pt, sub_ret.agg[fi])) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            if (!patch_attribute(loc, inst.type_id, pt, sub_ret)) {
+                                return false;
+                            }
+                        }
+                        if (inst.value_id != 0) vals[inst.value_id] = std::move(sub_ret);
+                        return true;
                     }
                     // External non-intrinsic function declaration -> Contract 7 missing linked function!
                     std::vector<std::string> linked_names;
