@@ -35713,6 +35713,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_bytesPerImage = root->_shadowViewBytes;
         tex->_nmPixelFormat = fmt;
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+        if (planes.format >= 554) {
+            // BGR10_XR / BGR10_XR_sRGB have no alpha channel; force sampled/read alpha to 1.0
+            // even while backed by an RGBA16Float linear shadow.
+            for (unsigned c = 0; c < 4; ++c) {
+                if (tex->_swizzle[c] == NM_A740_SWIZ_ALPHA) {
+                    tex->_swizzle[c] = NM_A740_SWIZ_ONE;
+                }
+            }
+        }
         return tex;
     }
     if (id<MTLTexture> converted = nm_v2_converted_ycbcr_texture((id<MTLDevice>)self, desc, iosurface, plane)) {
