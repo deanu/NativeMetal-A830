@@ -1853,7 +1853,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                // Defer SP_UPDATE_CNTL until the next draw so VS+FS bindless slot updates coalesce into 1 write.
+                // Defer bindless invalidation until the next draw so VS+FS bindless slot updates coalesce into 1 write.
                 rs = emit_graphics_bindless(dst_writer, slot, bl_va, false);
                 if (rs == NM_EMIT_OK && slot < 8u) {
                     pstate.last_bl_valid[slot] = true;

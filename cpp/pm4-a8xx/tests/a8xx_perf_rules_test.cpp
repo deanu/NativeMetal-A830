@@ -1015,8 +1015,8 @@ void test_gmem_scissor_clip(bool clip_on) {
 // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
 // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
 // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
-std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor) {
-    constexpr uint32_t w = 256u, h = 256u;
+std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor, bool eight_draws = false) {
+    const uint32_t w = eight_draws ? 3392u : 256u, h = eight_draws ? 2400u : 256u;
     Pipe plain = blend_pipe();
     Pipe reader = blend_pipe();
     if (fetch) reader.pl.fs_flags |= (1u << 8);
@@ -1046,7 +1046,7 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(w) * h * 4u;
     rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
     rp.colors[0].layout = NM_LAYOUT_LINEAR;
-    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+    rp.colors[0].load_action = eight_draws ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_LOAD;
     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
     const uint32_t rp_off = push(&rp, sizeof(rp));
     auto push_pipe = [&](const Pipe &p, uint32_t *bytes) -> uint32_t {
@@ -1104,24 +1104,45 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
     };
     auto draw = [&]() {
         NmCommandRecord c = base(NM_CMD_DRAW_PRIMITIVES);
-        c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
-        c.inline_args[1] = 0ULL | (4ULL << 32);
+        c.inline_args[0] = eight_draws ? NM_PRIM_TRIANGLE_LIST : NM_PRIM_TRIANGLE_STRIP;
+        c.inline_args[1] = (eight_draws ? 3ULL : 4ULL) << 32;
         c.inline_args[2] = 1ULL;
         cmds.push_back(c);
     };
-    bind(plain_off, plain_bytes);
-    if (scissor) {
-        NmCommandRecord c = base(NM_CMD_SET_VIEWPORT_SCISSOR);
-        c.payload_offset = vp_off;
-        c.payload_bytes = sizeof(vp);
-        cmds.push_back(c);
+    if (eight_draws) {
+        bind(reader_off, reader_bytes);
+        constexpr uint64_t table = 0x120000000ULL;
+        ress.push_back(make_res(4, NM_RES_BUFFER, table, 4096));
+        NmCommandRecord bl = base(NM_CMD_SET_GRAPHICS_BINDLESS);
+        bl.resource_start = 3;
+        bl.resource_count = 1;
+        bl.inline_args[0] = 1;
+        bl.inline_args[1] = table;
+        rels.push_back(NmRelocEntry{static_cast<uint32_t>(cmds.size()), 3, 0, table, 1, 0});
+        cmds.push_back(bl);
+        for (unsigned i = 0; i < 8; ++i) {
+            if (i) {
+                NmCommandRecord barrier = base(NM_CMD_BARRIER);
+                barrier.inline_args[0] = 1;
+                cmds.push_back(barrier);
+            }
+            draw();
+        }
+    } else {
+        bind(plain_off, plain_bytes);
+        if (scissor) {
+            NmCommandRecord c = base(NM_CMD_SET_VIEWPORT_SCISSOR);
+            c.payload_offset = vp_off;
+            c.payload_bytes = sizeof(vp);
+            cmds.push_back(c);
+        }
+        draw();
+        bind(reader_off, reader_bytes);
+        draw();
+        draw();
+        bind(plain_off, plain_bytes);
+        draw();
     }
-    draw();
-    bind(reader_off, reader_bytes);
-    draw();
-    draw();
-    bind(plain_off, plain_bytes);
-    draw();
     {
         NmCommandRecord c{};
         c.opcode = NM_CMD_END_PASS;
@@ -1131,6 +1152,79 @@ std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool sciss
         cmds.push_back(c);
     }
     return build_batch(cmds, ress, rels, payload);
+}
+
+
+// The sampled image uses a bindless table alongside the non-bindless attachment.
+void test_a830_fbf_table() {
+    for (uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
+        const auto batch = make_fbf_batch(mode, true, false, true);
+        auto cfg = live_cfg(NM_ADRENO830_CHIP_ID);
+        NmPm4SegmentedResult r{};
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
+        CHECK(rc == NM_EMIT_OK && r.segment_count == 1, "FBF emit: %d %s", rc, nm_pm4_a8xx_last_error_detail());
+        if (rc != NM_EMIT_OK || r.segment_count != 1) {
+            nm_pm4_a8xx_release_borrowed();
+            continue;
+        }
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == (mode == NM_RENDER_MODE_GMEM), "unexpected FBF pass mode");
+        // Expand executable IB2 calls only. The other patches point at texture data.
+        std::vector<uint32_t> words;
+        unsigned descriptors = 0;
+        uint32_t cursor = 0;
+        for (uint32_t i = 0; i < r.ib2_patch_count; ++i) {
+            const auto &patch = r.ib2_patches[i];
+            if (!patch.ib1_word_offset || patch.ib1_word_offset >= r.word_count ||
+                uint64_t(patch.ib2_word_offset) + patch.ib2_word_count > r.ib2_word_count) {
+                CHECK(false, "out-of-range FBF patch");
+                continue;
+            }
+            const auto at = patch.ib1_word_offset - 1;
+            if ((r.words[at] >> 28) == 4 && ((r.words[at] >> 8) & 0x7ffff) == REG_A6XX_SP_PS_TEXMEMOBJ_BASE) {
+                if (patch.ib2_word_count != 16) {
+                    CHECK(false, "expected one color descriptor");
+                    continue;
+                }
+                ++descriptors;
+                const auto *tex = r.ib2_words + patch.ib2_word_offset;
+                const uint64_t va = tex[0] | (uint64_t(tex[1] & A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) << 32);
+                const auto tile = tex[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK;
+                if (mode == NM_RENDER_MODE_GMEM) {
+                    CHECK(tile == TILE6_2 && va == 0, "expected tile-local color 0");
+                    CHECK(tex[6] & A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK, "empty tile pitch");
+                } else {
+                    CHECK(tile == TILE6_LINEAR && va == kColorVa, "expected linear attachment VA");
+                }
+            }
+            if ((r.words[at] >> 28) != 7 || ((r.words[at] >> 16) & 127) != CP_INDIRECT_BUFFER) continue;
+            if (at < cursor || r.word_count - at < 4) {
+                CHECK(false, "unordered or truncated IB2 call");
+                continue;
+            }
+            words.insert(words.end(), r.words + cursor, r.words + at);
+            auto body = r.ib2_words + patch.ib2_word_offset;
+            words.insert(words.end(), body, body + patch.ib2_word_count);
+            cursor = at + 4;
+        }
+        words.insert(words.end(), r.words + cursor, r.words + r.word_count);
+        nm_pm4_a8xx_release_borrowed();
+        unsigned updates = 0;
+        unsigned tables = 0;
+        for (auto [reg, value] : reg_writes(words)) {
+            if (reg == REG_A7XX_SP_GFX_BINDLESS_BASE(1)) ++tables;
+            if (reg == REG_A6XX_SP_GFX_BINDLESS_INVALIDATE && value == 1u) {
+                ++updates;
+                CHECK(updates == tables, "invalidate must follow the table bind");
+            }
+        }
+        std::printf("8 draws: GMEM=%llu SYSMEM=%llu updates=%u\n",
+                    (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, updates);
+        CHECK(descriptors == (mode == NM_RENDER_MODE_GMEM ? 4u : 1u), "unexpected descriptor replay count");
+        CHECK(descriptors == tables && updates == tables, "missing A830 graphics bindless invalidate");
+    }
 }
 
 // The drain of 0038, packet for packet (IbWriter::emit_a840_sysmem_fb_feedback_drain).
@@ -1314,6 +1408,10 @@ void test_sysmem_first(uint32_t sf_mode) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
+        test_a830_fbf_table();
+        return g_fail != 0;
+    }
     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
                                          "first-off", "first-2"};
@@ -1321,7 +1419,7 @@ int main(int argc, char **argv) {
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
-                     "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                     "usage: %s a830-fbf|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
                      "fbd-all|fbd-spm|first-off|first-2 [batch-dir]\n",
                      argv[0]);
         return 2;
