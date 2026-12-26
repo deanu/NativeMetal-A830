@@ -749,6 +749,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     NmA740Ubwc4Layout color_ubwc[8]{};
     NmA740Tiled63Layout color_tiled[8]{};
     bool color_is_ubwc[8]{};
+    uint32_t clear_pitch[8]{};
     NmA740Ubwc4Layout ds_ubwc{};
     NmA740Tiled63Layout ds_tiled{};
     bool ds_is_ubwc = false;
@@ -813,6 +814,23 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             if (att.size_bytes < req_bytes) {
                 return NM_EMIT_ERR_BOUNDS_OVERFLOW;
             }
+        }
+        // GRAS_CL_ARRAY_SIZE affects draws only. A2D needs one destination
+        // per layer. UBWC requires a separate flag-plane stride and base.
+        if (pl.reserved > 1u && att.load_action == NM_LOAD_ACTION_CLEAR && !color_is_ubwc[i]) {
+            if (pl.reserved > 2048u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+            const bool tiled = att.layout == NM_LAYOUT_TILED_6_3;
+            const uint64_t footprint = tiled ? color_tiled[i].layer_size
+                : static_cast<uint64_t>(att.stride_bytes) * att.height;
+            const uint64_t pitch = att.array_pitch_bytes ? att.array_pitch_bytes : footprint;
+            if (pitch < footprint || pitch > UINT32_MAX || (pitch & (tiled ? 4095u : 63u))) {
+                return NM_EMIT_ERR_INVALID_ALIGNMENT;
+            }
+            const uint64_t span = pitch * (pl.reserved - 1u) + footprint;
+            if (span > att.size_bytes || att.va > UINT64_MAX - (span - 1u)) {
+                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            clear_pitch[i] = static_cast<uint32_t>(pitch);
         }
         const bool wants_resolve =
             (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
@@ -1116,8 +1134,17 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
 
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
-        st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
-        if (st != NM_EMIT_OK) return st;
+        const uint32_t layers = clear_pitch[i] ? pl.reserved : 1u;
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            if (layer != 0u) {
+                const uint64_t va = pixel_va + static_cast<uint64_t>(layer) * clear_pitch[i];
+                const uint32_t base[] = {static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32)};
+                st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_BUFFER_BASE, base, 2);
+                if (st != NM_EMIT_OK) return st;
+            }
+            st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     bool emitted_ds_clear = false;
     // Depth24Stencil8: one packed plane, so a stencil-only CLEAR folds into this same A2D

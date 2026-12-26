@@ -794,6 +794,39 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         assert(nm::pm4::emit_sysmem_render_pass_begin(neg_w, bad_msaa_clr) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
 
+    // Layered clear must reach even the final layer with no covering draw.
+    {
+        auto layered = rp;
+        layered.render_mode = NM_RENDER_MODE_SYSMEM;
+        layered.has_depth_stencil = 0;
+        layered.reserved = 3;
+        auto &color = layered.colors[0];
+        color.va = 0xfff00000ULL;
+        color.array_pitch_bytes = 0x110000;
+        color.size_bytes = 2u * color.array_pitch_bytes + 0x100000u;
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{4096, 64, 128, 16});
+        assert(w.ensure_budget(1024, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        --color.size_bytes;
+        assert(nm::pm4::emit_sysmem_render_pass_begin(w, layered) == NM_EMIT_ERR_BOUNDS_OVERFLOW);
+        ++color.size_bytes;
+        assert(nm::pm4::emit_sysmem_render_pass_begin(w, layered) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch batch{};
+        assert(w.finish(batch) == NM_EMIT_OK);
+        uint32_t blits = 0;
+        for (size_t pos = 0; pos < batch.words.size();) {
+            const uint32_t hdr = batch.words[pos];
+            const uint32_t type = hdr >> 28;
+            assert(type == 4 || type == 7);
+            if (type == 7 && ((hdr >> 16) & 0x7f) == CP_BLIT) ++blits;
+            pos += 1 + (hdr & (type == 4 ? 0x7fu : 0x7fffu));
+        }
+        assert(blits == 3);
+        uint32_t lo = 0, hi = 0;
+        assert(last_reg_value(batch.words, REG_A6XX_RB_A2D_DEST_BUFFER_BASE, &lo));
+        assert(last_reg_value(batch.words, REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1, &hi));
+        assert(((uint64_t(hi) << 32) | lo) == color.va + 2u * color.array_pitch_bytes);
+    }
+
     // A pass whose fragment shaders read its own attachments (framebuffer fetch) must serialize overlapping
     // primitives: GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE (1) in sysmem, NO_FLUSH otherwise.
     for (const bool fb : {false, true}) {

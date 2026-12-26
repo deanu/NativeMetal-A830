@@ -4659,7 +4659,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const bool need_msaa_gmem_clear_prepass = pre_plan.needed;
                     const NmRenderPassBeginPayload &clear_prepass_rp = pre_plan.rp;
                     const NmA740GmemTilePlan &clear_prepass_plan = pre_plan.tile_plan;
-                    const uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+                    uint32_t clear_prepass_dwords = pre_plan.est_dwords;
+                    if (rp.reserved > 1u && !need_msaa_gmem_clear_prepass) {
+                        if (rp.reserved > 2048u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                        for (uint32_t i = 0; i < rp.color_count; ++i) {
+                            const auto &att = rp.colors[i];
+                            if (att.pixel_format != NM_FMT_NONE && att.layout != NM_LAYOUT_UBWC_4 &&
+                                att.load_action == NM_LOAD_ACTION_CLEAR) {
+                                // Additional A2D destination PKT4 (3) and CP_BLIT (2).
+                                clear_prepass_dwords += 5u * (rp.reserved - 1u);
+                            }
+                        }
+                    }
 
                     // Before entering a Sysmem render pass (native or GMEM->Sysmem fallback),
                     // look ahead to NM_CMD_END_PASS, pack optional SYSMEM SB6_FS_TEX descriptors
