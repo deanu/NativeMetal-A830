@@ -25310,6 +25310,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     rp.render_width = derivedWidth;
     rp.render_height = derivedHeight;
     rp.sample_count = passSampleCount ? passSampleCount : 1u;
+    // The A830 compositor has no tile visibility culling. A persistent color
+    // pass would replay the entire layer stack and its feedback waits per tile.
+    // Decide after validating the attachments so transient and MSAA passes keep GMEM.
+    if (rp.render_mode == NM_RENDER_MODE_GMEM && rp.sample_count == 1 && !rp.has_depth_stencil &&
+        rp.color_count == 1 && rp.colors[0].store_action == NM_STORE_ACTION_STORE &&
+        colorTextures[0] && colorTextures[0]->_desc.storageMode != MTLStorageModeMemoryless &&
+        nm_v2_chip_is_a830_gen1() && nm_v2_is_window_server_proc()) {
+        static const bool preferSysmem = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A830_FORCE_SYSMEM", "nm-force-sysmem=0");
+        if (preferSysmem) rp.render_mode = NM_RENDER_MODE_SYSMEM;
+    }
     // DIAG-SKY: render-target sizing census (draw→present→composite black-block investigation).
     if (nm_v2_diag_sky_enabled() && colorTextures[0]) {
         static std::atomic<uint32_t> sRpDiagN{0};
