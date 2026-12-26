@@ -2640,6 +2640,7 @@ struct NMV2AirInFlightCompile {
     NMV2BackendBox *_backendBox;
     io_service_t _acceleratorPort;
     NMV2Lock _glSurfaceLock;
+    BOOL _usesGpuAbiV16;
     io_connect_t _glSurfaceConnect;
     id _acceleratorService;
     __weak id _deviceWrapper;
@@ -3307,6 +3308,9 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     if (!_backendBox) return nil;
     _acceleratorPort = _backendBox->_acceleratorPort;
     _dev = _backendBox->_dev;
+    const int gpuAbi = nm_v2_device_uses_gpu_abi_v16(_dev);
+    if (gpuAbi < 0) return nil;
+    _usesGpuAbiV16 = gpuAbi != 0;
     nm_v2_device_get_info(_dev, &_devInfo);
     _a830ColorLayouts = nm_v2_device_a830_color_layouts(_dev);
     g_nmv2DescChipId.store(_devInfo.chip_id, std::memory_order_relaxed);
@@ -8845,7 +8849,7 @@ nmv2_ios_root_unlocked:
     _ioSurfaceMaintQueue = nil;
     _ioSurfaceTimerLock = nil;
     _pipelineCache = nil;
-    {
+    if (!_usesGpuAbiV16) {
         NMV2UnfairGuard glGuard(&_glSurfaceLock);
         if (_glSurfaceConnect) {
             IOServiceClose(_glSurfaceConnect);
@@ -8883,7 +8887,7 @@ static mach_port_t nm_v2_iosurface_create_mach_port_no_usecount(IOSurfaceRef sur
 }
 
 static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
-    if (!st || !st->_acceleratorPort) return 0;
+    if (!st || st->_usesGpuAbiV16 || !st->_acceleratorPort) return 0;
     NMV2UnfairGuard guard(&st->_glSurfaceLock);
     if (st->_glSurfaceConnect) return st->_glSurfaceConnect;
     io_connect_t conn = 0;
@@ -8891,6 +8895,34 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
         st->_glSurfaceConnect = conn;
     }
     return st->_glSurfaceConnect;
+}
+
+@protocol NMV2GLAlignment
+- (NSUInteger)linearTextureAlignmentBytes;
+@end
+
+// Kernel dimensions identify the window snapshot, independently of the backing size.
+static int nm_v2_gl_window(NMV2DeviceState *st, uint32_t sid, uint64_t *mode,
+                           uint32_t *width, uint32_t *height) {
+    uint32_t m, w, h;
+    int rc = nm_v2_find_window(st->_dev, sid, &m, &w, &h);
+    if (rc) return rc;
+    if (!w || !h) return (int)kIOReturnNotReady;
+    if (mode) *mode = m;
+    if (width) *width = w;
+    if (height) *height = h;
+    return 0;
+}
+
+struct NMV2GLFormat { uint32_t code, bytes; };
+static NMV2GLFormat nm_v2_gl_format(uint64_t mode) {
+    switch (mode & 15u) {
+        case 11: return {'l64r', 8};
+        case 12: return {'RGhA', 8};
+        case 13: return {'RGfA', 16};
+        case 15: return {'l10r', 4};
+        default: return {'BGRA', 4};
+    }
 }
 
 @interface NMV2GLDrawable : NSObject {
@@ -8945,7 +8977,8 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
     return self;
 }
 - (void)_clearLocked {
-    if (_sid && _regGen) {
+    // v16 owns its slots in the kernel. Only the legacy broker needs an unregister.
+    if (_sid && _regGen && !_st->_usesGpuAbiV16) {
         io_connect_t conn = nm_v2_device_gl_connect(_st);
         if (conn) {
             const uint64_t unregIn[2] = { (uint64_t)_sid, _regGen };
@@ -9034,8 +9067,27 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
     (void)face;
     (void)level;
     (void)isVolatile;
-    (void)scaleOptions;
     NMV2UnfairGuard guard(&_lock);
+    if (_st && _st->_usesGpuAbiV16) {
+        [self _clearLocked];
+        uint64_t foundMode;
+        uint32_t w, h;
+        int rc = nm_v2_gl_window(_st, sid, &foundMode, &w, &h);
+        if (rc) return rc;
+        if (colorDepthMode != UINT32_MAX && colorDepthMode != (foundMode & 15u))
+            return (int)kIOReturnBadArgument;
+        const uint32_t bw = (scaleOptions & 2u) ? scaledWidth : w;
+        const uint32_t bh = (scaleOptions & 2u) ? scaledHeight : h;
+        if (!bw || !bh || bw > kNMV2GlMaxDrawableDim || bh > kNMV2GlMaxDrawableDim)
+            return (int)kIOReturnBadArgument;
+        _sid = sid;
+        _windowMode = foundMode;
+        _surfaceWidth = w;
+        _surfaceHeight = h;
+        _width = bw;
+        _height = bh;
+        return 0;
+    }
     if (sid == 0u) {
         [self _clearLocked];
         return 0;
@@ -9180,7 +9232,48 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
 }
 - (IOSurfaceRef)lookupIOSurfaceAtIndex:(uint64_t)index CF_RETURNS_RETAINED {
     NMV2UnfairGuard guard(&_lock);
-    if (index >= 2u || !_surfs[index]) return nullptr;
+    if (index >= 2u) return nullptr;
+    if (_st && _st->_usesGpuAbiV16) {
+        if (!_sid) return nullptr;
+        // Serialize query/create/register across drawables sharing this device.
+        NMV2UnfairGuard deviceGuard(&_st->_glSurfaceLock);
+        const auto slot = [&](uint32_t surface, uint32_t *held) {
+            return nm_v2_window_image(_st->_dev, _sid, (uint32_t)index, _surfaceWidth,
+                                      _surfaceHeight, surface, held);
+        };
+        uint32_t held = 0;
+        if (slot(0, &held)) return nullptr;
+        const auto format = nm_v2_gl_format(_windowMode);
+        const size_t align = [(id<NMV2GLAlignment>)_device linearTextureAlignmentBytes];
+        if (!align) return nullptr;
+        if (held) {
+            IOSurfaceRef image = IOSurfaceLookup(held);
+            if (image) {
+                if (IOSurfaceGetWidth(image) == _width && IOSurfaceGetHeight(image) == _height &&
+                    IOSurfaceGetPixelFormat(image) == format.code &&
+                    IOSurfaceGetBytesPerRow(image) % align == 0)
+                    return image;
+                CFRelease(image);
+            }
+        }
+        const size_t row = (_width * format.bytes + align - 1) / align * align;
+        IOSurfaceRef image = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+            (__bridge NSString *)kIOSurfaceWidth: @(_width),
+            (__bridge NSString *)kIOSurfaceHeight: @(_height),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(format.code),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(format.bytes),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(row),
+        });
+        if (!image) return nullptr;
+        const uint32_t candidate = IOSurfaceGetID(image);
+        if (!candidate || slot(candidate, &held) || held != candidate) {
+            CFRelease(image);
+            return nullptr;
+        }
+        // Lookup/Create already yields +1. Never cache a v16 image across resize.
+        return image;
+    }
+    if (!_surfs[index]) return nullptr;
     CFRetain(_surfs[index]);
     return _surfs[index];
 }
@@ -33998,6 +34091,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 }
 - (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)sid {
     NMV2DeviceState *st = nm_v2_state(self);
+    if (st && st->_usesGpuAbiV16) return nm_v2_gl_window(st, sid, mode, width, height);
     io_connect_t conn = nm_v2_device_gl_connect(st);
     if (!conn) return (int)kIOReturnNotReady;
     const uint64_t inSid = (uint64_t)sid;
