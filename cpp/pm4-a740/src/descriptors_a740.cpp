@@ -314,6 +314,8 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_RG32_FLOAT:
             hw_fmt = FMT6_32_32_FLOAT;
             return true;
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
             hw_fmt = FMT6_16_16_16_16_UNORM;
             return true;
@@ -578,7 +580,6 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
         case NM_FMT_BGR10_XR_SRGB:
             hw_fmt = FMT6_10_10_10_2_UNORM;
             swap = WXYZ;
-            srgb = true;
             return true;
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
@@ -681,6 +682,8 @@ uint32_t tex_format_cpp(uint16_t fmt) {
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:

@@ -280,7 +280,9 @@ pub enum PixelFormat {
     YCbCr420v = 500,
     YCbCr420f = 501,
     YCbCrP010 = 502,
+    Bgra10XrUnorm = 552,
     Bgr10XrUnorm = 554,
+    Bgra10XrSrgb = 553,
     Bgr10XrSrgb = 555,
 }
 

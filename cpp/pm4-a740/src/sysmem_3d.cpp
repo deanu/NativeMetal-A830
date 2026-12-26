@@ -369,7 +369,6 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_BGR10_XR_SRGB:
             swap_out = WXYZ;
             ifmt_out = R2D_FLOAT16;
-            srgb_out = true;
             return FMT6_10_10_10_2_UNORM_DEST;
         case NM_FMT_RG11B10_FLOAT:
             ifmt_out = R2D_FLOAT16;
@@ -386,6 +385,8 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
         case NM_FMT_RG32_FLOAT:
             ifmt_out = R2D_FLOAT32;
             return FMT6_32_32_FLOAT;
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
             ifmt_out = R2D_FLOAT32;
             return FMT6_16_16_16_16_UNORM;
@@ -679,6 +680,8 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
         case NM_FMT_RG32_UINT:
         case NM_FMT_RG32_SINT:
         case NM_FMT_RG32_FLOAT:
+        case NM_FMT_BGRA10_XR_UNORM:
+        case NM_FMT_BGRA10_XR_SRGB:
         case NM_FMT_RGBA16_UNORM:
         case NM_FMT_RGBA16_SNORM:
         case NM_FMT_RGBA16_UINT:
@@ -2875,6 +2878,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
 
     for (uint32_t i = 0; i < 8u; ++i) {
         const bool bl = mrt_active[i] && !logic_op_en && (mrts[i].blend_enable != 0u);
+        uint32_t writeMask = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u;
+        if (mrts[i].pixel_format == NM_FMT_BGRA10_XR_UNORM || mrts[i].pixel_format == NM_FMT_BGRA10_XR_SRGB)
+            writeMask = (writeMask & 10u) | ((writeMask & 1u) << 2) | ((writeMask & 4u) >> 2);
         const bool rop_en = mrt_active[i] && mrt_logic_ok[i];
         const auto rb_cntl = A6XX_RB_MRT_CONTROL(
             i,
@@ -2882,7 +2888,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             .alpha_blend_en = bl,
             .rop_enable = rop_en,
             .rop_code = rop_en ? logic_rop : ROP_COPY,
-            .component_enable = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u,
+            .component_enable = writeMask,
         );
         if (bl) {
             const auto rb_bl = A6XX_RB_MRT_BLEND_CONTROL(
@@ -2907,7 +2913,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             // gen8 mirrors blend enable + write mask in SP (Turnip tu6_emit_rb_mrt_controls CHIP >= A8XX).
             st = writer.emit_reg32(SP_MRT_BLEND_CNTL_REG(
                 NM_PM4_CHIP, i, .color_blend_en = bl, .alpha_blend_en = bl,
-                .component_write_mask = mrt_active[i] ? (mrts[i].color_write_mask & 0xFu) : 0u));
+                .component_write_mask = writeMask));
             if (st != NM_EMIT_OK) return st;
         }
     }

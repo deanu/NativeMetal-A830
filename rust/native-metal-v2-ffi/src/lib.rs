@@ -10261,7 +10261,9 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
+        552 => PixelFormat::Bgra10XrUnorm as u16,       // MTLPixelFormatBGRA10_XR
         554 => PixelFormat::Bgr10XrUnorm as u16,       // MTLPixelFormatBGR10_XR
+        553 => PixelFormat::Bgra10XrSrgb as u16,        // MTLPixelFormatBGRA10_XR_sRGB
         555 => PixelFormat::Bgr10XrSrgb as u16,        // MTLPixelFormatBGR10_XR_sRGB
         // 552/553 (BGRA10_XR{,_sRGB}): no Turnip fd6 format (64-bit 10-bit), intentionally unmapped.
         _ => PixelFormat::None as u16,

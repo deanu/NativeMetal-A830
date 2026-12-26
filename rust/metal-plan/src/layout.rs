@@ -155,6 +155,8 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg32Sint as u16
         || pixel_format == PixelFormat::Rg32Float as u16
         || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Bgra10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgra10XrSrgb as u16
         || pixel_format == PixelFormat::Rgba16Uint as u16
         || pixel_format == PixelFormat::Rgba16Sint as u16
         || pixel_format == PixelFormat::Rgba16Float as u16
@@ -386,6 +388,8 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg32Sint as u16
         || pixel_format == PixelFormat::Rg32Float as u16
         || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Bgra10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgra10XrSrgb as u16
         || pixel_format == PixelFormat::Rgba16Snorm as u16
         || pixel_format == PixelFormat::Rgba16Uint as u16
         || pixel_format == PixelFormat::Rgba16Sint as u16
@@ -1255,6 +1259,8 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
         || pixel_format == PixelFormat::Rg32Sint as u16
         || pixel_format == PixelFormat::Rg32Float as u16
         || pixel_format == PixelFormat::Rgba16Unorm as u16
+        || pixel_format == PixelFormat::Bgra10XrUnorm as u16
+        || pixel_format == PixelFormat::Bgra10XrSrgb as u16
         || pixel_format == PixelFormat::Rgba16Snorm as u16
         || pixel_format == PixelFormat::Rgba16Uint as u16
         || pixel_format == PixelFormat::Rgba16Sint as u16
