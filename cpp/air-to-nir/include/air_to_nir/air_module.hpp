@@ -208,6 +208,7 @@ enum class AirArgKind : uint8_t {
     BaseInstance,
     Position,
     VertexInput,
+    StageIn,
     FragmentInput,
     FrontFacing,
     SampleId,
