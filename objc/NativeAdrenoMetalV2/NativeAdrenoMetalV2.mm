@@ -11293,6 +11293,33 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _vsStrideMask;
     uint32_t _vsVftMask;
     uint32_t _fsBufMask;
+    // Encoder-local immutable slices. Writable setBytes bindings already
+    // copy out to standalone BOs before dispatching GPU writes.
+    struct SliceCache {
+        struct Entry {
+            NMV2TransientBO *bo;
+            uint64_t offset;
+            size_t length;
+        } entries[2]{};
+        unsigned next = 0;
+
+        bool lookup(const void *data, size_t length,
+                    __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
+            for (const auto &e : entries) {
+                if (e.length == length && e.bo &&
+                    !memcmp((const uint8_t *)e.bo->_res.cpu_ptr + e.offset, data, length)) {
+                    *bo = e.bo;
+                    *offset = e.offset;
+                    return true;
+                }
+            }
+            return false;
+        }
+        void remember(NMV2TransientBO *bo, uint64_t offset, size_t length) {
+            entries[next] = {bo, offset, length};
+            next ^= 1u;
+        }
+    } _fragmentDataCache, _tableCache[2];
     uint32_t _fsDirtyBufMask;
     uint32_t _fsVftMask;
     uint64_t _vsTexMaskLo;
@@ -30792,8 +30819,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     const size_t allocLen = ((size_t)length + 63u) & ~63u;
     uint64_t sliceOff = 0ULL;
     __unsafe_unretained NMV2TransientBO *tbo = nil;
-    (void)nm_v2_cb_data_arena_slice_fast(
-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
+    if (length > 64 || !_fragmentDataCache.lookup(bytes, length, &tbo, &sliceOff)) {
+        (void)nm_v2_cb_data_arena_slice_fast(
+            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
+        if (tbo && length <= 64) _fragmentDataCache.remember(tbo, sliceOff, length);
+    }
     if (!tbo) {
         _fsBufMask &= ~bit;
         [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
@@ -31230,12 +31260,22 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                  nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
-            (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zeroInitFull, &descPool, &descPoolOff);
-            if (!descPool || !descPool->_res.cpu_ptr) {
-                [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
-                return NO;
-            }
-            uint8_t *poolBase = (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+            // Pack small reflected tables locally. Compare the complete zero-padded
+            // image, never object identities (views and offsets may have changed).
+            alignas(64) uint8_t scratch[4096];
+            const bool cacheable = hasRefl && !usesArgbuf && poolBytes <= sizeof(scratch) &&
+                !nm_v2_disable_bindless_skip() && !nm_v2_desc_page_align_enabled();
+            auto allocateTable = [&](BOOL zero) -> uint8_t * {
+                (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zero, &descPool, &descPoolOff);
+                if (!descPool || !descPool->_res.cpu_ptr) {
+                    [self _recordError:NM_V2_ERR_BACKEND message:@"failed to allocate graphics bindless pool"];
+                    return nullptr;
+                }
+                return (uint8_t *)descPool->_res.cpu_ptr + descPoolOff;
+            };
+            uint8_t *poolBase = cacheable ? scratch : allocateTable(zeroInitFull);
+            if (!poolBase) return NO;
+            if (cacheable) memset(scratch, 0, poolBytes);
             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
             };
@@ -31521,6 +31561,12 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 }
             }
 
+            if (cacheable && !_tableCache[bindlessSlot].lookup(scratch, poolBytes, &descPool, &descPoolOff)) {
+                uint8_t *dst = allocateTable(NO);
+                if (!dst) return NO;
+                memcpy(dst, scratch, poolBytes);
+                _tableCache[bindlessSlot].remember(descPool, descPoolOff, poolBytes);
+            }
             const uint32_t finalRefCount = !rs.heap ? rs.stackCount : (uint32_t)rs.heap->ids.size();
             NmV2BindlessBundleSlot &bs = bnd.bindless[blCount];
             bs.slot = bindlessSlot;
