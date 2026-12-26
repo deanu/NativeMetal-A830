@@ -95,11 +95,18 @@ int main(int argc, char **argv) {
         sh.ir3_byte_count = sizeof(gIr3);
         sh.reflection.chip_id = kChip;
         sh.reflection.binary_bytes = sizeof(gIr3);
+        sh.reflection.stage = NM_AIR_STAGE_VERTEX;
+        sh.reflection.is_post_tess_vertex = 1;
+        sh.reflection.tess_patch_type = 2;
+        sh.reflection.tess_control_point_count = 4;
+        sh.reflection.tess_uses_cp_table = 1;
         const NmAirCacheStatus s = nm_air_cache_store(argv[2], &mine, &sh);
         if (s != NM_AIR_CACHE_STORED) { std::fprintf(stderr, "FAIL: store %d\n", (int)s); return 1; }
         NmAirCompiledShader back{};
         const NmAirCacheStatus l = nm_air_cache_load(argv[2], kChip, &mine, &back);
-        const bool ok = l == NM_AIR_CACHE_HIT && back.ir3_byte_count == sizeof(gIr3) && std::memcmp(back.ir3_bytes, gIr3, sizeof(gIr3)) == 0;
+        const bool ok = l == NM_AIR_CACHE_HIT && back.reflection.is_post_tess_vertex == 1 &&
+                        back.reflection.tess_patch_type == 2 && back.reflection.tess_control_point_count == 4 &&
+                        back.reflection.tess_uses_cp_table == 1 && back.ir3_byte_count == sizeof(gIr3) && std::memcmp(back.ir3_bytes, gIr3, sizeof(gIr3)) == 0;
         nm_air_shader_free(&back);
         if (!ok) { std::fprintf(stderr, "FAIL: read back under the writer's own tag: %s\n", st(l)); return 1; }
         std::printf("KEY %s\n", mine.hex);

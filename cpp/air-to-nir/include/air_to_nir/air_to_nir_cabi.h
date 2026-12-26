@@ -17,7 +17,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
-#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
+#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: patch stage attributes and reflection */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
@@ -194,9 +194,14 @@ typedef struct NmAirStitchGraph {
     uint32_t                   function_count;
 } NmAirStitchGraph;
 
-enum NmAirStageFormat { NM_STAGE_USHORT2_UNORM = 1, NM_STAGE_UCHAR = 2 };
+enum { NM_AIR_TESS_CP_TABLE_SLOT = 29, NM_AIR_TESS_DOMAIN_VERT_SLOT = 30 };
+enum NmAirStageFormat {
+    NM_STAGE_USHORT2_UNORM = 1, NM_STAGE_UCHAR = 2,
+    NM_STAGE_FLOAT = 3, NM_STAGE_FLOAT2 = 4, NM_STAGE_FLOAT3 = 5, NM_STAGE_FLOAT4 = 6
+};
 typedef struct NmAirStageAttribute {
     uint32_t format, buffer_index, offset, stride, axis; /* axis 0=X, 1=Y */
+    uint32_t step_function; /* 0 default, 3 PerPatch, 4 PerPatchControlPoint */
 } NmAirStageAttribute;
 
 typedef struct NmAirStageInput {
@@ -451,6 +456,10 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
     uint32_t            cs_max_total_threads;        /* Effective CS ceiling including A830 barrier residency */
+    uint8_t is_post_tess_vertex;
+    uint8_t tess_patch_type; /* 1 triangle, 2 quad */
+    uint8_t tess_control_point_count;
+    uint8_t tess_uses_cp_table;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {

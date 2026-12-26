@@ -168,6 +168,12 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::Texture;
         } else if (key == "air.sampler") {
             arg.kind = AirArgKind::Sampler;
+        } else if (key == "air.position_in_patch") {
+            arg.kind = AirArgKind::PositionInPatch;
+        } else if (key == "air.patch_id") {
+            arg.kind = AirArgKind::PatchId;
+        } else if (key == "air.control_point_index_buffer") {
+            arg.kind = AirArgKind::ControlPointIndexBuffer;
         } else if (key == "air.vertex_id") {
             arg.kind = AirArgKind::VertexId;
         } else if (key == "air.instance_id") {
@@ -178,8 +184,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::BaseInstance;
         } else if (key == "air.position") {
             arg.kind = AirArgKind::Position;
-        } else if (key == "air.vertex_input" || key == "air.stage_in") {
-            arg.kind = key == "air.stage_in" ? AirArgKind::StageIn : AirArgKind::VertexInput;
+        } else if (key == "air.vertex_input" || key == "air.stage_in" ||
+                   key == "air.patch_input" || key == "air.patch_control_point_input") {
+            arg.kind = key == "air.patch_input" ? AirArgKind::PatchInput :
+                       key == "air.patch_control_point_input" ? AirArgKind::PatchControlPointInput :
+                       key == "air.stage_in" ? AirArgKind::StageIn : AirArgKind::VertexInput;
             uint32_t gvid = UINT32_MAX;
             if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
                 arg.location_index = static_cast<uint32_t>(v);
@@ -502,7 +511,19 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
             if (!extra || extra->kind != MdKind::Node || extra->operands.empty()) continue;
             std::string tag;
             if (md_is_string(mod, extra->operands[0], tag)) {
-                if ((tag == "air.reqd_workgroup_size" || tag == "air.work_group_size") && extra->operands.size() >= 4) {
+                if (tag == "air.patch") {
+                    std::string domain;
+                    uint64_t count = 0;
+                    if (extra->operands.size() >= 2)
+                        md_is_string(mod, extra->operands[1], domain);
+                    ep.patch_type = domain == "triangle" ? 1 : domain == "quad" ? 2 : 255;
+                    if (extra->operands.size() > 2) {
+                        if (!md_is_uint(mod, extra->operands.back(), count) || !count || count > 32)
+                            ep.patch_type = 255;
+                        else
+                            ep.control_points = count;
+                    }
+                } else if ((tag == "air.reqd_workgroup_size" || tag == "air.work_group_size") && extra->operands.size() >= 4) {
                     uint64_t x = 0, y = 0, z = 0;
                     if (md_is_uint(mod, extra->operands[1], x) &&
                         md_is_uint(mod, extra->operands[2], y) &&
@@ -521,6 +542,24 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 } else if (tag == "early_fragment_tests" || tag == "air.early_fragment_tests") {
                     ep.early_fragment_tests = true;
                 }
+            }
+        }
+        // A domain-only patch tag does not specify how many control points the shader consumes.
+        // A fixed-size control point array can supply that count independently of the domain.
+        if (ep.patch_type) {
+            for (const auto &arg : ep.inputs) {
+                if (arg.kind != AirArgKind::PatchControlPointInput || arg.arg_index >= fn->arg_type_ids.size())
+                    continue;
+                auto tid = fn->arg_type_ids[arg.arg_index];
+                if (tid >= mod.types.size()) continue;
+                if (mod.types[tid].kind == TypeKind::Pointer && !mod.types[tid].is_opaque_ptr)
+                    tid = mod.types[tid].elem_type;
+                if (tid >= mod.types.size() || mod.types[tid].kind != TypeKind::Array) continue;
+                const auto n = mod.types[tid].count;
+                if (!n || n > 32 || (ep.control_points && ep.control_points != n))
+                    ep.patch_type = 255;
+                else
+                    ep.control_points = n;
             }
         }
         mod.entries.push_back(std::move(ep));
