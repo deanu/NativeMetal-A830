@@ -232,6 +232,10 @@ enum class AirArgKind : uint8_t {
     VisibleFunctionTable,
     AmplificationId,
     AmplificationCount,
+    ThreadIndexInQuadgroup,
+    QuadgroupIndexInThreadgroup,
+    ThreadsPerQuadgroup,
+    QuadgroupsPerThreadgroup,
 };
 
 enum class AirInterpMode : uint8_t {
