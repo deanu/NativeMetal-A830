@@ -5106,12 +5106,74 @@ static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
     printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
 }
 
+static void test_cpu_indirect_commands(id<MTLDevice> dev) {
+    MTLIndirectCommandBufferDescriptor *desc = [MTLIndirectCommandBufferDescriptor new];
+    desc.commandTypes = MTLIndirectCommandTypeDraw;
+    id<MTLIndirectCommandBuffer> draws = [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1 options:0];
+    assert(draws.device == dev && draws.size == 1 && [draws indirectRenderCommandAtIndex:0]);
+
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    desc.inheritBuffers = NO;
+    desc.inheritPipelineState = NO;
+    desc.maxKernelBufferBindCount = 1;
+    id<MTLIndirectCommandBuffer> list = [dev newIndirectCommandBufferWithDescriptor:desc maxCommandCount:2 options:0];
+    desc.commandTypes = MTLIndirectCommandTypeDraw;
+    id<MTLIndirectComputeCommand> cmd = [list indirectComputeCommandAtIndex:1];
+    assert(cmd && ![list indirectComputeCommandAtIndex:2]);
+    id<MTLBuffer> original = [dev newBufferWithLength:4096 options:0];
+    id<MTLBuffer> input = [dev newBufferWithLength:4096 options:0];
+    id<MTLFunction> fn = make_reflected_function(dev, @"icb_cs", MTLFunctionTypeKernel, YES, 0u, NO);
+    const uint32_t used = 1;
+    set_ivar_bytes(fn, "_usedBufSlotMask", &used, sizeof(used));
+    set_ivar_bytes(fn, "_uboSlotMask", &used, sizeof(used));
+    NSError *error = nil;
+    id<MTLComputePipelineState> state = [dev newComputePipelineStateWithFunction:fn error:&error];
+    assert(state && !error);
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setBuffer:original offset:64 atIndex:0];
+    [enc setThreadgroupMemoryLength:16 atIndex:0];
+    [enc setStageInRegion:MTLRegionMake1D(5, 8)];
+    auto record = ^{
+        [cmd setComputePipelineState:state];
+        [cmd setKernelBuffer:input offset:0 atIndex:0];
+        [cmd setBarrier];
+        [cmd concurrentDispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    };
+    record();
+    [list resetWithRange:NSMakeRange(1, 1)];
+    auto before = desc_arena_offset(cb);
+    [enc executeCommandsInBuffer:list withRange:NSMakeRange(0, 2)];
+    assert(desc_arena_offset(cb) == before);
+    record();
+    [enc executeCommandsInBuffer:list withRange:NSMakeRange(0, 1)];
+    assert(desc_arena_offset(cb) == before);
+    [enc executeCommandsInBuffer:list withRange:NSMakeRange(1, 1)];
+    assert(desc_arena_offset(cb) > before && !cb.error);
+    auto address = [&](const char *name) {
+        Ivar iv = class_getInstanceVariable(object_getClass(enc), name);
+        assert(iv);
+        return (uint8_t *)(__bridge void *)enc + ivar_getOffset(iv);
+    };
+    assert(!object_getIvar(enc, class_getInstanceVariable(object_getClass(enc), "_pipeline")));
+    void *bound = nullptr;
+    memcpy(&bound, address("_boundBuffers"), sizeof(bound));
+    assert(bound == (__bridge void *)original);
+    assert(*(uint64_t *)address("_boundOffsets") == 64);
+    assert(*(uint64_t *)address("_threadgroupMemLengths") == 16);
+    assert(*(BOOL *)address("_hasStageInRegion") && ((MTLRegion *)address("_stageInRegion"))->origin.x == 5);
+    [enc endEncoding];
+    printf("PASS: CPU indirect range, reset and compute state restoration\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
         id<MTLDevice> dev = nm_v2_create_host_test_device();
         assert(dev != nil);
+        NMV2_RUN_TEST(test_cpu_indirect_commands, dev);
         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
         NMV2_RUN_TEST(test_base_limits_table, dev);
         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
