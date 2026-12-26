@@ -6470,6 +6470,15 @@ private:
             idx.src_type = nir_alu_type_for(val.type_id);
 
             if (entry_.stage == AirStage::Vertex) {
+                // bary.f can evaluate inf - inf even for a constant varying.
+                // Change exactly +/-inf, preserving NaNs, signed zero, position,
+                // and integer bit patterns. Clamp half before VPC widens it.
+                if (om.kind == AirOutputKind::VertexOutput && is_fp_type(val.type_id) &&
+                    (v->bit_size == 16 || v->bit_size == 32)) {
+                    const int inf = v->bit_size == 16 ? 0x7c00 : 0x7f800000;
+                    nir_def *is_inf = nir_ieq_imm(&b_, nir_fabs(&b_, v), inf);
+                    v = nir_bcsel(&b_, is_inf, nir_iadd_imm(&b_, v, -1), v);
+                }
                 // On Adreno A6XX/A7XX, SP_VS_OUTPUT_REG has no HALF_PRECISION bit and VPC
                 // interpolators are always 32-bit full registers (rN.c). Always widen <32-bit
                 // VS outputs to 32-bit before store_output (v8 / #403).
