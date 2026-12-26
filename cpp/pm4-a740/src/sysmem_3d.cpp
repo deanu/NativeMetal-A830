@@ -620,6 +620,7 @@ enum a6xx_format map_vertex_format(uint32_t vfmt, bool &is_float_out, uint32_t &
         case NM_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return FMT6_32_32_32_32_UINT;
         case NM_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return FMT6_10_10_10_2_UNORM;
         case NM_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return FMT6_10_10_10_2_SNORM;
+        case NM_VTX_FMT_FLOAT_RG11B10:     writemask_out = 0x7u; return FMT6_11_11_10_FLOAT;
         default:
             writemask_out = 0u;
             return FMT6_NONE;
@@ -3263,7 +3264,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
+        const bool force_scaled_float = (a.dst_regid & 0x1000u) != 0u;
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0x1FFFu) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -3272,6 +3274,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        if (force_scaled_float) {
+            is_float = true;
         }
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches

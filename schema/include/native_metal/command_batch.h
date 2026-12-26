@@ -180,6 +180,7 @@ enum NmVertexFormat {
     NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
     NM_VTX_FMT_UINT1010102_NORM  = 50,
     NM_VTX_FMT_INT1010102_NORM   = 51,
+    NM_VTX_FMT_FLOAT_RG11B10     = 52,
 };
 
 enum NmBlendFactor {

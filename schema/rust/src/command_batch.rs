@@ -187,6 +187,7 @@ pub enum VertexFormat {
     UChar4NormBgra = 49,
     UInt1010102Norm = 50,
     Int1010102Norm = 51,
+    FloatRG11B10 = 52,
 }
 
 #[repr(u32)]

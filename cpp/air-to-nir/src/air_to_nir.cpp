@@ -2024,6 +2024,7 @@ private:
                 if (!arg.arg_name.empty()) {
                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
                 }
+                meta_.input_interp_by_slot[VERT_ATTRIB_GENERIC0 + loc] = fp ? 1u : 0u;
                 break;
             }
             case AirArgKind::FragmentInput: {
@@ -4707,6 +4708,156 @@ private:
                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
             }
             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+            if (dim == GLSL_SAMPLER_DIM_CUBE && !is_depth && !is_ms) {
+                // Apple AIR read_texture_cube[_array]: (tex, [sampler_ptr], uint2 coord, uint face[, uint layer], uint lod[, uint access])
+                // Adreno cube descriptors only accept 3D direction vectors, so read() converts
+                // (texel, face) into the exact texel-center direction and samples via TXL with a
+                // nearest clamp-to-edge inline sampler (matching Mesa/Turnip readCube).
+                nir_def *texel = resize_vec(as_u32(args[ai++].ssa), 2);
+                nir_def *face = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai++].ssa) : nir_imm_int(&b_, 0);
+                nir_def *layer = (is_array && ai < args.size() && args[ai].ssa) ? as_u32(args[ai++].ssa) : nullptr;
+                nir_def *lod = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai++].ssa) : nir_imm_int(&b_, 0);
+
+                nir_def *color_res = nullptr;
+                if (read_write(ai)) {
+                    nir_def *z = layer ? nir_iadd(&b_, face, nir_imul_imm(&b_, layer, 6)) : face;
+                    nir_def *xyzw = nir_vec4(&b_, nir_channel(&b_, texel, 0), nir_channel(&b_, texel, 1),
+                                             z, nir_imm_int(&b_, 0));
+                    struct _nir_bindless_image_load_indices idx{};
+                    idx.image_dim = GLSL_SAMPLER_DIM_2D;
+                    idx.image_array = true;
+                    idx.format = PIPE_FORMAT_NONE;
+                    idx.access = ACCESS_COHERENT;
+                    idx.dest_type = dfp ? nir_type_float32
+                                        : (contains(name, ".s.") ? nir_type_int32 : nir_type_uint32);
+                    nir_def *h = opts_.bindless ? make_tex_bindless_handle(rtex_ptr) : nir_imm_int(&b_, rtex_ptr.metal_index);
+                    color_res = _nir_build_bindless_image_load(&b_, 4, 32, h, xyzw, nir_imm_int(&b_, 0), lod, idx);
+                    color_res = resize_vec(color_res, dnc);
+                    if (dbs != 32)
+                        color_res = dfp ? nir_f2fN(&b_, color_res, dbs) : nir_u2uN(&b_, color_res, dbs);
+                } else {
+                    // Allocate or reuse an inline nearest/clamp-to-edge sampler (mip=nearest, lod_max=FLT_MAX).
+                    // raw0 bits: addr_s/t/r=1 (clamp_to_edge), mag=0, min=0, mip=1 (nearest), lod_min=0, lod_max=0x7bff (65504).
+                    const uint64_t raw0 = (1ULL) | (1ULL << 3) | (1ULL << 6) | (1ULL << 13) | (0x7BFFULL << 40);
+                    const std::pair<uint64_t, uint64_t> raw_key{raw0, 0ULL};
+                    uint32_t samp_slot = 0u;
+                    if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+                        samp_slot = rkit->second;
+                    } else {
+                        const uint32_t stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+                        if (stage_idx >= 16u) {
+                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                        "cube read exceeds 16 distinct inline sampler slots");
+                        }
+                        samp_slot = 176u + stage_idx;
+                        inline_sampler_slot_by_raw_[raw_key] = samp_slot;
+                        NmAirInlineSamplerInfo si{};
+                        si.desc_slot = samp_slot;
+                        si.desc_set = stage_desc_set();
+                        si.address_s = 1u;
+                        si.address_t = 1u;
+                        si.address_r = 1u;
+                        si.mag_filter = 0u;
+                        si.min_filter = 0u;
+                        si.mip_filter = 1u;
+                        si.unnormalized_coords = 0u;
+                        si.compare_func = 0u;
+                        si.max_anisotropy = 1u;
+                        si.lod_min = 0.0f;
+                        si.lod_max = 65504.0f;
+                        si.border_color = 0u;
+                        si.raw_state[0] = raw0;
+                        si.raw_state[1] = 0ULL;
+                        std::snprintf(si.global_name, sizeof(si.global_name), "__nm_cube_read_nearest");
+                        meta_.inline_samplers.push_back(si);
+                        AirArgMeta fake_arg{};
+                        fake_arg.location_index = stage_idx;
+                        fake_arg.address_space = 2;
+                        fake_arg.arg_name = "__nm_cube_read_nearest";
+                        record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, samp_slot);
+                    }
+
+                    // Query level size via TXS.
+                    const unsigned txs_nsrcs = (opts_.bindless ? 1u : 0u) + 1u;
+                    nir_tex_instr *txs = nir_tex_instr_create(b_.shader, txs_nsrcs);
+                    txs->op = nir_texop_txs;
+                    txs->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+                    txs->is_array = is_array;
+                    txs->dest_type = nir_type_int32;
+                    unsigned tsi = 0;
+                    if (opts_.bindless) {
+                        txs->src[tsi++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr));
+                    } else {
+                        txs->texture_index = rtex_ptr.metal_index;
+                    }
+                    txs->src[tsi++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+                    const uint32_t txs_comps = nir_tex_instr_dest_size(txs);
+                    nir_def_init(&txs->instr, &txs->def, txs_comps, 32);
+                    nir_builder_instr_insert(&b_, &txs->instr);
+
+                    nir_def *sz2 = nir_vec2(&b_, nir_channel(&b_, &txs->def, 0),
+                                            nir_channel(&b_, &txs->def, txs_comps > 1 ? 1 : 0));
+                    nir_def *at = nir_fadd_imm(&b_,
+                        nir_fdiv(&b_, nir_fadd_imm(&b_, nir_fmul_imm(&b_, nir_u2f32(&b_, texel), 2.0), 1.0),
+                                 nir_i2f32(&b_, sz2)),
+                        -1.0);
+                    nir_def *right = nir_channel(&b_, at, 0);
+                    nir_def *down = nir_channel(&b_, at, 1);
+                    nir_def *left = nir_fneg(&b_, right);
+                    nir_def *up = nir_fneg(&b_, down);
+                    nir_def *one = nir_imm_float(&b_, 1.0f);
+                    nir_def *back = nir_imm_float(&b_, -1.0f);
+                    nir_def *dirs[6] = {
+                        nir_vec3(&b_, one, up, left),
+                        nir_vec3(&b_, back, up, right),
+                        nir_vec3(&b_, right, one, down),
+                        nir_vec3(&b_, right, back, up),
+                        nir_vec3(&b_, right, up, one),
+                        nir_vec3(&b_, left, up, back),
+                    };
+                    nir_def *dir = dirs[0];
+                    for (uint32_t fi = 1; fi < 6; ++fi) {
+                        dir = nir_bcsel(&b_, nir_ieq_imm(&b_, face, fi), dirs[fi], dir);
+                    }
+                    nir_def *sc = layer ? nir_vec4(&b_, nir_channel(&b_, dir, 0), nir_channel(&b_, dir, 1),
+                                                   nir_channel(&b_, dir, 2), nir_u2f32(&b_, layer))
+                                        : dir;
+                    std::vector<nir_tex_src> srcs;
+                    if (opts_.bindless) {
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
+                        srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_sampler_handle,
+                                                           make_bindless_handle(stage_desc_set(), samp_slot)));
+                    }
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, sc));
+                    srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(&b_, lod)));
+                    nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+                    tex->op = nir_texop_txl;
+                    tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
+                    tex->is_array = is_array;
+                    tex->is_shadow = false;
+                    tex->coord_components = static_cast<uint8_t>(layer ? 4 : 3);
+                    tex->dest_type = dest_alu;
+                    if (!opts_.bindless) {
+                        tex->texture_index = rtex_ptr.metal_index;
+                        tex->sampler_index = samp_slot - 176u;
+                    }
+                    for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+                    const uint32_t tex_comps = nir_tex_instr_dest_size(tex);
+                    nir_def_init(&tex->instr, &tex->def, tex_comps, dbs);
+                    nir_builder_instr_insert(&b_, &tex->instr);
+                    color_res = (tex_comps == dnc) ? &tex->def : resize_vec(&tex->def, dnc);
+                }
+                out.type_id = inst.type_id;
+                if (returns_sparse_struct) {
+                    out.is_agg = true;
+                    AirVal cval; cval.type_id = color_tid; cval.ssa = color_res;
+                    AirVal rval; rval.type_id = cur_mod_->types[inst.type_id].fields[1]; rval.ssa = nir_imm_intN_t(&b_, 1, 8);
+                    out.agg = {cval, rval};
+                } else {
+                    out.ssa = color_res;
+                }
+                return true;
+            }
             nir_def *coord = as_u32(args[ai++].ssa);
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
             nir_def *arr_idx = nullptr;
