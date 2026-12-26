@@ -30,6 +30,22 @@ typedef struct NmAirCacheKey {
     char    hex[NM_AIR_CACHE_KEY_HEX_LEN];
 } NmAirCacheKey;
 
+/* Caller serializes access to each archive. Keys come from nm_air_cache_compute_key.
+ * Add copies a shader, load replaces contents only on success (STORED).
+ * A HIT returns independent storage released with nm_air_shader_free.
+ * Serialize returns STORED and a malloc buffer released with nm_air_archive_free_bytes. */
+#define NM_AIR_ARCHIVE_VERSION UINT32_C(1)
+typedef struct NmAirArchive NmAirArchive;
+NmAirArchive *nm_air_archive_create(uint32_t chip_id);
+void nm_air_archive_destroy(NmAirArchive *archive);
+NmAirCacheStatus nm_air_archive_load_bytes(NmAirArchive *archive, const uint8_t *bytes, size_t size);
+NmAirCacheStatus nm_air_archive_add_compiled(NmAirArchive *archive, const NmAirCacheKey *key,
+                                              const NmAirCompiledShader *shader);
+NmAirCacheStatus nm_air_archive_lookup(const NmAirArchive *archive, const NmAirCacheKey *key,
+                                        NmAirCompiledShader *out_shader);
+NmAirCacheStatus nm_air_archive_serialize(const NmAirArchive *archive, uint8_t **bytes, size_t *size);
+void nm_air_archive_free_bytes(uint8_t *bytes);
+
 /* Compute deterministic 256-bit cache key for a compile request (chip_id, compiler revision,
  * C ABI version, semantic compile flags, local_size_override, function name, target AIR payload
  * hash, sorted function constants, sorted linked functions, and sorted visible function tables). */

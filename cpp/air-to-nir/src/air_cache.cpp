@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#include <zlib.h>
 
 namespace {
 
@@ -768,10 +769,9 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     return NM_AIR_OK;
 }
 
-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
-                                    const NmAirCacheKey *key,
-                                    const NmAirCompiledShader *shader) {
-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
+static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key, const NmAirCompiledShader *shader,
+                                          std::vector<uint8_t> &file_buf) {
+    if (!valid_hex_key(key) || !shader ||
         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
@@ -888,7 +888,6 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (payload.size() > kMaxCacheFileBytes - 128u) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
-    std::vector<uint8_t> file_buf;
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
     put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
@@ -921,6 +920,16 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
 
+    return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader) {
+    if (!cache_dir || !cache_dir[0]) return NM_AIR_CACHE_ERR_INVALID;
+    std::vector<uint8_t> file_buf;
+    auto status = encode_cache_blob(key, shader, file_buf);
+    if (status != NM_AIR_CACHE_STORED) return status;
     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
     const std::string sub = cache_subdir_path(cache_dir, *key);
     if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
@@ -1137,6 +1146,120 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     return NM_AIR_CACHE_HIT;
 }
+
+// Little endian: magic, version, chip, revision length + bytes, count,
+// sorted (blob length, NMAC blob) pairs, IEEE CRC32 over all preceding bytes.
+// NMAC already includes the stage key at offset 64 and authenticates it with SHA256.
+using ArchiveKey = std::array<uint8_t, NM_AIR_CACHE_KEY_BYTES>;
+struct NmAirArchive {
+    uint32_t chip;
+    std::map<ArchiveKey, std::vector<uint8_t>> entries;
+    size_t body_size = 0;
+};
+
+constexpr uint32_t kArchiveMagic = 0x52414d4e; // NMAR
+constexpr size_t kArchiveLimit = 256u << 20;
+constexpr size_t kEntryLimit = 65536;
+
+static ArchiveKey archive_key(const NmAirCacheKey &key) {
+    ArchiveKey result;
+    std::memcpy(result.data(), key.bytes, result.size());
+    return result;
+}
+
+NmAirArchive *nm_air_archive_create(uint32_t chip) {
+    return chip ? new (std::nothrow) NmAirArchive{chip, {}, 0} : nullptr;
+}
+
+void nm_air_archive_destroy(NmAirArchive *a) { delete a; }
+void nm_air_archive_free_bytes(uint8_t *bytes) { std::free(bytes); }
+
+NmAirCacheStatus nm_air_archive_add_compiled(NmAirArchive *a, const NmAirCacheKey *key,
+                                              const NmAirCompiledShader *shader) try {
+    if (!a || !key || !shader || shader->ir3_byte_count > kMaxCacheFileBytes)
+        return NM_AIR_CACHE_ERR_INVALID;
+    if (shader->reflection.chip_id != a->chip) return NM_AIR_CACHE_ERR_MISMATCH;
+    std::vector<uint8_t> blob;
+    auto status = encode_cache_blob(key, shader, blob);
+    if (status != NM_AIR_CACHE_STORED) return status;
+    auto id = archive_key(*key);
+    auto old = a->entries.find(id);
+    size_t total = a->body_size + 4 + blob.size();
+    if (old != a->entries.end()) total -= 4 + old->second.size();
+    else if (a->entries.size() >= kEntryLimit) return NM_AIR_CACHE_ERR_INVALID;
+    if (total + 24 + std::strlen(nm_air_compiler_revision()) > kArchiveLimit)
+        return NM_AIR_CACHE_ERR_INVALID;
+    a->entries.insert_or_assign(id, std::move(blob));
+    a->body_size = total;
+    return NM_AIR_CACHE_STORED;
+} catch (...) { return NM_AIR_CACHE_ERR_OOM; }
+
+NmAirCacheStatus nm_air_archive_lookup(const NmAirArchive *a, const NmAirCacheKey *key,
+                                        NmAirCompiledShader *out) try {
+    if (!a || !key || !out) return NM_AIR_CACHE_ERR_INVALID;
+    *out = {};
+    auto it = a->entries.find(archive_key(*key));
+    if (it == a->entries.end()) return NM_AIR_CACHE_MISS;
+    return decode_cache_blob(it->second.data(), it->second.size(), a->chip, key, out);
+} catch (...) { return NM_AIR_CACHE_ERR_OOM; }
+
+NmAirCacheStatus nm_air_archive_serialize(const NmAirArchive *a, uint8_t **bytes, size_t *size) try {
+    if (!a || !bytes || !size) return NM_AIR_CACHE_ERR_INVALID;
+    *bytes = nullptr;
+    *size = 0;
+    std::vector<uint8_t> buf;
+    buf.reserve(24 + std::strlen(nm_air_compiler_revision()) + a->body_size);
+    put_u32(buf, kArchiveMagic);
+    put_u32(buf, NM_AIR_ARCHIVE_VERSION);
+    put_u32(buf, a->chip);
+    put_lstr(buf, nm_air_compiler_revision());
+    put_u32(buf, a->entries.size());
+    for (const auto &[id, blob] : a->entries) {
+        put_u32(buf, blob.size());
+        put_bytes(buf, blob.data(), blob.size());
+    }
+    put_u32(buf, crc32(0, buf.data(), buf.size()));
+    *bytes = static_cast<uint8_t *>(std::malloc(buf.size()));
+    if (!*bytes) return NM_AIR_CACHE_ERR_OOM;
+    std::memcpy(*bytes, buf.data(), buf.size());
+    *size = buf.size();
+    return NM_AIR_CACHE_STORED;
+} catch (...) { return NM_AIR_CACHE_ERR_OOM; }
+
+NmAirCacheStatus nm_air_archive_load_bytes(NmAirArchive *a, const uint8_t *bytes, size_t size) try {
+    if (!a || !bytes) return NM_AIR_CACHE_ERR_INVALID;
+    if (size < 24 || size > kArchiveLimit) return NM_AIR_CACHE_ERR_CORRUPT;
+    Reader rd{bytes, size - 4}, tail{bytes + size - 4, 4};
+    uint32_t magic, version, chip, len, count, crc;
+    if (!rd.get_u32(magic) || magic != kArchiveMagic || !rd.get_u32(version) ||
+        !rd.get_u32(chip) || !rd.get_u32(len) || !rd.need(len)) return NM_AIR_CACHE_ERR_CORRUPT;
+    const char *rev = nm_air_compiler_revision();
+    if (version != NM_AIR_ARCHIVE_VERSION || chip != a->chip || len != std::strlen(rev) ||
+        std::memcmp(bytes + rd.pos, rev, len)) return NM_AIR_CACHE_ERR_MISMATCH;
+    rd.pos += len;
+    if (!tail.get_u32(crc) || crc != crc32(0, bytes, rd.size) ||
+        !rd.get_u32(count) || count > kEntryLimit) return NM_AIR_CACHE_ERR_CORRUPT;
+    auto start = rd.pos;
+    decltype(a->entries) entries;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!rd.get_u32(len) || len < 128 || len > kMaxCacheFileBytes || !rd.need(len))
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        auto *blob = bytes + rd.pos;
+        NmAirCacheKey key{};
+        std::memcpy(key.bytes, blob + 64, sizeof(key.bytes));
+        NmAirCompiledShader tmp{};
+        auto status = decode_cache_blob(blob, len, chip, &key, &tmp);
+        if (status != NM_AIR_CACHE_HIT) return status;
+        nm_air_shader_free(&tmp);
+        if (!entries.try_emplace(archive_key(key), blob, blob + len).second)
+            return NM_AIR_CACHE_ERR_CORRUPT;
+        rd.pos += len;
+    }
+    if (rd.pos != rd.size) return NM_AIR_CACHE_ERR_CORRUPT;
+    a->entries.swap(entries);
+    a->body_size = rd.pos - start;
+    return NM_AIR_CACHE_STORED;
+} catch (...) { return NM_AIR_CACHE_ERR_OOM; }
 
 NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    uint32_t chip_id,
