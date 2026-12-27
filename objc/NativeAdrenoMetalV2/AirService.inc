@@ -27,11 +27,15 @@
 @end
 
 static bool nm_air_service_enabled() {
+#ifdef NM_AIR_SERVICE_ONLY
+    return true;
+#else
     static const bool enabled = [] {
         const char *v = getenv("NM_A830_AIR_SERVICE");
         return v && !strcmp(v, "1");
     }();
     return enabled;
+#endif
 }
 
 static char nmAirKey;
