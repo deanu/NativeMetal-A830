@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+mode=${1:---touch}
+[[ "$mode" == --touch || "$mode" == --workbuddy ]] || exit 2
 test "$(id -un)" = ehai
 mkdir -p target/m3wb
 out=$(mktemp -d target/m3wb/touch.XXXXXX)
@@ -11,7 +13,7 @@ dir=$("${ssh_cmd[@]}" 'cd /tmp && sudo -nu erhai -H mktemp -d /private/tmp/nmB-t
 [[ $dir =~ ^/private/tmp/nmB-touch\.[a-zA-Z0-9]+$ ]]
 echo "$dir" > "$out/tablet-path"
 "${ssh_cmd[@]}" "cd /tmp && sudo -nu erhai -H sh -c 'cd $dir && umask 077 && cat >test.py'" < "$out/test.py"
-"${ssh_cmd[@]}" "cd /tmp && /bin/bash -s -- $dir" <<'REMOTE' | tee "$out/events.jsonl"
+"${ssh_cmd[@]}" "cd /tmp && /bin/bash -s -- $dir $mode" <<'REMOTE' | tee "$out/events.jsonl"
 set -euo pipefail
 dir=$1
 key=machdep.erhai_trace_display_on
@@ -22,7 +24,7 @@ test "$("${user[@]}" osascript -l JavaScript -e 'ObjC.import("Cocoa");let r=$.NS
 sysctl -n machdep.erhai_touch_inject | grep 'inject=1' >&2
 trap 'sysctl -w "$key=0" >&2' EXIT
 sysctl -w "$key=1" >&2
-"${user[@]}" python3 -u "$dir/test.py" --touch | while IFS= read -r row; do
+"${user[@]}" python3 -u "$dir/test.py" "$2" | while IFS= read -r row; do
  if [[ $row =~ ^SWIPE\ ([0-9]{3,4})\ ([0-9]{3,4})$ ]]; then
     x=${BASH_REMATCH[1]}
     y=${BASH_REMATCH[2]}
