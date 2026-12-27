@@ -1,5 +1,5 @@
 //! Exact `#[repr(C)]` Rust bindings and lock-free helpers for `onepluspad-2pro-macos`
-//! v0.16.0+ `drivers/soc/gpu/Sm8750Gpu/gpu_abi.h` (AGXAccelerator open type `0x4133`).
+//! v1.0.0 TurnipMetal ccfdb606 gpu_abi.h. The Cargo feature keeps its original name.
 //!
 //! Every struct size is proven at compile time against `gpu_abi.h`'s `static_assert`s.
 
@@ -9,7 +9,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::abi::AbiWirePod;
 
 /// `IOServiceOpen` open type for v0.16.0+ `Sm8750Gpu/core/` (`AGXDeviceUserClient`).
-pub const GPU_OPEN_TYPE: u32 = 0x4133;
+pub const GPU_ABI_VERSION: u32 = 2;
+pub const GPU_OPEN_TYPE: u32 = 0x4133_0000 | GPU_ABI_VERSION;
 /// Maximum inline `IOConnectCallStructMethod` input payload bytes (`GpuMaxInput`).
 pub const GPU_MAX_INPUT: usize = 4096;
 /// Read-only shared status page mapped automatically by the kernel at open (`GpuPageBytes`).
@@ -32,12 +33,14 @@ pub mod method {
     pub const CLOSE: u32 = 9;
     pub const WINDOW: u32 = 10;
     pub const WINDOW_IMAGE: u32 = 11;
-    pub const COUNT: u32 = 12;
+    pub const BIND: u32 = 12;
+    pub const COUNT: u32 = 13;
 }
 
 pub mod info_flags {
     /// `GpuBoCached` is available (always set on A830 with hardware IO-coherency).
     pub const CACHED: u32 = 1;
+    pub const RAY_TRACING: u32 = 2;
 }
 
 pub mod bo_source {
@@ -51,6 +54,7 @@ pub mod bo_flags {
     pub const NO_CPU: u32 = 2;
     pub const GPU_READ_ONLY: u32 = 4;
     pub const UNBACKED: u32 = 8;
+    pub const SPARSE: u32 = 16;
 }
 
 pub mod bo_state {
@@ -128,7 +132,7 @@ pub struct GpuInfo {
     pub ubwc_swizzle: u32,
     pub ubwc_version: u32,
     pub macrotile_mode: u32,
-    pub zero: u32,
+    pub cores: u32,
     pub max_bo_bytes: u64,
     pub budget_bytes: u64,
 }
@@ -243,7 +247,7 @@ pub struct GpuWindowImage {
     pub zero: u32,
 }
 
-// Compile-time layout proofs matching `drivers/soc/gpu/Sm8750Gpu/gpu_abi.h:103-109`.
+// Compile-time layout proofs matching `TurnipMetal gpu_abi.h`.
 const _: () = {
     assert!(size_of::<GpuPage>() == GPU_PAGE_BYTES);
     assert!(size_of::<GpuHandle>() == 8);
@@ -392,4 +396,14 @@ pub fn deadline_from_timeout_ns(timeout_ns: u64) -> u64 {
 #[cfg(not(target_os = "macos"))]
 pub fn deadline_from_timeout_ns(timeout_ns: u64) -> u64 {
     timeout_ns
+}
+
+#[test]
+fn turnipmetal_v2_open_and_layout() {
+    assert_eq!(GPU_OPEN_TYPE, 0x4133_0002);
+    assert_eq!(method::WINDOW_IMAGE, 11);
+    assert_eq!(method::BIND, 12);
+    assert_eq!(method::COUNT, 13);
+    assert_eq!(core::mem::offset_of!(GpuInfo, cores), 52);
+    assert_eq!(core::mem::offset_of!(GpuInfo, max_bo_bytes), 56);
 }

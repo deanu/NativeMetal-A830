@@ -63,7 +63,7 @@ pub trait XnuAdrenoTransport: Send {
         false
     }
 
-    /// Upstream v0.16.0+ `Sm8750Gpu/core/` `gpu_abi.h` (open type `0x4133`, 12 direct methods).
+    /// Upstream v0.16.0+ `Sm8750Gpu/core/` `gpu_abi.h` (open type `0x41330002`, 13 direct methods).
     fn gpu_abi_v16(&self) -> bool {
         false
     }

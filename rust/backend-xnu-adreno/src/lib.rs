@@ -6344,7 +6344,7 @@ mod tests {
                             ubwc_swizzle: 0x6,
                             ubwc_version: 5,
                             macrotile_mode: 1,
-                            zero: 0,
+                            cores: 6,
                             max_bo_bytes: 1 << 30,
                             budget_bytes: 8 << 30,
                         };
