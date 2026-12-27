@@ -285,6 +285,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
             if (errno == EINTR) continue;
             return false;
         }
+        if (n == 0) return false;
         off += static_cast<size_t>(n);
     }
     return true;
@@ -977,9 +978,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
+    // Metal sandbox policies may deny both F_FULLFSYNC and fsync. These
+    // entries are disposable and checked on load. Keep atomic publication,
+    // but do not require durability for functions<N>.data.
+    const bool ready = wrote && (metal_sandbox || fsync_fd(fd));
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!ready || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
@@ -989,6 +993,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
+    if (metal_sandbox) return NM_AIR_CACHE_STORED;
     // Best-effort parent directory fsync for crash durability
     const int dfd = ::open(sub.c_str(), O_RDONLY);
     if (dfd >= 0) {
