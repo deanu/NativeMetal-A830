@@ -142,6 +142,10 @@ cat > "$OUT/NMAdrenoMetal.bundle/Contents/Info.plist" <<'EOF'
 <key>NSPrincipalClass</key><string>NMAdrenoMetalDevice</string>
 </dict></plist>
 EOF
+if [[ ${NM_BUILD_AIR_SERVICE:-0} == 1 ]]; then
+    source tools/air-plugin
+    build_air_plugin "$OUT/objs" "$OUT/NMAdrenoMetal.bundle/Contents/Resources"
+fi
 codesign -s - --force --pagesize 4096 "$OUT/NMAdrenoMetal.bundle"
 codesign --verify --strict "$OUT/NMAdrenoMetal.bundle"
 

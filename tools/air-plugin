@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Source after a830-build-config. The driver's AIR objects share the same
+# compiler revision as the plugin. Only the plugin gets the four service exports.
+build_air_plugin() {
+    local objects=$1 resources=$2 src
+    local plugin="$resources/libNMAirCompiler.dylib"
+    local entry="$objects/../air-service-entry.o"
+    local inputs=() linker=() nm_cmd
+    mkdir -p "$resources"
+    for src in "${AIR_SOURCES[@]}"; do inputs+=("$objects/${src##*/}.o"); done
+    "${CXX_CMD[@]}" "${CF[@]}" "${AIR_FLAGS[@]}" -fvisibility=hidden \
+        -c cpp/air-to-nir/service/Plugin.cpp -o "$entry"
+    if [[ -n ${NM_DARWIN_LD:-} ]]; then
+        linker=("$NM_DARWIN_LD" -dylib -arch arm64e -syslibroot "$SDK" -platform_version macos 27.0 26.1
+            -dead_strip -install_name @rpath/libNMAirCompiler.dylib -exported_symbol '_MTLCompiler*')
+        nm_cmd=llvm-nm-21
+    else
+        linker=("${CXX_CMD[@]}" "${CF[@]}" -dynamiclib -Wl,-dead_strip
+            -Wl,-install_name,@rpath/libNMAirCompiler.dylib '-Wl,-exported_symbol,_MTLCompiler*')
+        nm_cmd=nm
+    fi
+    "${linker[@]}" "$entry" "${inputs[@]}" "${MESA_LIBS[@]}" -lc++ -lz -lSystem -o "$plugin"
+    python3 - "$plugin" "$resources/compiler.identity" <<'PY'
+import hashlib, pathlib, sys
+digest = hashlib.sha256()
+for path in (sys.argv[1], 'cpp/air-to-nir/service/Request.hpp', 'cpp/air-to-nir/service/Reply.hpp',
+             'cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h'):
+    digest.update(pathlib.Path(path).read_bytes())
+pathlib.Path(sys.argv[2]).write_bytes(digest.digest())
+PY
+    if [[ -n ${NM_DARWIN_LD:-} ]]; then
+        rcodesign sign --config-file /dev/null --binary-identifier org.deanu.a830.NMAirCompiler "$plugin"
+    else
+        codesign -s - --force --identifier org.deanu.a830.NMAirCompiler "$plugin"
+        codesign --verify --strict "$plugin"
+    fi
+    diff -u <(printf '%s\n' _MTLCompilerBuildRequestWithSerializedBitcode _MTLCompilerCreate \
+        _MTLCompilerDelete _MTLCompilerReleaseReply) <("$nm_cmd" -gUj "$plugin" | LC_ALL=C sort)
+}

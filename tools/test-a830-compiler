@@ -23,6 +23,11 @@ link=(-Wl,--start-group "${MESA_LIBS[@]}" -Wl,--end-group -pthread -ldl -lz)
 "${cxx[@]}" "${AIR_FLAGS[@]}" cpp/air-to-nir/tests/test_a830_backend.cpp \
     "${objects[@]}" "${link[@]}" -o "$out/backend"
 "$out/backend" "$out/cache"
+for test in service_request service_plugin; do
+    "${cxx[@]}" "${AIR_FLAGS[@]}" -UNDEBUG "cpp/air-to-nir/tests/$test.cpp" \
+        cpp/air-to-nir/service/Plugin.cpp "${objects[@]}" "${link[@]}" -o "$out/$test"
+    "$out/$test"
+done
 "${cxx[@]}" "${AIR_FLAGS[@]}" cpp/air-to-nir/tests/test_air_a830.cpp \
     "${objects[@]}" "${link[@]}" -o "$out/suite"
 if [[ -n "${2:-}" ]]; then
