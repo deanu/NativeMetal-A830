@@ -1593,3 +1593,29 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
 }
 
 } // extern "C"
+
+// The plugin and driver exchange the same single-entry blob as the disk cache.
+// Do not round-trip through a temporary file or expose pointers to the service.
+#include "../service/Reply.hpp"
+namespace nm::service {
+bool pack(const NmAirCacheKey &key, const NmAirCompiledShader &shader, std::vector<uint8_t> &out) {
+    out.clear();
+    return encode_cache_blob(&key, &shader, out) == NM_AIR_CACHE_STORED;
+}
+
+bool unpack(uint32_t chip, const NmAirCacheKey &key, std::span<const uint8_t> data,
+            NmAirCompiledShader &out) {
+    NmAirCompiledShader tmp{};
+    if (decode_cache_blob(data.data(), data.size(), chip, &key, &tmp) != NM_AIR_CACHE_HIT)
+        return false;
+    const auto &r = tmp.reflection;
+    if (r.sizedwords > tmp.ir3_byte_count / 4 || r.full_reg_footprint > 128 ||
+        r.half_reg_footprint > 128 || r.constant_data_size > tmp.ir3_byte_count ||
+        (r.constant_data_size && r.constant_data_offset > tmp.ir3_byte_count - r.constant_data_size)) {
+        nm_air_shader_free(&tmp);
+        return false;
+    }
+    out = tmp;
+    return true;
+}
+} // namespace nm::service
