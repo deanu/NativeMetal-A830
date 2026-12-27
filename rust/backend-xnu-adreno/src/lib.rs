@@ -3044,7 +3044,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
         const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
         let submit_res = if let Some(v16) = self.gpu_v16 {
-            let mut v16_ibs: Vec<gpu_abi_v16::GpuIb> = Vec::with_capacity(segments.len());
+            // Single-IB jobs need no heap allocation for the temporary wire descriptors.
+            let mut single = [gpu_abi_v16::GpuIb::default()];
+            let mut many;
+            let v16_ibs = if segments.len() == 1 {
+                &mut single[..]
+            } else {
+                many = vec![gpu_abi_v16::GpuIb::default(); segments.len()];
+                &mut many[..]
+            };
             for (idx, seg) in segments.iter().enumerate() {
                 let b = &sub.buffers[idx];
                 let begins = idx == 0
@@ -3053,11 +3061,11 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         .first()
                         .copied()
                         .is_some_and(gpu_abi_v16::is_cp_thread_control_hdr);
-                v16_ibs.push(gpu_abi_v16::GpuIb {
+                v16_ibs[idx] = gpu_abi_v16::GpuIb {
                     iova: b.iova,
                     dwords: (b.bytes / 4) as u32,
                     flags: if begins { gpu_abi_v16::ib_flags::BEGINS } else { 0 },
-                });
+                };
             }
             let send_v16_job = |transport: &mut T,
                                 ibs: &[gpu_abi_v16::GpuIb],
@@ -3093,7 +3101,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             };
             let room = gpu_abi_v16::GPU_MAX_SUBMIT_ITEMS;
             let res: Result<u64, XnuAdrenoError> = if v16_ibs.len() + v16_surfaces.len() <= room {
-                send_v16_job(&mut self.transport, &v16_ibs, &v16_surfaces)
+                send_v16_job(&mut self.transport, v16_ibs, &v16_surfaces)
             } else {
                 // Split into read-surface barrier jobs, IB job, then write-surface barrier jobs.
                 let mut r: Result<u64, XnuAdrenoError> = Ok(0);
@@ -3112,7 +3120,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     }
                 }
                 if r.is_ok() {
-                    r = send_v16_job(&mut self.transport, &v16_ibs, &[]);
+                    r = send_v16_job(&mut self.transport, v16_ibs, &[]);
                 }
                 if r.is_ok() {
                     let writes: Vec<gpu_abi_v16::GpuSurfaceUse> = v16_surfaces
