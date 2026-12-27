@@ -694,6 +694,7 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
                                  uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
                                  uint64_t value);
 /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
+uint64_t nm_v2_gpu_clock_zero(NmV2Device *dev);
 int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
 int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,

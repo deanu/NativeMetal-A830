@@ -10265,6 +10265,8 @@ struct NMV2SavedPassBegin {
 };
 #include "DescriptorPair.h"
 #include "SlicePrefix.h"
+#include "GpuTimes.h"
+#include <mach/mach_time.h>
 
 struct NMV2XRMasks {
     uint64_t packed = 0, words = 0, srgb = 0;
@@ -11265,6 +11267,9 @@ struct NMV2RenderSlotTable {
     CFTimeInterval _kernelEndTime;
     CFTimeInterval _gpuStartTime;
     CFTimeInterval _gpuEndTime;
+    NMV2TransientBO *_gpuSamples;
+    uint64_t _gpuClockZero;
+    BOOL _gpuSamplesSealed;
     std::vector<IOSurfaceRef> _inUseSurfaces;
 }
 @property(copy, nullable) NSString *label;
@@ -21447,6 +21452,23 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
+    static const bool sampleTimes = [] {
+        const char *v = getenv("NM_A830_GPU_TIMES");
+        return v && !strcmp(v, "1");
+    }();
+    if (sampleTimes && (cb->_gpuClockZero = nm_v2_gpu_clock_zero(st->_dev))) {
+        const uint64_t empty[2] = {};
+        NMV2TransientBO *bo = nm_v2_alloc_transient_bo_ex(
+            _device, NM_RES_BUFFER, empty, sizeof(empty), sizeof(empty), NO);
+        if (bo) {
+            const auto &r = bo->_res;
+            if (nm_v2_batch_write_timestamp(cb->_batch, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags, 0) == NM_V2_OK) {
+                cb->_gpuSamples = bo;
+                [cb->_retainedObjects addObject:bo]; // includes timeout quarantine
+            }
+        }
+    }
     return cb;
 }
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
@@ -22990,10 +23012,25 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
     const double nowSec = nm_v2_uptime_sec();
+    NmGpuTimes times{};
+    if (_gpuSamplesSealed && tailCommitOk && fenceRetired && wrc == NM_V2_OK && shadowSt) {
+        const auto &r = _gpuSamples->_res;
+        mach_timebase_info_data_t tb{};
+        if (mach_timebase_info(&tb) == KERN_SUCCESS &&
+            nm_v2_resource_prepare_cpu_read(shadowSt->_dev, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags) == NM_V2_OK) {
+            uint64_t samples[2];
+            memcpy(samples, r.cpu_ptr, sizeof(samples));
+            times = nm_gpu_times(samples[0], samples[1], _gpuClockZero,
+                                 nm_v2_gpu_clock_zero(shadowSt->_dev), tb.numer, tb.denom,
+                                 _kernelStartTime, nowSec);
+        }
+    }
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
         _completing = YES;
-        _gpuEndTime = nowSec;
+        if (times.end) _gpuStartTime = times.start;
+        _gpuEndTime = times.end ? times.end : nowSec;
         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
@@ -23733,6 +23770,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
         NMV2_LOCK(self) {
             _committingTailBatch = YES;
+        }
+        if (_gpuSamples) {
+            const auto &r = _gpuSamples->_res;
+            _gpuSamplesSealed = nm_v2_batch_barrier(_batch, 1, 1) == NM_V2_OK &&
+                nm_v2_batch_write_timestamp(_batch, r.token_id, r.token_generation,
+                                            r.token_kind, r.token_flags, 8) == NM_V2_OK;
         }
         BOOL tailPreFault = NO;
         commitRc = [st _commitBatchWithDirectLease:tailDirectLeaseId
