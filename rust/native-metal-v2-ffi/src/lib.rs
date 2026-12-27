@@ -2593,14 +2593,17 @@ pub extern "C" fn nm_v2_event_v16_signal(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_gpu_clock_zero(dev: *mut NmV2Device) -> u64 {
-    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
-    if !dev.is_null() {
-        if let Some((page, _, _, _)) = unsafe { &*dev }.gpu_v16_wait {
-            return backend_xnu_adreno::gpu_abi_v16::page_clock_zero(page);
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if !dev.is_null() {
+            if let Some((page, _, _, _)) = unsafe { &*dev }.gpu_v16_wait {
+                return backend_xnu_adreno::gpu_abi_v16::page_clock_zero(page);
+            }
         }
-    }
-    let _ = dev;
-    0
+        let _ = dev;
+        0
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -10358,6 +10361,11 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffi_clock_zero_without_v16_falls_back() {
+        assert_eq!(nm_v2_gpu_clock_zero(core::ptr::null_mut()), 0);
+    }
 
     #[test]
     fn ffi_batch_write_timestamp_validates_args_and_records_a_write() {
