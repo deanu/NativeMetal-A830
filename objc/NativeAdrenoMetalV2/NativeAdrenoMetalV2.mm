@@ -53,6 +53,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "Scanout.h"
+#include "TransferRows.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
@@ -14326,9 +14327,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         }
         uint8_t *dstBytes = (uint8_t *)stage.contents;
         const uint8_t *srcBytes = (const uint8_t *)pixelBytes;
-        for (NSUInteger y = 0; y < region.size.height; ++y) {
-            memcpy(dstBytes + y * stageBpr, srcBytes + y * srcBpr, (size_t)rowBytes);
-        }
+        nmCopyStageRows(dstBytes, stageBpr, srcBytes, srcBpr, (size_t)rowBytes, region.size.height);
         NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
@@ -14581,9 +14580,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
             const uint8_t *srcBytes = (const uint8_t *)stage.contents;
             uint8_t *dstBytes = (uint8_t *)pixelBytes;
-            for (NSUInteger y = 0; y < region.size.height; ++y) {
-                memcpy(dstBytes + y * dstBpr, srcBytes + y * stageBpr, (size_t)rowBytes);
-            }
+            nmCopyStageRows(dstBytes, dstBpr, srcBytes, stageBpr, (size_t)rowBytes, region.size.height);
         }
         return;
     }
@@ -35708,6 +35705,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isSharedRtUbwc =
         nm_v2_a840_shared_ubwc_enabled(st->_devInfo.chip_id) &&
         desc.storageMode == MTLStorageModeShared &&
+        // Honour CPU-oriented owned colour textures. Imported surfaces and
+        // heap layouts have separate contracts and must keep their physical layout.
+        (!isA830Chip || isDepthStencil || desc.allowGPUOptimizedContents) &&
         (((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) || isDepthStencil);
     const BOOL ubwcEligible =
         !sDisableUbwc &&
