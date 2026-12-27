@@ -82,6 +82,7 @@ RUST_LIB="$OUT/librust_pac.a"
 # ---- 5. Use the same emitter instances and compiler flags as the host test.
 read -r -a CXX_CMD <<< "${CXX:-xcrun clang++}"
 CF=(-target "$TARGET" -isysroot "$SDK" -arch arm64e -std=c++20 -O2 -Wall -Wextra -Wno-deprecated-declarations)
+if [[ ${NM_BUILD_AIR_SERVICE:-0} == 1 ]]; then CF+=(-DNM_ENABLE_AIR_SERVICE=1); fi
 mkdir -p "$OUT/objs"
 xcrun clang -target "$TARGET" -isysroot "$SDK" -std=c11 -O2 -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o "$OUT/objs/pac.o"
 for src in "${PM4_SOURCES[@]}"; do

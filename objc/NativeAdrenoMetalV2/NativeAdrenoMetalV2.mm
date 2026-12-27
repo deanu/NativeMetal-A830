@@ -17510,6 +17510,10 @@ struct AirLinkedCompileBundle {
     }
 };
 
+#if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
+#include "AirService.inc"
+#endif
+
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional
 // MTLFunctionConstantValues + optional MTLLinkedFunctions into real Adreno 740 IR3 + C ABI v3 reflection.
 // P0-2: Synchronized on `fn` (lock order: always `fn` -> `st` / `st->_airCompilerLock`, never back to `fn`)
@@ -17682,7 +17686,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
         const BOOL wantArchiveKey = (specOpts != nullptr) &&
             (specOpts->binaryArchives.count > 0 || specOpts->failOnBinaryArchiveMiss || specOpts->storeToArchive != nil);
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || wantArchiveKey)) {
+        bool useService = false;
+#if defined(NM_ENABLE_AIR_SERVICE)
+        useService = nm_air_service_enabled();
+#endif
+        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || wantArchiveKey || useService)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
@@ -17823,12 +17831,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         compiled.error_detail_utf8 = strdup(inFlight->result.error_detail_utf8);
                     }
                 } else {
-                    std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
-                    if (comp) {
-                        ast = nm_air_compile(comp.get(), &req, &compiled);
-                        [st _releaseAirCompiler:std::move(comp)];
-                    } else {
-                        ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+#if defined(NM_ENABLE_AIR_SERVICE)
+                    if (useService) {
+                        ast = haveKey ? nm_air_remote_compile(fn->_device, cacheChipId, req, cacheKey, compiled)
+                                      : NM_AIR_ERR_INVALID_ARGUMENT;
+                    } else
+#endif
+                    {
+                        std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
+                        if (comp) {
+                            ast = nm_air_compile(comp.get(), &req, &compiled);
+                            [st _releaseAirCompiler:std::move(comp)];
+                        } else {
+                            ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                        }
                     }
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
                         (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
@@ -42006,6 +42022,16 @@ static Class nm_v2_metal_device_class(void) {
                             method_getTypeEncoding(methods[i]));
         }
         free(methods);
+#if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
+        if (nm_air_service_enabled()) {
+            methods = class_copyMethodList(NMAirDeviceCallbacks.class, &count);
+            for (unsigned i = 0; i < count; ++i) {
+                class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
+                                method_getTypeEncoding(methods[i]));
+            }
+            free(methods);
+        }
+#endif
         class_addProtocol(cls, @protocol(MTLDevice));
         if (Protocol *spi = objc_getProtocol("MTLDeviceSPI")) {
             class_addProtocol(cls, spi);
