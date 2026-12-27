@@ -8557,6 +8557,35 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
     })
 }
 
+fn checked_ib_words<'a>(words: &'a [u32], seg: &NmIbSegmentDesc) -> Result<&'a [u32], i32> {
+    let start = seg.word_offset as usize;
+    let end = start.checked_add(seg.word_count as usize).ok_or(NM_V2_ERR_EMIT)?;
+    words.get(start..end).ok_or(NM_V2_ERR_EMIT)
+}
+
+#[cfg(any(test, all(target_os = "macos", not(feature = "host-mock"))))]
+enum CheckedIbs<'a> {
+    Single(&'a [u32]),
+    Grouped(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>),
+}
+
+#[cfg(any(test, all(target_os = "macos", not(feature = "host-mock"))))]
+fn checked_ibs<'a>(
+    words: &'a [u32],
+    segs: &[NmIbSegmentDesc],
+    ib2: &'a [u32],
+    patches: &[NmPm4Ib2Patch],
+) -> Result<CheckedIbs<'a>, i32> {
+    // A single dispatch normally needs neither an IB index map nor patch storage.
+    if let [seg] = segs {
+        if seg.word_count != 0 && patches.is_empty() {
+            return checked_ib_words(words, seg).map(CheckedIbs::Single);
+        }
+    }
+    validate_and_slice_segments_with_ib2(words, segs, ib2, patches)
+        .map(|(slices, groups)| CheckedIbs::Grouped(slices, groups))
+}
+
 /// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
 /// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
 #[allow(dead_code)]
@@ -8572,16 +8601,8 @@ fn validate_and_slice_segments_with_ib2<'a>(
         if s.word_count == 0 {
             continue;
         }
-        let start = s.word_offset as usize;
-        let len = s.word_count as usize;
-        let Some(end) = start.checked_add(len) else {
-            return Err(NM_V2_ERR_EMIT);
-        };
-        if end > all_words.len() {
-            return Err(NM_V2_ERR_EMIT);
-        }
         let idx = slices.len();
-        slices.push(&all_words[start..end]);
+        slices.push(checked_ib_words(all_words, s)?);
         ib_index_to_slice.push((s.ib_index, idx));
     }
     let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
@@ -9538,8 +9559,7 @@ fn batch_commit_impl(
                         )
                     }
                 };
-                let Ok((slices, per_seg_patches)) =
-                    validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
+                let Ok(checked) = checked_ibs(all_words, segs, ib2_words, ib2_patches)
                 else {
                     let sc = seg_res.segment_count;
                     let wc = seg_res.word_count;
@@ -9550,6 +9570,10 @@ fn batch_commit_impl(
                         sc, wc, i2w, i2p
                     );
                     return NM_V2_ERR_EMIT;
+                };
+                let segment_count = match &checked {
+                    CheckedIbs::Single(_) => 1,
+                    CheckedIbs::Grouped(slices, _) => slices.len(),
                 };
                 let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
                 let has_render = segs.iter().any(|s| (s.flags & 0x20u32) != 0);
@@ -9600,7 +9624,7 @@ fn batch_commit_impl(
                             let txt_path = format!("{}/batch_{:04}.txt", dir, next_id);
                             let mut info = format!(
                                 "batch_id={} cmds={} leases={} words={} segs={} scoped_imports={} has_compute={} has_render={} gmem={} sysmem={}\n",
-                                next_id, frozen.command_count, prepared_submit.leases().len(), all_words.len(), slices.len(),
+                                next_id, frozen.command_count, prepared_submit.leases().len(), all_words.len(), segment_count,
                                 scoped_imports.len(), has_compute, has_render,
                                 frozen.telemetry.gmem_pass_count, frozen.telemetry.sysmem_pass_count
                             );
@@ -9636,14 +9660,14 @@ fn batch_commit_impl(
                     eprintln!(
                         "[NM-V2-RUST] COMMIT-STEP3 batch_id={} segs={} words={} scoped_imports={} has_compute={} has_render={}",
                         next_id,
-                        slices.len(),
+                        segment_count,
                         all_words.len(),
                         scoped_imports.len(),
                         has_compute,
                         has_render
                     );
                 }
-                if slices.is_empty()
+                if segment_count == 0
                     || (skip_compute && has_compute)
                     || (skip_shaders && has_shaders)
                     || skip_batch_id == Some(next_id)
@@ -9659,17 +9683,28 @@ fn batch_commit_impl(
                     if dump_commit {
                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
                     }
-                    let submit_segs: Vec<IbSubmitSegment<'_>> = slices
-                        .iter()
-                        .zip(per_seg_patches.iter())
-                        .map(|(&ib1_w, patches)| IbSubmitSegment {
-                            ib1_words: ib1_w,
-                            ib2_words,
-                            ib2_patches: patches.as_slice(),
-                        })
-                        .collect();
+                    let single;
+                    let many: Vec<_>;
+                    let submit_segs: &[IbSubmitSegment<'_>] = match &checked {
+                        CheckedIbs::Single(words) => {
+                            single = [IbSubmitSegment {
+                                ib1_words: words,
+                                ib2_words,
+                                ib2_patches: &[],
+                            }];
+                            &single
+                        }
+                        CheckedIbs::Grouped(slices, groups) => {
+                            many = slices.iter().zip(groups).map(|(&words, patches)| IbSubmitSegment {
+                                ib1_words: words,
+                                ib2_words,
+                                ib2_patches: patches,
+                            }).collect();
+                            &many
+                        }
+                    };
                     let r = g.backend.submit_ib_segments_with_manifest(
-                        &submit_segs,
+                        submit_segs,
                         &scoped_imports,
                         None,
                         5_000_000_000,
@@ -15038,6 +15073,28 @@ mod tests {
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn single_ib_borrows_valid_words_and_preserves_patch_validation() {
+        let words = [9, 10, 11];
+        let mut seg = NmIbSegmentDesc {
+            ib_index: 3, word_offset: 1, word_count: 2,
+            bo_ref_start: 0, bo_ref_count: 0, reloc_start: 0, reloc_count: 0, flags: 0,
+        };
+        let check = |s: &NmIbSegmentDesc| checked_ibs(&words, std::slice::from_ref(s), &[], &[]);
+        let Ok(CheckedIbs::Single(slice)) = check(&seg) else { panic!() };
+        assert_eq!(slice, &words[1..]);
+        assert_eq!(slice.as_ptr(), words[1..].as_ptr());
+        let patch = NmPm4Ib2Patch {
+            segment_index: 4, ib1_word_offset: 0, ib2_word_offset: 0, ib2_word_count: 1,
+        };
+        assert!(matches!(checked_ibs(&words, std::slice::from_ref(&seg), &words, &[patch]),
+                         Err(NM_V2_ERR_EMIT)));
+        seg.word_offset = u32::MAX;
+        assert!(matches!(check(&seg), Err(NM_V2_ERR_EMIT)));
+        seg.word_count = 0;
+        assert!(matches!(check(&seg), Ok(CheckedIbs::Grouped(s, p)) if s.is_empty() && p.is_empty()));
     }
 
     #[test]
