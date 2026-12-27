@@ -11007,6 +11007,7 @@ struct NMV2ThreadPtrScope {
     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     NSUInteger _maxCommandBufferCount;
+    dispatch_semaphore_t _availableBuffers;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
     pid_t _responsiblePid;
@@ -11157,6 +11158,7 @@ struct NMV2RenderSlotTable {
     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
     NMV2BackendBox *_backendBox;
     NMV2CommandQueue *_queue;
+    BOOL _ownsQueueSlot;
     NmV2CommandBatch *_batch;
     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
     BOOL _renderSlotTableInUse;
@@ -21400,7 +21402,15 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 - (id<MTLCommandBuffer>)commandBuffer {
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
+    // Wait outside all submission and resource locks. The Rust in-flight cap
+    // rejects excess work rather than providing Metal command queue backpressure.
+    dispatch_semaphore_wait(_availableBuffers, DISPATCH_TIME_FOREVER);
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    if (!cb) {
+        dispatch_semaphore_signal(_availableBuffers);
+        return nil;
+    }
+    cb->_ownsQueueSlot = YES;
     cb->_device = _device;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
@@ -22978,6 +22988,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         signals = [_pendingEventSignals copy];
         [_pendingEventSignals removeAllObjects];
         [_pendingEventWaits removeAllObjects];
+    }
+    // The terminal transition above is single-owner. Return capacity before
+    // any user callback can re-enter the queue, even if the buffer stays retained.
+    if (_ownsQueueSlot) {
+        _ownsQueueSlot = NO;
+        dispatch_semaphore_signal(_queue->_availableBuffers);
     }
     // Signal encoded events whether or not the command buffer succeeded: waiters observe the failure through
     // the command buffer's status/error, and an unsignalled event would block them until they time out.
@@ -25683,6 +25699,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     }
 }
 - (void)dealloc {
+    // Includes abandoned buffers and failures during batch creation.
+    if (_ownsQueueSlot) dispatch_semaphore_signal(_queue->_availableBuffers);
     [self _releaseInUseSurfaces];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -37325,6 +37343,11 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 }
 
 - (id<MTLCommandQueue>)newCommandQueue {
+    return [self newCommandQueueWithMaxCommandBufferCount:64];
+}
+
+- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
+    if (maxCount > (NSUInteger)LONG_MAX) return nil;
     NMV2DeviceState *st = nm_v2_state(self);
     NMV2CommandQueue *q = [[NMV2CommandQueue alloc] init];
     if (!q) return nil;
@@ -37343,7 +37366,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
         q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
     }
-    q->_maxCommandBufferCount = 64;
+    q->_maxCommandBufferCount = maxCount ?: 64;
+    q->_availableBuffers = dispatch_semaphore_create((long)q->_maxCommandBufferCount);
+    if (!q->_availableBuffers) return nil;
     if (st && st->_useRealtimeExecutors) {
         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
         q->_bgPriority = 0;
@@ -37354,11 +37379,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     return q;
 }
 
-- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
-    NMV2CommandQueue *q = (NMV2CommandQueue *)[self newCommandQueue];
-    if (q && maxCount > 0) q->_maxCommandBufferCount = maxCount;
-    return q;
-}
 
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(id)descriptor {
     NSUInteger maxCount = 64;
