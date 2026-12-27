@@ -21211,9 +21211,12 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     const BOOL hasDirectShadowOverlap = [cb _hasAnyDirectShadowOverlapForDeviceState:commitSt];
 
     [_queueCond lock];
+    // An implicit enqueue with no blocked predecessor goes directly to the
+    // ready FIFO. Explicit enqueue order and the single submitter still apply.
+    const BOOL direct = !cb->_enqueuedInQueue && _enqueuedOrder.count == 0;
     if (!cb->_enqueuedInQueue) {
         cb->_enqueuedInQueue = YES;
-        [_enqueuedOrder addObject:cb];
+        if (!direct) [_enqueuedOrder addObject:cb];
     }
     if (!cb->_committedFlag) {
         NMV2_LOCK(cb) {
@@ -21251,10 +21254,9 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
     // in strict Metal enqueue order while holding `_queueCond`.
     BOOL movedAnyToReady = NO;
-    while (_enqueuedOrder.count > 0) {
-        NMV2CommandBuffer *head = _enqueuedOrder[0];
-        if (!head->_committedFlag) break;
-        [_enqueuedOrder removeObjectAtIndex:0];
+    NMV2CommandBuffer *head = direct ? cb : _enqueuedOrder.firstObject;
+    while (head && head->_committedFlag) {
+        if (!direct) [_enqueuedOrder removeObjectAtIndex:0];
         if (!head->_queuedForSubmit) {
             head->_queuedForSubmit = YES;
             head->_submitSeq = ++_issuedSubmitSeq;
@@ -21265,6 +21267,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             }
             movedAnyToReady = YES;
         }
+        if (direct) break;
+        head = _enqueuedOrder.firstObject;
     }
 
     // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
@@ -21274,7 +21278,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     // when no active submitter holds the token, caller is not re-entering `_executeCommitOnSubmitQueue`,
     // and `cb` reached `_readyToSubmit`. Any CB in the prefix with waits, segments, or shadow work
     // stays on `_submitQueue` unless the caller is already on `commitQueue` (`_submitQueue`).
-    const BOOL onSubmitQ = [self _isOnSubmitQueue];
+    const BOOL onSubmitQ = preferInline && [self _isOnSubmitQueue];
     if (preferInline && !_submitExecuting &&
         tNMV2ActiveSubmitQueue != (__bridge const void *)self) {
         const NSUInteger idx = [_readyToSubmit indexOfObjectIdenticalTo:cb];
@@ -21307,7 +21311,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     [_queueCond unlock];
 
     if (runInline) {
-        NMV2DeviceState *st = nm_v2_state(_device);
+        NMV2DeviceState *st = commitSt;
         NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
         for (;;) {
             NMV2CommandBuffer *item = nil;
