@@ -1,0 +1,218 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] ir3: reduce runtime of ir3_def_live_after (Mesa !47185)
+
+
+Cherry-pick of Mesa merge request !47185 (MIT, open at carry time),
+2 commits, tip a5445d03047328b411e2d4405f518c4348463a18:
+  bc972a1f03c3 ir3: Reindex instrs after shared RA spilling, before coalescing.
+  a5445d030473 ir3: Reduce the runtime of ir3_def_live_after().
+MR base e4668e5ac190. Applied with git apply, zero fuzz/conflicts, on
+top of patch 0007. Behaviour-preserving uses-by-ip data structure +
+binary search plus the shared-RA reindex pairing commit.
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+
+diff --git a/src/freedreno/ir3/ir3_liveness.c b/src/freedreno/ir3/ir3_liveness.c
+index ac6afce..52e91a9 100644
+--- a/src/freedreno/ir3/ir3_liveness.c
++++ b/src/freedreno/ir3/ir3_liveness.c
+@@ -148,8 +148,84 @@ ir3_calc_liveness_for(void *mem_ctx, struct ir3 *ir, reg_filter_cb filter_src,
+    return live;
+ }
+ 
++/* Only defs that this liveness named; filtered-out defs may carry stale names
++ * from another pass.
++ */
++static bool
++src_has_named_def(struct ir3_liveness *live, struct ir3_register *src)
++{
++   return src->def && src->def->name < live->definitions_count &&
++          live->definitions[src->def->name] == src->def;
++}
++
++static int
++cmp_unsigned(const void *a, const void *b)
++{
++   unsigned ua = *(const unsigned *)a, ub = *(const unsigned *)b;
++   return ua < ub ? -1 : ua > ub;
++}
++
++/* Record the instr->ip of every use of every def, so that
++ * ir3_def_live_after() can find uses later in a block without walking it.
++ * instr->ip must already be assigned such that the instructions of each block
++ * have consecutive, increasing ips (e.g. ir3_index_instrs_for_merge_sets()),
++ * and the IR must not change until ir3_liveness_free_uses().
++ */
++void
++ir3_liveness_index_uses(struct ir3_liveness *live, struct ir3 *ir)
++{
++   unsigned *start =
++      rzalloc_array(live, unsigned, live->definitions_count + 1);
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         foreach_src (src, instr) {
++            if (src_has_named_def(live, src))
++               start[src->def->name + 1]++;
++         }
++      }
++   }
++
++   for (unsigned i = 0; i < live->definitions_count; i++)
++      start[i + 1] += start[i];
++
++   unsigned *ips = ralloc_array(live, unsigned,
++                                MAX2(start[live->definitions_count], 1));
++   unsigned *fill = ralloc_array(live, unsigned, live->definitions_count);
++   memcpy(fill, start, live->definitions_count * sizeof(*fill));
++
++   foreach_block (block, &ir->block_list) {
++      foreach_instr (instr, &block->instr_list) {
++         foreach_src (src, instr) {
++            if (src_has_named_def(live, src))
++               ips[fill[src->def->name]++] = instr->ip;
++         }
++      }
++   }
++
++   ralloc_free(fill);
++
++   for (unsigned i = 0; i < live->definitions_count; i++) {
++      if (start[i + 1] - start[i] > 1)
++         qsort(&ips[start[i]], start[i + 1] - start[i], sizeof(*ips),
++               cmp_unsigned);
++   }
++
++   live->use_ips_start = start;
++   live->use_ips = ips;
++}
++
++void
++ir3_liveness_free_uses(struct ir3_liveness *live)
++{
++   ralloc_free(live->use_ips_start);
++   ralloc_free(live->use_ips);
++   live->use_ips_start = NULL;
++   live->use_ips = NULL;
++}
++
+ /* Return true if "def" is live after "instr". It's assumed that "def"
+- * dominates "instr".
++ * dominates "instr". Uses must be indexed with ir3_liveness_index_uses().
+  */
+ bool
+ ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
+@@ -167,17 +243,27 @@ ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
+       return false;
+ 
+    /* Ok, now comes the tricky case, where "def" is killed somewhere in
+-    * "instr"'s block and we have to check if it's before or after.
++    * "instr"'s block and we have to check if it's before or after. The block's
++    * instructions have consecutive ips, so look for a use with an ip in
++    * (instr->ip, last ip of the block].
+     */
+-   foreach_instr_rev (test_instr, &instr->block->instr_list) {
+-      if (test_instr == instr)
+-         break;
++   assert(live->use_ips);
++   const unsigned *ips = live->use_ips;
++   unsigned lo = live->use_ips_start[def->name];
++   unsigned hi = live->use_ips_start[def->name + 1];
+ 
+-      for (unsigned i = 0; i < test_instr->srcs_count; i++) {
+-         if (test_instr->srcs[i]->def == def)
+-            return true;
+-      }
++   while (lo < hi) {
++      unsigned mid = lo + (hi - lo) / 2;
++      if (ips[mid] <= instr->ip)
++         lo = mid + 1;
++      else
++         hi = mid;
+    }
+ 
+-   return false;
++   if (lo == live->use_ips_start[def->name + 1])
++      return false;
++
++   struct ir3_instruction *last =
++      list_last_entry(&instr->block->instr_list, struct ir3_instruction, node);
++   return ips[lo] <= last->ip;
+ }
+diff --git a/src/freedreno/ir3/ir3_merge_regs.c b/src/freedreno/ir3/ir3_merge_regs.c
+index e0dad50..63190f7 100644
+--- a/src/freedreno/ir3/ir3_merge_regs.c
++++ b/src/freedreno/ir3/ir3_merge_regs.c
+@@ -628,6 +628,8 @@ ir3_aggressive_coalesce(struct ir3_liveness *live,
+ void
+ ir3_merge_regs(struct ir3_liveness *live, struct ir3 *ir)
+ {
++   ir3_liveness_index_uses(live, ir);
++
+    /* First pass: coalesce phis, which must be together. */
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+@@ -651,6 +653,8 @@ ir3_merge_regs(struct ir3_liveness *live, struct ir3 *ir)
+       }
+    }
+ 
++   ir3_liveness_free_uses(live);
++
+    index_merge_sets(live, ir, false);
+ 
+    if (ir3_shader_debug & IR3_DBG_RAMSGS)
+diff --git a/src/freedreno/ir3/ir3_ra.h b/src/freedreno/ir3/ir3_ra.h
+index d55af1e..38a2efd 100644
+--- a/src/freedreno/ir3/ir3_ra.h
++++ b/src/freedreno/ir3/ir3_ra.h
+@@ -136,6 +136,13 @@ struct ir3_liveness {
+    DECLARE_ARRAY(struct ir3_register *, definitions);
+    DECLARE_ARRAY(BITSET_WORD *, live_out);
+    DECLARE_ARRAY(BITSET_WORD *, live_in);
++
++   /* Only valid while use ips are indexed by ir3_liveness_index_uses(): the
++    * sorted instr->ip of every use of def name n are
++    * use_ips[use_ips_start[n]] .. use_ips[use_ips_start[n + 1] - 1].
++    */
++   unsigned *use_ips_start;
++   unsigned *use_ips;
+ };
+ 
+ typedef bool (*reg_filter_cb)(const struct ir3_register *);
+@@ -150,6 +157,9 @@ ir3_calc_liveness(void *mem_ctx, struct ir3 *ir)
+    return ir3_calc_liveness_for(mem_ctx, ir, ra_reg_is_src, ra_reg_is_dst);
+ }
+ 
++void ir3_liveness_index_uses(struct ir3_liveness *live, struct ir3 *ir);
++void ir3_liveness_free_uses(struct ir3_liveness *live);
++
+ bool ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
+                         struct ir3_instruction *instr);
+ 
+diff --git a/src/freedreno/ir3/ir3_shared_ra.c b/src/freedreno/ir3/ir3_shared_ra.c
+index a5902a7..cd0a794 100644
+--- a/src/freedreno/ir3/ir3_shared_ra.c
++++ b/src/freedreno/ir3/ir3_shared_ra.c
+@@ -1579,7 +1579,12 @@ ir3_ra_shared(struct ir3_shader_variant *v, struct ir3_liveness **live_ptr)
+    *live_ptr = ir3_calc_liveness(live_mem_ctx, v->ir);
+    (*live_ptr)->interval_offset = interval_offset;
+ 
+-   /* Create merge sets for the splits/collects created by this pass. */
++   /* Create merge sets for the splits/collects created by this pass. The
++    * instructions we inserted need ips for the interference checks.
++    */
++   ir3_index_instrs_for_merge_sets(v->ir);
++   ir3_liveness_index_uses(*live_ptr, v->ir);
++
+    foreach_block (block, &v->ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+          if (instr->serialno > last_old_serialno &&
+@@ -1589,6 +1594,8 @@ ir3_ra_shared(struct ir3_shader_variant *v, struct ir3_liveness **live_ptr)
+       }
+    }
+ 
++   ir3_liveness_free_uses(*live_ptr);
++
+    /* We've created instructions that will be handled by regular RA (e.g.,
+     * shared spills) so make sure they have their interval offsets assigned.
+     */
