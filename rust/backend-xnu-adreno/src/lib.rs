@@ -2625,7 +2625,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
         // (handle, cpu_token, cpu_ptr, iova, bo_sz)
         let mut uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)> =
-            Vec::with_capacity(segments.len());
+            Vec::new();
         let coherent = self.owned_is_coherent();
         let rollback_gen = self.address_space_generation;
 
@@ -2636,7 +2636,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             aligned_64: usize,
             placed_ib2: Vec<(u32, u32, usize)>,
         }
-        let mut prepared_segs: Vec<PreparedSeg> = Vec::with_capacity(segments.len());
+        // Keep single-IB preparation inline. Only fallback uploads need rollback storage.
+        let mut single = None;
+        let mut many = Vec::new();
+        if segments.len() > 1 {
+            many.reserve_exact(segments.len());
+        }
         let mut total_ring_bytes: usize = 0;
         for seg in segments {
             let ib1_words = seg.ib1_words;
@@ -2731,13 +2736,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             total_ring_bytes = total_ring_bytes
                 .checked_add(aligned_64)
                 .ok_or(XnuAdrenoError::InvalidArgument("IB total size overflow"))?;
-            prepared_segs.push(PreparedSeg {
+            let prepared = PreparedSeg {
                 ib1_byte_len,
                 total_bytes,
                 aligned_64,
                 placed_ib2,
-            });
+            };
+            if segments.len() == 1 {
+                single = Some(prepared);
+            } else {
+                many.push(prepared);
+            }
         }
+        let prepared_segs = if segments.len() == 1 { single.as_slice() } else { &many };
 
         // PERF-2: Try persistent 4 MiB PM4 ring first (0 BO_ALLOC / 0 BO_MAP / 0 BO_FREE).
         let mut ring_commit: Option<(usize, usize, usize)> = None; // (slice_start, len, new_tail)
@@ -2810,6 +2821,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if ring_commit.is_none() {
+        uploaded.reserve_exact(segments.len());
         for (idx, (seg, prep)) in segments.iter().zip(prepared_segs.iter()).enumerate() {
             let ib1_words = seg.ib1_words;
             let ib1_byte_len = prep.ib1_byte_len;
