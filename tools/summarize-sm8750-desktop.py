@@ -41,9 +41,42 @@ def touch_summary(rows, index):
     return int(bool(issues))
 
 
+def wb_summary(rows, index):
+    health = index.get('wb-end', {}).get('delta', {})
+    issues = []
+    if len(health) != 10 or any(health.values()):
+        issues.append('health or incomplete run')
+    print('health delta', health)
+    phases = ['early', 'late']
+    if 'existing-idle' in index:
+        phases.insert(0, 'existing')
+    if sum(r['case'] == 'gesture' and r['valid'] for r in rows) != 2 * len(phases):
+        issues.append('gesture coverage')
+    for phase in phases:
+        samples = [r for r in rows if r['case'].startswith(phase + '-touch-')]
+        if len(samples) != 2:
+            issues.append(phase + ' incomplete')
+            continue
+        active = [[t for t in r['ticks_ms'] if 200 <= t < 2700] for r in samples]
+        rates = [round(len(ts)/2.5, 1) for ts in active]
+        # Count non-empty 250 ms bins so unrelated bursts cannot pass as sustained motion.
+        bins = [len({int((t-200)//250) for t in ts}) for ts in active]
+        rest = [r for r in rows if r['case'].startswith(phase + '-rest-')]
+        if not rest:
+            rest = [index[phase + '-idle']]
+        baseline = round(sum(r['flips'] for r in rest)/sum(r['seconds'] for r in rest), 1)
+        print(phase, 'idle Hz', baseline, 'motion Hz', rates, 'active bins of 10', bins)
+        if min(bins) < 8 or min(rates) < baseline + 5:
+            issues.append(phase + ' no sustained response')
+    print('REVIEW', issues or 'confirm page movement visually')
+    return int(bool(issues))
+
+
 def summarize(path):
     rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
     by_case = {r['case']: r for r in rows}
+    if 'wb-start' in by_case:
+        return wb_summary(rows, by_case)
     if 'touch-start' in by_case:
         return touch_summary(rows, by_case)
     issues = []

@@ -37,3 +37,9 @@ python3 tools/summarize-sm8750-desktop.py target/m3wb/touch.XXXXXX/events.jsonl
 结束时核对 machdep.erhai_trace_display_on 为 0，machdep.erhai_touch_inject 的最后一次状态为 downs=1、ups=1、cancels=0。校验异常或缺测会保留日志并返回非零。仅为验证桌面操作，不会更改驱动、刷机或写入正式产物。
 
 新日志的 apps 记录五个目标。摘要工具按日志中的应用清单判定覆盖范围，未记录 apps 的历史日志仍按原四应用方案解析。
+
+## WorkBuddy 加载与前台恢复对照
+
+在 WorkBuddy 已打开且确认滚动区域安全的情况下运行 `bash tools/run-sm8750-touch --workbuddy`。沿用相同横屏和触屏条件。若启动时已在前台，先测当前窗口。随后短暂切到 Safari，再激活 WorkBuddy。等待台前调度动画结束，记录窗口稳定后的尺寸，进行两轮手势。继续在前台静置 32 秒后重复。静置每 4 秒取样一次并检查窗口与 GPU 健康。该模式不重启或刷新应用。
+
+每轮中间 2.5 秒分为十个 250 ms 区间。少于八个区间出现更新或较静置少于 5 Hz 增量时标记 REVIEW，防止将短时动画当成持续滚动。两个阈值仅用作有效性筛查。仅凭窗口可见、GPU jobs 或等待时长都不能证明网页加载完成。人工记录加载指示是否消失、滚动位置是否真的改变。不可移动的页面不作帧率样本。

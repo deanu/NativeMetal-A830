@@ -257,9 +257,11 @@ def main():
                 break
     time.sleep(2)
     log(case='end', delta=delta(initial, snapshot()), jobs=jobs())
-def touch(app):
-    w = show(app)
-    time.sleep(1.3)
+def touch(app, tag=None, window=None):
+    tag = tag or app
+    w = window or show(app)
+    if window is None:
+        time.sleep(1.3)
     visible = wins()
     if not w or not visible or visible[0][:2] != w[:2]:
         log(case=app, aborted=True)
@@ -273,7 +275,7 @@ def touch(app):
         return False
     def played():
         return int(re.search(r'played=(\d+)', command('sysctl','-n','machdep.erhai_touch_inject'))[1])
-    measure(app+'-idle', 1)
+    measure(tag+'-idle', 1)
     for i in range(2):
         visible = wins()
         if not visible or visible[0] != w:
@@ -285,7 +287,7 @@ def touch(app):
                 print('SWIPE',x,y,flush=True)
                 sent.append(True)
         sent = []
-        measure(app+'-touch-'+str(i), 3.25, gesture)
+        measure(tag+'-touch-'+str(i), 3.25, gesture)
         time.sleep(.25)
         for _ in range(100):
             if played() > base: break
@@ -322,9 +324,60 @@ def touch_suite():
     time.sleep(2)
     log(case='touch-end',delta=delta(initial,snapshot()))
 
+def workbuddy_trial():
+    """Compare identical gestures before and after settling, without restarting the app."""
+    global initial
+    initial = snapshot()
+    if len(initial) != 10:
+        raise RuntimeError('missing health counters')
+    app = 'WorkBuddy'
+    def front():
+        v = wins()
+        return v[0] if v else None
+
+    def check(w):
+        if front() != w or any(delta(initial, snapshot()).values()):
+            raise RuntimeError('window changed or new GPU/display error')
+
+    def idle(w, stage, seconds):
+        for n in range(seconds // 4):
+            check(w)
+            measure(stage + '-rest-' + str(n), 4)
+        check(w)
+
+    log(case='wb-start', time=time.strftime('%F %T'), health=initial)
+    w = front()
+    if w and w[0] == app:
+        idle(w, 'existing', 8)
+        if not touch(app, 'existing', w):
+            raise RuntimeError('existing window sample failed')
+    if not show('Safari'):
+        raise RuntimeError('cannot stage Safari')
+    time.sleep(3)
+    t = clock()
+    w = show(app)
+    if not w:
+        raise RuntimeError('no WorkBuddy window')
+    log(case='wb-front', seconds=round(clock()-t, 3))
+    time.sleep(1.3)
+    settled = front()
+    if not settled or settled[:2] != w[:2]:
+        raise RuntimeError('front process changed during animation')
+    log(case='wb-bounds', first=w[2], settled=settled[2])
+    w = settled
+    for stage, wait in [('early', 0), ('late', 32)]:
+        idle(w, stage, wait)
+        log(case='wb-phase', stage=stage, elapsed=round(clock()-t, 3))
+        if not touch(app, stage, w):
+            raise RuntimeError('WorkBuddy sample failed')
+    idle(w, 'after', 8)
+    log(case='wb-end', delta=delta(initial, snapshot()))
+
 if __name__ == '__main__':
     import sys
-    if sys.argv[1:] == ['--touch']:
+    if sys.argv[1:] == ['--workbuddy']:
+        workbuddy_trial()
+    elif sys.argv[1:] == ['--touch']:
         touch_suite()
     else:
         main()
