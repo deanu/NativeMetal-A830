@@ -2592,6 +2592,18 @@ pub extern "C" fn nm_v2_event_v16_signal(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_gpu_clock_zero(dev: *mut NmV2Device) -> u64 {
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    if !dev.is_null() {
+        if let Some((page, _, _, _)) = unsafe { &*dev }.gpu_v16_wait {
+            return backend_xnu_adreno::gpu_abi_v16::page_clock_zero(page);
+        }
+    }
+    let _ = dev;
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_event_v16_value(
     dev: *mut NmV2Device,
     value_slot: u32,
