@@ -23072,7 +23072,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     const double nowSec = nm_v2_uptime_sec();
     NmGpuTimes times{};
     if (_gpuSamplesSealed && tailCommitOk && fenceRetired && wrc == NM_V2_OK && shadowSt) {
-        const auto &r = _gpuSamples->_res;
+        NMV2TransientBO *sampleBO;
+        NMV2_LOCK(self) {
+            if (_completing || _finished) return;
+            sampleBO = _gpuSamples;
+        }
+        const auto &r = sampleBO->_res;
         mach_timebase_info_data_t tb{};
         if (mach_timebase_info(&tb) == KERN_SUCCESS &&
             nm_v2_resource_prepare_cpu_read(shadowSt->_dev, r.token_id, r.token_generation,
@@ -23083,6 +23088,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                  nm_v2_gpu_clock_zero(shadowSt->_dev), tb.numer, tb.denom,
                                  _kernelStartTime, nowSec);
         }
+    }
+    if (_gpuClockZero && nm_v2_diag_trace_enabled()) {
+        nm_v2_diag_logf("gpu-times source=%s sealed=%d retired=%d",
+                        times.end ? "hardware" : "cpu", (int)_gpuSamplesSealed, (int)fenceRetired);
     }
     NMV2_LOCK(self) {
         if (_completing || _finished) return;
@@ -23246,6 +23255,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             oqToReturn = _oqScratchBo;
         }
         _oqScratchBo = nil;
+        // The retained list below owns the sample through retirement or quarantine.
+        _gpuSamples = nil;
         _dataArenaChunk = nil;
         _dataArenaMarkedForBatch = NO;
         _descArenaChunk = nil;
