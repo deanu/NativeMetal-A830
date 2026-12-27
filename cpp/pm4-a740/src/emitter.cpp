@@ -2629,6 +2629,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #endif
                     NmA740GmemTilePlan plan{};
                     uint32_t gmem_end_ci = hdr.command_count;
+                    bool layer_stack = false;
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -2706,18 +2707,51 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
                             bool has_scissor_cmd = false;
                             uint32_t early_draw_count = 0u;
+#if NM_PM4_GEN8
+                            bool blended = false;
+                            bool partial_view = false;
+                            uint32_t layers = 0;
+#endif
                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
                                 const uint32_t op = commands[j].opcode;
                                 if (op == NM_CMD_BARRIER && commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
                                     has_fb_fetch = true;
                                 }
+#if NM_PM4_GEN8
+                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+                                    blended = false;
+                                    if (commands[j].payload_bytes >= sizeof(NmRenderPipelinePayload)) {
+                                        NmRenderPipelinePayload p{};
+                                        std::memcpy(&p, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(p));
+                                        blended = p.blend_enable != 0;
+                                    }
+                                }
+#endif
                                 if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
                                     has_scissor_cmd = true;
+#if NM_PM4_GEN8
+                                    NmViewportScissorPayload vp{};
+                                    if (commands[j].payload_bytes == sizeof(vp)) {
+                                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(vp));
+                                    }
+                                    partial_view |= vp.viewport_count != 1 || vp.scissor_x || vp.scissor_y ||
+                                                    vp.scissor_w != rp.render_width || vp.scissor_h != rp.render_height ||
+                                                    vp.width != rp.render_width || vp.height != rp.render_height;
+#endif
                                 }
                                 if (op == NM_CMD_DRAW_PRIMITIVES ||
                                     op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
                                     op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
                                     op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+#if NM_PM4_GEN8
+                                    if (blended && op == NM_CMD_DRAW_PRIMITIVES &&
+                                        commands[j].inline_args[2] == 1u) {
+                                        const auto prim = commands[j].inline_args[0];
+                                        const auto n = commands[j].inline_args[1] >> 32;
+                                        if ((prim == NM_PRIM_TRIANGLE_STRIP && n == 4) ||
+                                            (prim == NM_PRIM_TRIANGLE_LIST && (n == 3 || n == 6))) ++layers;
+                                    }
+#endif
                                     ++early_draw_count;
                                 }
                             }
@@ -2886,7 +2920,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     if (att.pixel_format == NM_FMT_NONE) continue;
                                     a840_compositor_pass = att.layout == NM_LAYOUT_UBWC_4 && att.va != 0ULL;
                                 }
-                                if (a840_compositor_pass) {
+                                // A bounded stack of blended quads/fullscreen triangles is a proxy for
+                                // overdraw. Keep the planner's GMEM choice before all sysmem demotions.
+                                // Cap replay cost without VSC and leave dirty rectangles alone.
+                                layer_stack =
+                                    (limits.chip_id == NM_ADRENO830_CHIP_ID ||
+                                     limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL) &&
+                                    !sPreferSysmem1xA740 && !partial_view && !rp.has_depth_stencil && rp.color_count == 1 &&
+                                    any_persistent_color && uint64_t(rp.render_width) * rp.render_height >= 512u * 512u &&
+                                    layers >= 7 &&
+                                    early_draw_count >= 8 && early_draw_count <= 16;
+                                if (layer_stack) {
+                                    rp.render_mode = NM_RENDER_MODE_GMEM;
+                                } else if (a840_compositor_pass) {
                                     batch_a840_compositor_sysmem += 1ULL;
                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                 } else if (a840_small_pass) {
@@ -4327,7 +4373,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
                              (pass_draw_count >= 16u));
                         const bool high_tile_pre_vsc_demote =
-                            base_high_tile_demote || a740_high_tile_color_demote;
+                            (!layer_stack || fused_spans.size() > 1u) && (base_high_tile_demote || a740_high_tile_color_demote);
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
                                           !fb_fetch_gmem_unsupported;

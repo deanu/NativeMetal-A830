@@ -1474,7 +1474,7 @@ void test_sysmem_first(uint32_t sf_mode) {
          false},
         {"A840 sysmem asked 3392x2400", kA840, 0, {Y, 3392, 2400, 9, L}, false, {false, false, false},
          {false, false, false}, true},
-        {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
+        {"A830 linear 3392x2400 9 blended draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, false, false},
          {false, false, false}, false},
     };
     for (const auto &k : cases) {
@@ -1654,6 +1654,22 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::strcmp(argv[1], "a830-fbf") == 0) {
         test_a830_msaa();
+        for (unsigned width : {1920u, 3392u}) for (bool ubwc : {false, true}) {
+            for (unsigned draws : {1u, 7u, 8u, 16u, 17u}) {
+                for (int view : {0, 1, 2}) {
+                    nm_pm4_a8xx_reset_pass_emit_stats();
+                    std::vector<uint32_t> words;
+                    const Pass p{NM_RENDER_MODE_GMEM, width, width == 1920 ? 1080u : 2400u, draws, NM_LOAD_ACTION_CLEAR, ubwc};
+                    const ScissorRect dirty{0, 0, 64, 64};
+                    const auto rc = emit(NM_ADRENO830_CHIP_ID, true, make_batch(p, view != 0, view == 1 ? &dirty : nullptr), &words);
+                    NmPm4PassEmitStats stats{};
+                    nm_pm4_a8xx_get_pass_emit_stats(&stats);
+                    const bool tiled = view != 1 && draws >= 8 && draws <= 16;
+                    CHECK(rc == NM_EMIT_OK && stats.gmem_emitted == tiled && stats.sysmem_emitted == !tiled,
+                          "stack ubwc=%d draws=%u dirty=%d rc=%d", ubwc, draws, view, int(rc));
+                }
+            }
+        }
         test_a830_fbf_table();
         test_a830_scanout_fetch();
         return g_fail != 0;
