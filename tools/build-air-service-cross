@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Ubuntu build with a prebuilt locked arm64e Mesa tree. Never writes to inputs.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 6 || $(id -u) == 0 ]]; then
+    echo "usage (non-root): $0 NEW_OUTPUT SDK MESA_ROOT PAC_REWRITER IMAGE only|hybrid" >&2
+    exit 2
+fi
+case "$6" in only|hybrid) ;; *) exit 2;; esac
+sdk=$(realpath -e "$2")
+mesa=$(realpath -e "$3")
+pac=$(realpath -e "$4")
+test -d "$sdk/System/Library/Frameworks"
+test -d "$mesa/src"
+test -f "$pac"
+source tools/a830-build-config
+for lib in "${MESA_TARGETS[@]}"; do test -s "$mesa/build/$lib"; done
+if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
+    echo "Use a clean committed tree" >&2
+    exit 1
+fi
+mkdir "$1"
+out=$(realpath -e "$1")
+export CARGO_TARGET_DIR=$out/cargo-target
+tag=$(printf '%s %s\n' "$(git rev-parse HEAD^{tree})" "$MESA_TREE" | sha256sum | cut -c1-12)
+printf 'commit=%s\nmesa=%s\ntag=%s\nmode=%s\n' "$(git rev-parse HEAD)" "$MESA_TREE" "$tag" "$6" >"$out/build.txt"
+MACOSX_DEPLOYMENT_TARGET=27.0 cargo +nightly build --locked --release -Z build-std \
+    --target arm64e-apple-darwin -p native-metal-v2-ffi --features gpu-abi-v16
+docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/out \
+    -e PYTHONDONTWRITEBYTECODE=1 -e "MODE=$6" -e "TAG=$tag" -w /src \
+    --mount "type=bind,src=$PWD,dst=/src,readonly" --mount "type=bind,src=$sdk,dst=/sdk,readonly" \
+    --mount "type=bind,src=$mesa,dst=/mesa,readonly" --mount "type=bind,src=$pac,dst=/pac.py,readonly" \
+    --mount "type=bind,src=$out,dst=/out" "$5" bash -s <<'INNER'
+set -euo pipefail
+source tools/a830-build-config
+source tools/a830-pac
+source tools/air-plugin
+SDK=/sdk
+NM_DARWIN_LD=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld
+export LLVM_OBJCOPY=llvm-objcopy-21
+prepare_rust_pac /out/cargo-target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a /out/librust_pac.a
+compiler_flags /mesa/src /mesa/build "$TAG"
+MESA_LIBS=()
+for x in "${MESA_TARGETS[@]}"; do MESA_LIBS+=("/mesa/build/$x"); done
+CXX_CMD=(clang++-21)
+CF=(-std=c++20 -O2 -target arm64e-apple-macos27.0 -isysroot /sdk -Wno-deprecated-declarations
+    -Wno-missing-field-initializers)
+flags=(-DNM_ENABLE_AIR_SERVICE=1)
+if [[ $MODE == only ]]; then flags+=(-DNM_AIR_SERVICE_ONLY=1); fi
+bundle=/out/NMAdrenoMetal.bundle
+bin=$bundle/Contents/MacOS/NMAdrenoMetal
+mkdir -p /out/objs "$bundle/Contents/MacOS"
+clang-21 -target arm64e-apple-macos27.0 -isysroot /sdk -std=c11 -O2 \
+    -c objc/NativeAdrenoMetalV2/RustPacBoundary.c -o /out/objs/pac.o
+pids=()
+for src in "${PM4_SOURCES[@]}" "${AIR_SOURCES[@]}"; do
+    extra=("${PM4_FLAGS[@]}")
+    if [[ $src != cpp/pm4-* ]]; then extra=("${AIR_FLAGS[@]}" -fvisibility=hidden); fi
+    "${CXX_CMD[@]}" "${CF[@]}" "${extra[@]}" -c "$src" -o "/out/objs/${src##*/}.o" &
+    pids+=("$!")
+    if (( ${#pids[@]} >= 5 )); then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+"${CXX_CMD[@]}" "${CF[@]}" -Wall -Wextra "${flags[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" \
+    -fobjc-arc -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o /out/objs/nmv2.o 2>/out/objc.log || {
+    tail -60 /out/objc.log; exit 1;
+}
+build_air_plugin /out/objs "$bundle/Contents/Resources"
+"$NM_DARWIN_LD" -arch arm64e -platform_version macos 27.0 26.1 -syslibroot /sdk -bundle -dead_strip \
+    -map /out/link.map -F/sdk/System/Library/PrivateFrameworks -framework IOGPU -framework Metal \
+    -framework IOSurface -framework IOKit -framework Foundation -framework CoreFoundation \
+    -lobjc -lc++ -lz -lSystem /out/objs/*.o /out/librust_pac.a "${MESA_LIBS[@]}" -o "$bin"
+python3 /pac.py "$bin" /out/link.map librust_pac.a | tee /out/pac.txt
+grep -q ', 0 x30 left' /out/pac.txt
+llvm-nm-21 "$bin" >/out/symbols
+if [[ $MODE == only ]] && grep -E ' _(nm_air_compile|nm_air_compiler_create|ir3_compiler_create|nir_shader_create)$' /out/symbols; then
+    echo "FAIL local compiler linked" >&2; exit 1
+fi
+sed -n '/^<?xml/,/^<\/dict><\/plist>/p' tools/build-bundle >"$bundle/Contents/Info.plist"
+rcodesign sign --config-file /dev/null "$bundle"
+python3 tools/verify-a830-bundle.py "$bundle"
+(cd /out && sha256sum NMAdrenoMetal.bundle/Contents/{MacOS/NMAdrenoMetal,Resources/*} >sha256.txt)
+INNER
