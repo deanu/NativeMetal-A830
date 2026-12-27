@@ -20,7 +20,8 @@ for src in "${AIR_SOURCES[@]}"; do
     objects+=("$obj")
 done
 link=(-Wl,--start-group "${MESA_LIBS[@]}" -Wl,--end-group -pthread -ldl -lz)
-"${cxx[@]}" "${AIR_FLAGS[@]}" cpp/air-to-nir/tests/test_a830_backend.cpp \
+"${cxx[@]}" "${AIR_FLAGS[@]}" -DNM_TEST_CACHE_IO -Wl,--wrap=fsync,--wrap=write \
+    cpp/air-to-nir/tests/test_a830_backend.cpp \
     "${objects[@]}" "${link[@]}" -o "$out/backend"
 "$out/backend" "$out/cache"
 for test in service_request service_plugin; do

@@ -8,6 +8,56 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef NM_TEST_CACHE_IO
+#include <cerrno>
+#include <filesystem>
+#include <unistd.h>
+
+static unsigned syncs;
+static bool denySync, zeroWrite;
+extern "C" int __real_fsync(int);
+extern "C" ssize_t __real_write(int, const void *, size_t);
+extern "C" int __wrap_fsync(int fd) {
+    ++syncs;
+    if (!denySync) return __real_fsync(fd);
+    errno = EPERM;
+    return -1;
+}
+extern "C" ssize_t __wrap_write(int fd, const void *p, size_t n) {
+    return zeroWrite ? 0 : __real_write(fd, p, n);
+}
+
+static bool sandbox_test(const char *root, uint32_t chip, const NmAirCacheKey &key,
+                         const NmAirCompiledShader &cold) {
+    namespace fs = std::filesystem;
+    const auto dir = fs::path(root) / "com.apple.metal" / std::to_string(chip);
+    const auto other = fs::path(root) / "com.apple.metalfe";
+    fs::create_directories(dir);
+    NmAirCompiledShader hit{};
+    syncs = 0;
+    denySync = true;
+    const auto stored = nm_air_cache_store(dir.c_str(), &key, &cold);
+    const auto skipped = syncs == 0;
+    const auto denied = nm_air_cache_store(other.c_str(), &key, &cold);
+    denySync = false;
+    if (!skipped || stored != NM_AIR_CACHE_STORED || syncs != 1 || denied != NM_AIR_CACHE_ERR_IO ||
+        nm_air_cache_load(other.c_str(), chip, &key, &hit) != NM_AIR_CACHE_MISS) return false;
+    // A failed replacement must not damage an already published shader.
+    zeroWrite = true;
+    const auto failed = nm_air_cache_store(dir.c_str(), &key, &cold);
+    zeroWrite = false;
+    if (failed != NM_AIR_CACHE_ERR_IO || !fs::is_empty(other / std::string(key.hex, 2) /
+            std::string(key.hex + 2, 2))) return false;
+    for (auto &file : fs::directory_iterator(dir))
+        if (file.path().extension() != ".data") return false;
+    if (nm_air_cache_load(dir.c_str(), chip, &key, &hit) != NM_AIR_CACHE_HIT) return false;
+    const bool same = hit.ir3_byte_count == cold.ir3_byte_count &&
+                      !std::memcmp(hit.ir3_bytes, cold.ir3_bytes, hit.ir3_byte_count);
+    nm_air_shader_free(&hit);
+    return same;
+}
+#endif
+
 static bool archive_test(uint32_t chip, NmAirCompiler *compiler, NmAirCompileRequest req,
                          const NmAirCacheKey &key, const NmAirCompiledShader &cold) {
     using Archive = std::unique_ptr<NmAirArchive, decltype(&nm_air_archive_destroy)>;
@@ -99,6 +149,9 @@ static bool check(uint32_t chip, const char *dir) {
         cold.disasm_utf8 && std::strstr(cold.disasm_utf8, "mad.f32") &&
         nm_air_cache_compute_key(chip, &req, &key) == NM_AIR_OK &&
         archive_test(chip, compiler, req, key, cold) &&
+#ifdef NM_TEST_CACHE_IO
+        sandbox_test(dir, chip, key, cold) &&
+#endif
         nm_air_cache_load(dir, chip, &key, &warm) == NM_AIR_CACHE_MISS &&
         nm_air_cache_store(dir, &key, &cold) == NM_AIR_CACHE_STORED &&
         nm_air_cache_load(dir, chip, &key, &warm) == NM_AIR_CACHE_HIT &&

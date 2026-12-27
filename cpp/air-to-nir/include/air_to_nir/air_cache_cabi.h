@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Atomic on-disk binary pipeline cache for Zero-m2v Apple AIR -> A740 IR3 compiler.
- * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + fsync + rename. */
+ * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic publication by rename. */
 #ifndef NATIVE_METAL_AIR_CACHE_CABI_H
 #define NATIVE_METAL_AIR_CACHE_CABI_H
 
@@ -77,7 +77,9 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
                                            NmAirCompiledShader *out_shader);
 
 /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
- * via unique temp file + fsync + POSIX atomic rename (never leaves partial/torn cache files). */
+ * via temp file + fsync + POSIX atomic rename. In com.apple.metal/ directories
+ * functions<N>.data is atomically replaced without fsync. After power loss a
+ * missing or corrupt entry must be rebuilt. */
 NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
