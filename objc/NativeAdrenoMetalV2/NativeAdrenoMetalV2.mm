@@ -10264,6 +10264,7 @@ struct NMV2SavedPassBegin {
     BOOL valid;
 };
 #include "DescriptorPair.h"
+#include "SlicePrefix.h"
 
 struct NMV2XRMasks {
     uint64_t packed = 0, words = 0, srgb = 0;
@@ -11487,13 +11488,15 @@ struct NMV2SingleSampleResolveCopy {
             size_t length;
             uint64_t slotMask[4];
             bool sparse;
+            uint64_t prefix;
         } entries[4]{};
         unsigned next = 0;
 
         bool lookup(const void *data, size_t length,
                     __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
+            const auto key = nm_slice_prefix(data, length);
             for (const auto &e : entries) {
-                if (!e.sparse && e.length == length && e.bo &&
+                if (e.prefix == key && !e.sparse && e.length == length && e.bo &&
                     !memcmp((const uint8_t *)e.bo->_res.cpu_ptr + e.offset, data, length)) {
                     *bo = e.bo;
                     *offset = e.offset;
@@ -11504,9 +11507,10 @@ struct NMV2SingleSampleResolveCopy {
         }
         bool lookupMasked(const void *data, size_t length, const uint64_t mask[4],
                           __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
+            const auto key = nm_slice_prefix(data, length, mask);
             const uint8_t *src = (const uint8_t *)data;
             for (const auto &e : entries) {
-                if (!e.sparse || e.length != length || !e.bo ||
+                if (e.prefix != key || !e.sparse || e.length != length || !e.bo ||
                     memcmp(e.slotMask, mask, sizeof(e.slotMask)) != 0) {
                     continue;
                 }
@@ -11532,12 +11536,12 @@ struct NMV2SingleSampleResolveCopy {
             }
             return false;
         }
-        void remember(NMV2TransientBO *bo, uint64_t offset, size_t length) {
-            entries[next] = {bo, offset, length, {}, false};
+        void remember(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length) {
+            entries[next] = {bo, offset, length, {}, false, nm_slice_prefix(data, length)};
             next = (next + 1u) & 3u;
         }
-        void rememberMasked(NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
-            entries[next] = {bo, offset, length, {mask[0], mask[1], mask[2], mask[3]}, true};
+        void rememberMasked(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
+            entries[next] = {bo, offset, length, {mask[0], mask[1], mask[2], mask[3]}, true, nm_slice_prefix(data, length, mask)};
             next = (next + 1u) & 3u;
         }
     } _fragmentDataCache, _tableCache[2];
@@ -31144,7 +31148,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     if (length > 64 || !_fragmentDataCache.lookup(bytes, length, &tbo, &sliceOff)) {
         (void)nm_v2_cb_data_arena_slice_fast(
             _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &_renderBytes);
-        if (tbo && length <= 64) _fragmentDataCache.remember(tbo, sliceOff, length);
+        if (tbo && length <= 64) _fragmentDataCache.remember(bytes, tbo, sliceOff, length);
     }
     if (!tbo) {
         _fsBufMask &= ~bit;
@@ -31944,13 +31948,13 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                             memcpy(dst + off, scratch + off, NM_A740_BINDLESS_DESC_BYTES);
                         }
                     }
-                    _tableCache[bindlessSlot].rememberMasked(descPool, descPoolOff, poolBytes, effMask);
+                    _tableCache[bindlessSlot].rememberMasked(scratch, descPool, descPoolOff, poolBytes, effMask);
                 }
             } else if (cacheable && !_tableCache[bindlessSlot].lookup(scratch, poolBytes, &descPool, &descPoolOff)) {
                 uint8_t *dst = allocateTable(NO);
                 if (!dst) return NO;
                 memcpy(dst, scratch, poolBytes);
-                _tableCache[bindlessSlot].remember(descPool, descPoolOff, poolBytes);
+                _tableCache[bindlessSlot].remember(scratch, descPool, descPoolOff, poolBytes);
             }
             const uint32_t finalRefCount = !rs.heap ? rs.stackCount : (uint32_t)rs.heap->ids.size();
             NmV2BindlessBundleSlot &bs = bnd.bindless[blCount];
