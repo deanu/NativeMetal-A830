@@ -5919,6 +5919,9 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
 }
 
 - (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler {
+#ifdef NM_AIR_SERVICE_ONLY
+    return {};
+#else
     std::shared_ptr<NmAirCompiler> comp;
     NMV2_AIR_COMPILER_LOCK(self) {
         if (!_airCompiler) {
@@ -5935,6 +5938,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
         }
     }
     return comp;
+#endif
 }
 
 - (void)_releaseAirCompiler:(std::shared_ptr<NmAirCompiler>)comp {
@@ -17510,6 +17514,9 @@ struct AirLinkedCompileBundle {
     }
 };
 
+#if defined(NM_AIR_SERVICE_ONLY) && !(NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE))
+#error "Service-only builds need AIR cache and Metal service support"
+#endif
 #if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
 #include "AirService.inc"
 #endif
@@ -17835,9 +17842,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                     if (useService) {
                         ast = haveKey ? nm_air_remote_compile(fn->_device, cacheChipId, req, cacheKey, compiled)
                                       : NM_AIR_ERR_INVALID_ARGUMENT;
-                    } else
+                    }
 #endif
-                    {
+#ifndef NM_AIR_SERVICE_ONLY
+                    if (!useService) {
                         std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
                         if (comp) {
                             ast = nm_air_compile(comp.get(), &req, &compiled);
@@ -17846,6 +17854,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                         }
                     }
+#endif
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
                         (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
                     }
