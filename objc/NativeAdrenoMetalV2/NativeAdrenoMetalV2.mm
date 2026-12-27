@@ -11008,6 +11008,7 @@ struct NMV2ThreadPtrScope {
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
     NSUInteger _maxCommandBufferCount;
     dispatch_semaphore_t _availableBuffers;
+    std::atomic<bool> _waitedForSingleDispatch;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
     pid_t _responsiblePid;
@@ -20858,6 +20859,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     self = [super init];
     if (!self) return nil;
     _maxCommandBufferCount = 64;
+    _waitedForSingleDispatch.store(false, std::memory_order_relaxed);
     _gpuPriority = 2; // Normal (Ring 1); avoids 0 (High / Ring 0) when only bg priority is set
     _bgPriority = 3;  // Low (Ring 1)
     _executionEnabled = YES;
@@ -24056,6 +24058,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             const char *e = getenv("NM_V2_GL_ASYNC_COMMIT");
             return (e && e[0] == '1') ? YES : NO;
         }();
+        // Only predict a synchronous caller after a real wait. A burst consumes
+        // the hint once, without forcing the rest of the stream onto the caller.
+        // Existing explicit policies, GL and display submissions keep precedence.
+        static const bool adaptCompute = nm_v2_chip_is_a830_gen1() &&
+            !getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
         static const uint32_t sInlineMaxOps = []() -> uint32_t {
             const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
             return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 1u;
@@ -24070,10 +24077,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 hasPresentAtCommit = (_presentedDrawables.count > 0);
             }
         }
+        const bool afterWait = adaptCompute &&
+            _queue->_waitedForSingleDispatch.load(std::memory_order_relaxed) &&
+            _queue->_waitedForSingleDispatch.exchange(false, std::memory_order_relaxed);
+        const BOOL inlineSingle = afterWait && _diagDispatchCount == 1 &&
+            _diagDrawCount == 0 && !_presentedDrawables.count;
         const BOOL shouldOffloadAsync =
             _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
             ((isGlQueue && sGlAsyncCommit) ||
-             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+             (!isGlQueue && !inlineSingle && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
         [_queue _commitBuffer:self preferInline:preferInline];
         if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
@@ -24237,6 +24249,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         _waitCondWaiters -= 1u;
     }
     [_waitCond unlock];
+    if (_queue && _diagDispatchCount == 1 && _diagDrawCount == 0 &&
+        nm_v2_chip_is_a830_gen1() && !onPresentQ) {
+        _queue->_waitedForSingleDispatch.store(true, std::memory_order_relaxed);
+    }
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
