@@ -49,6 +49,21 @@ static void worker(int fd, uint32_t chip, const std::vector<uint8_t> &bytes) {
         i += wrote;
     }
     MTLCompilerReleaseReply(c);
+    nm::service::Reader reader(bytes);
+    auto missing = nm::service::decode(chip, reader);
+    const char *symbol = "missing";
+    missing.missing_linked_functions = &symbol;
+    missing.missing_linked_function_count = 1;
+    const auto wire = nm::service::encode(chip, missing);
+    assert(!MTLCompilerBuildRequestWithSerializedBitcode(c, wire.data(), wire.size(), 0, nullptr, 0,
+            &out, &n, &stats, &sn, &timing, &tn, &message));
+    NmAirCacheKey key{};
+    assert(nm_air_cache_compute_key(chip, &missing, &key) == NM_AIR_OK);
+    std::span<const uint8_t> deferred(static_cast<const uint8_t *>(out), n);
+    assert(nm::service::isDeferred(key, deferred));
+    key.bytes[0] ^= 1;
+    assert(!nm::service::isDeferred(key, deferred));
+    MTLCompilerReleaseReply(c);
     MTLCompilerDelete(c);
 }
 

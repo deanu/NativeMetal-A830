@@ -66,14 +66,17 @@ ENTRY int MTLCompilerBuildRequestWithSerializedBitcode(
     NmAirCompiledShader shader{};
     std::unique_ptr<NmAirCompiledShader, decltype(&nm_air_shader_free)> cleanup(&shader, nm_air_shader_free);
     const auto status = nm_air_compile(c.compiler, &request, &shader);
-    if (status != NM_AIR_OK) {
+    std::vector<uint8_t> result;
+    if (status == NM_AIR_ERR_MISSING_LINKED_FUNCTION) {
+        result = nm::service::deferred(id);
+    } else if (status != NM_AIR_OK) {
         std::snprintf(c.message, sizeof c.message, "NM AIR (%d) %.460s", int(status),
                       shader.error_detail_utf8 ? shader.error_detail_utf8 : "");
         *error = c.message;
         return 1;
+    } else if (!nm::service::pack(id, shader, result)) {
+        return 1;
     }
-    std::vector<uint8_t> result;
-    if (!nm::service::pack(id, shader, result)) return 1;
     c.reply.swap(result);
     *binary = c.reply.data();
     *size = c.reply.size();
