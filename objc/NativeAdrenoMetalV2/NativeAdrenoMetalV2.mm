@@ -47,6 +47,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "RenderByteRange.h"
 
 #include "NativeMetalV2FFI.h"
 #include "native_metal/command_batch.h"
@@ -11311,13 +11312,19 @@ struct NMV2RenderSlotTable {
                                 deviceState:(NMV2DeviceState *)capturedState;
 @end
 
+struct NMV2RenderBytes {
+    NmRenderByteRange range;
+    __unsafe_unretained NMV2TransientBO *chunk;
+};
+
 static BOOL nm_v2_cb_data_arena_slice_fast(
     __unsafe_unretained NMV2CommandBuffer *cb,
     const void *initBytes,
     size_t byteLen,
     size_t allocBytes,
     __unsafe_unretained NMV2TransientBO **outChunk,
-    uint64_t *outOffset);
+    uint64_t *outOffset,
+    NMV2RenderBytes *local = nullptr);
 static inline BOOL nm_v2_zero_full_desc_slice(void) {
     static const bool sFlag = []() {
         const char *e = getenv("NM_V2_ZERO_FULL_DESC_SLICE");
@@ -11414,6 +11421,7 @@ struct NMV2SingleSampleResolveCopy {
 
 @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
 @public
+    NMV2RenderBytes _renderBytes;
     NMV2CommandBuffer *_cmdBuf;
     NMV2RenderPipelineState *_pipeline;
     NMV2RenderPipelineState *_requestedPipeline;
@@ -22475,7 +22483,8 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
     size_t byteLen,
     size_t allocBytes,
     __unsafe_unretained NMV2TransientBO **outChunk,
-    uint64_t *outOffset) {
+    uint64_t *outOffset,
+    NMV2RenderBytes *local) {
     if (outChunk) *outChunk = nil;
     if (outOffset) *outOffset = 0ULL;
     if (!cb || allocBytes == 0 || allocBytes > SIZE_MAX - 63u || !cb->_device) return NO;
@@ -22486,14 +22495,25 @@ static BOOL nm_v2_cb_data_arena_slice_fast(
     __unsafe_unretained NMV2TransientBO *fastChunk = nil;
     uint64_t fastOff = 0ULL;
     if (sliceBytes <= 4096u) {
-        os_unfair_lock_lock(&cb->_cbArenaLocalLock);
-        if (cb->_cbDataLocalChunk && cb->_cbDataLocalCur + (uint64_t)sliceBytes <= cb->_cbDataLocalEnd) {
-            fastChunk = cb->_cbDataLocalChunk;
-            fastOff = cb->_cbDataLocalCur;
-            cb->_cbDataLocalCur += (uint64_t)sliceBytes;
-            cb->_dataArenaOffset += (uint64_t)sliceBytes;
+        // Reserve disjoint ranges under the CB lock. Only this render encoder
+        // consumes its tail, including when sibling encoders run in parallel.
+        if (local && local->range.take(sliceBytes, fastOff)) {
+            fastChunk = local->chunk;
+        } else {
+            os_unfair_lock_lock(&cb->_cbArenaLocalLock);
+            if (cb->_cbDataLocalChunk && cb->_cbDataLocalCur + (uint64_t)sliceBytes <= cb->_cbDataLocalEnd) {
+                fastChunk = cb->_cbDataLocalChunk;
+                fastOff = cb->_cbDataLocalCur;
+                uint64_t reserved = sliceBytes;
+                if (local) {
+                    local->chunk = fastChunk;
+                    reserved = local->range.reserve(fastOff, cb->_cbDataLocalEnd - fastOff, sliceBytes);
+                }
+                cb->_cbDataLocalCur += reserved;
+                cb->_dataArenaOffset += reserved;
+            }
+            os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
         }
-        os_unfair_lock_unlock(&cb->_cbArenaLocalLock);
         if (fastChunk) {
             uint8_t *dst = (uint8_t *)fastChunk->_res.cpu_ptr + fastOff;
             if (initBytes && byteLen > 0) {
@@ -30956,7 +30976,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     uint64_t sliceOff = 0ULL;
     __unsafe_unretained NMV2TransientBO *tbo = nil;
     (void)nm_v2_cb_data_arena_slice_fast(
-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
+        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &_renderBytes);
     if (!tbo) {
         _vsBufMask &= ~bit;
         [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
@@ -31123,7 +31143,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     __unsafe_unretained NMV2TransientBO *tbo = nil;
     if (length > 64 || !_fragmentDataCache.lookup(bytes, length, &tbo, &sliceOff)) {
         (void)nm_v2_cb_data_arena_slice_fast(
-            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
+            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &_renderBytes);
         if (tbo && length <= 64) _fragmentDataCache.remember(tbo, sliceOff, length);
     }
     if (!tbo) {
