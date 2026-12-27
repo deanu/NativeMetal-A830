@@ -78,7 +78,8 @@ if [[ $MODE == only ]] && grep -E ' _(nm_air_compile|nm_air_compiler_create|ir3_
     echo "FAIL local compiler linked" >&2; exit 1
 fi
 sed -n '/^<?xml/,/^<\/dict><\/plist>/p' tools/build-bundle >"$bundle/Contents/Info.plist"
-rcodesign sign --config-file /dev/null "$bundle"
-python3 tools/verify-a830-bundle.py "$bundle"
+rcodesign sign --config-file /dev/null \
+    --binary-identifier Contents/Resources/libNMAirCompiler.dylib:org.deanu.a830.NMAirCompiler "$bundle"
+python3 tools/verify-a830-bundle.py "$bundle" --air-service
 (cd /out && sha256sum NMAdrenoMetal.bundle/Contents/{MacOS/NMAdrenoMetal,Resources/*} >sha256.txt)
 INNER
