@@ -2703,6 +2703,8 @@ struct NMV2AirInFlightCompile {
     NSUInteger _hostImportPruneThreshold; // #510 P2 #15: amortized O(1) compaction threshold
     // nm03 P0-3: Bounded 256 KiB small-buffer & shader-binary slabs (protected by _smallBufLock).
     NMV2Lock _smallBufLock;
+    NmStageSlot<id<MTLBuffer>> _transferSlots[2];
+    uint64_t _transferEpoch;
     NSMutableArray<NMV2SmallBufferSlab *> *_activeSmallBufSlabs;
     NSMutableArray<NMV2SmallBufferSlab *> *_idleSmallBufSlabs;
     std::vector<NMV2PendingSmallSlice> _pendingSmallBufSlices;
@@ -5018,7 +5020,11 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> oldSdsDedup;
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> oldUpload, oldReadback;
     NMV2_LOCK_RAW(_smallBufLock) {
+        ++_transferEpoch;
+        oldUpload = _transferSlots[0].take(_transferSlots[0].size);
+        oldReadback = _transferSlots[1].take(_transferSlots[1].size);
         if (faulted) {
             _smallBufEpoch += 1ULL;
             _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
@@ -5038,6 +5044,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
             [_idleSmallBufSlabs removeAllObjects];
         }
     }
+    oldUpload = nil;
+    oldReadback = nil;
     oldSdsDedup.clear();
     oldSdsSlab = nil;
     evicted = nil;
@@ -8764,7 +8772,11 @@ nmv2_ios_root_unlocked:
     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *droppedShaderSlab = nil;
     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *droppedSdsSlab = nil;
     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> droppedSdsDedup;
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> oldUpload, oldReadback;
     NMV2_LOCK_RAW(_smallBufLock) {
+        ++_transferEpoch;
+        oldUpload = _transferSlots[0].take(_transferSlots[0].size);
+        oldReadback = _transferSlots[1].take(_transferSlots[1].size);
         _smallBufClosing = YES;
         _smallBufEpoch += 1ULL;
         _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
@@ -8780,6 +8792,8 @@ nmv2_ios_root_unlocked:
         _curSdsSlab = nil;
         droppedSdsDedup.swap(_sdsDedup);
     }
+    oldUpload = nil;
+    oldReadback = nil;
     if (_dev) {
         for (const NMV2PendingSmallSlice &item : pendingSmall) {
             if (item.res.token_id != 0) {
@@ -14292,6 +14306,44 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
     const uint64_t levelRows = ((uint64_t)lh + (uint64_t)bh - 1ULL) / (uint64_t)bh;
     return (uint64_t)pitch * levelRows;
 }
+static id<MTLBuffer> nm_stage_buffer(NMV2DeviceState *st, id<MTLDevice> device,
+                                     size_t bytes, bool readback, uint64_t &epoch) {
+    static const bool enabled = [] {
+        const char *v = getenv("NM_A830_STAGE_CACHE");
+        return v && !strcmp(v, "1");
+    }();
+    if (enabled && st && bytes <= kNMV2SmallBufMaxAllocBytes) {
+        id<MTLBuffer> cached;
+        NMV2_LOCK_RAW(st->_smallBufLock) {
+            if (!st->_smallBufClosing) {
+                epoch = st->_transferEpoch;
+                cached = st->_transferSlots[readback].take(bytes);
+            }
+        }
+        if (cached) {
+            NMV2Buffer *buf = nm_v2_as_buffer(cached);
+            const auto &r = buf->_res;
+            memset(r.cpu_ptr, 0, bytes);
+            if (nm_v2_resource_mark_cpu_written(st->_dev, r.token_id, r.token_generation,
+                                                r.token_kind, r.token_flags) == NM_V2_OK)
+                return cached;
+        }
+    }
+    return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+}
+
+static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readback,
+                            uint64_t epoch, bool completed) {
+    if (epoch == UINT64_MAX || !st) return;
+    NMV2Buffer *buf = nm_v2_as_buffer(stage);
+    if (!buf || !buf->_smallSlab || !buf->_res.cpu_ptr) return;
+    NMV2_LOCK_RAW(st->_smallBufLock) {
+        if (!st->_smallBufClosing)
+            st->_transferSlots[readback].put(stage, buf->_length, kNMV2SmallBufMaxAllocBytes,
+                                             epoch, st->_transferEpoch, completed);
+    }
+}
+
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level
                 slice:(NSUInteger)slice
@@ -14336,16 +14388,17 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
         id<MTLDevice> devObj = _device;
         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
-        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
-        if (!stage || !stage.contents) {
+        NMV2DeviceState *st = nm_v2_state(devObj);
+        uint64_t epoch = UINT64_MAX;
+        id<MTLBuffer> stage = nm_stage_buffer(st, devObj, stageBytes, false, epoch);
+        uint8_t *dstBytes = (uint8_t *)stage.contents;
+        if (!dstBytes) {
             nm_v2_oslog_err("replaceRegion tiled upload: staging buffer alloc failed bytes=%llu",
                             (unsigned long long)stageBytes);
             return;
         }
-        uint8_t *dstBytes = (uint8_t *)stage.contents;
         const uint8_t *srcBytes = (const uint8_t *)pixelBytes;
         nmCopyStageRows(dstBytes, stageBpr, srcBytes, srcBpr, (size_t)rowBytes, region.size.height);
-        NMV2DeviceState *st = nm_v2_state(devObj);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
@@ -14368,11 +14421,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+        const bool completed = cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+        if (!completed) {
             nm_v2_oslog_err("replaceRegion tiled upload failed status=%lu err=%s",
                             (unsigned long)cb.status,
                             cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
         }
+        nm_return_stage(st, stage, false, epoch, completed);
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
@@ -14573,9 +14628,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
         id<MTLDevice> devObj = _device;
         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
-        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
-        if (!stage || !stage.contents) return;
         NMV2DeviceState *st = nm_v2_state(devObj);
+        uint64_t epoch = UINT64_MAX;
+        id<MTLBuffer> stage = nm_stage_buffer(st, devObj, stageBytes, true, epoch);
+        if (!stage || !stage.contents) return;
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
@@ -14594,11 +14650,13 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
+        const bool completed = cb.status == MTLCommandBufferStatusCompleted && !cb.error;
+        if (completed) {
             const uint8_t *srcBytes = (const uint8_t *)stage.contents;
             uint8_t *dstBytes = (uint8_t *)pixelBytes;
             nmCopyStageRows(dstBytes, dstBpr, srcBytes, stageBpr, (size_t)rowBytes, region.size.height);
         }
+        nm_return_stage(st, stage, true, epoch, completed);
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
