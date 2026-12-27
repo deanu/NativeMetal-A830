@@ -206,10 +206,11 @@ static NmAirStatus nm_air_remote_compile(id device, uint32_t chip, const NmAirCo
     if (!reply) {
         NSString *message = failure.localizedDescription ?: @"Metal compiler service unavailable";
         out.error_detail_utf8 = strdup(message.UTF8String ?: "NM AIR service error");
-        if ([message containsString:@"NM AIR (-9)"]) return NM_AIR_ERR_MISSING_LINKED_FUNCTION;
         return NM_AIR_ERR_BACKEND_UNAVAILABLE;
     }
-    if (!nm::service::unpack(chip, key, {(const uint8_t *)reply.bytes, reply.length}, out))
+    const std::span<const uint8_t> bytes((const uint8_t *)reply.bytes, reply.length);
+    if (nm::service::isDeferred(key, bytes)) return NM_AIR_ERR_MISSING_LINKED_FUNCTION;
+    if (!nm::service::unpack(chip, key, bytes, out))
         return NM_AIR_ERR_INVALID_ARGUMENT;
     if (nm_v2_diag_trace_enabled())
         nm_v2_diag_logf("air-service validated request=%zu reply=%zu", (size_t)payload.length, (size_t)reply.length);
