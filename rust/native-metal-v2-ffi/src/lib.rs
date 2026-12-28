@@ -37,7 +37,7 @@ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 
 /// Desktop macOS IB emission limits matching Adreno 740/750 CP_INDIRECT_BUFFER (20-bit dword count)
 /// and XNU NativeAdrenoUserClient (SubmitMaxIbBytes = 0xfffff * 4 = ~4 MiB per IB segment).
-const DESKTOP_MAX_DWORDS_PER_IB: u32 = 1_000_000; // ~3.8 MiB per IB segment (fits 20-bit CP_INDIRECT_BUFFER)
+const DESKTOP_MAX_DWORDS_PER_IB: u32 = 2_000_000; // ~7.6 MiB per IB segment (multi-chunk IB2 <= 0xFFFFF each)
 const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 65_536;
 const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -8970,6 +8970,7 @@ fn batch_commit_impl(
                     }
                 }
                 let _ = metal_plan::take_last_reject_detail();
+                prepare_scratch.skip_read_relocs = true;
                 let res = taken_plan.prepare_inprocess_in_place_with_scratch(
                     registry,
                     cache,
@@ -8977,6 +8978,7 @@ fn batch_commit_impl(
                     prepare_scratch,
                     prepared_vecs,
                 );
+                prepare_scratch.skip_read_relocs = false;
                 prepare_scratch.managed_root_ids.clear();
                 res
             };

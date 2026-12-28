@@ -358,6 +358,7 @@ public:
 
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
+    [[nodiscard]] uint32_t current_word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;
@@ -555,6 +556,27 @@ struct NmDynPipeCache {
     void inval_z_plane() { valid_mask &= ~((1u << 6u) | (1u << 7u)); }
     void inval_vfd0() { valid_mask &= ~((1u << 10u) | (1u << 11u)); }
 };
+
+struct NmDynPipePrecomp {
+    bool valid = false;
+    uint32_t key_off = 0u;
+    uint32_t key_len = 0u;
+    std::pair<uint32_t, uint32_t> prog_cfg[12] = {};
+    struct fd_reg_pair dyn_regs[12] = {};
+    uint32_t dyn_count = 0u;
+    uint8_t dyn_slots[12] = {};
+};
+
+NmEmitStatus precompute_render_pipeline_state_dynamic(
+    const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2,
+    NmDynPipePrecomp &out);
+
+NmEmitStatus emit_render_pipeline_state_dynamic_precomp(
+    IbWriter &writer, const NmDynPipePrecomp &pre,
+    NmDynPipeCache *dyn_cache = nullptr);
 
 NmEmitStatus emit_render_pipeline_state_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,

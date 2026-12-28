@@ -291,10 +291,10 @@ pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
-    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    /// vsc_r8: 16-slot direct-mapped `(key, mask)` skip avoiding redundant FxHashMap lookups on
+    /// repeated compute/draw buffers (4 slots thrashed when draws touched 7+ unique tokens).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 4],
-    recent_next: usize,
+    recent: [((u64, u32), u32); 16],
 }
 
 impl ResourceLeaseSet {
@@ -303,8 +303,7 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 4],
-            recent_next: 0,
+            recent: [((0, 0), 0); 16],
         }
     }
 
@@ -313,15 +312,12 @@ impl ResourceLeaseSet {
         if key.0 == 0 {
             return;
         }
-        for slot in &mut self.recent {
-            if slot.0 == key {
-                slot.1 |= mask;
-                return;
-            }
+        let slot = &mut self.recent[(key.0 as usize) & 15];
+        if slot.0 == key {
+            slot.1 |= mask;
+        } else {
+            *slot = (key, mask);
         }
-        let idx = self.recent_next;
-        self.recent[idx] = (key, mask);
-        self.recent_next = (idx + 1) & 3;
     }
 
     #[inline]
@@ -352,10 +348,9 @@ impl ResourceLeaseSet {
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let slot = self.recent[(key.0 as usize) & 15];
+            if slot.0 == key && (slot.1 & access_mask) == access_mask {
+                return;
             }
         }
         let final_mask = match self.leases.entry(key) {
@@ -388,8 +383,7 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 16];
     }
 
     pub fn begin_tx(&mut self) {
@@ -404,8 +398,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 16];
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {

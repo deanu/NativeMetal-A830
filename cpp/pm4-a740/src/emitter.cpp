@@ -1145,6 +1145,9 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
         // Cached dynamic pipeline registers for SDS binds (cleared on segment change / non-SDS).
         NmDynPipeCache dyn_pipe_cache{};
         uint32_t dyn_pipe_seg = 0u;
+        // Per-pass 4-slot MRU cache of precomputed dynamic registers keyed by (payload_offset, payload_bytes).
+        NmDynPipePrecomp dyn_precomp[4]{};
+        uint32_t dyn_precomp_next = 0u;
         // VS-only pipeline dedup for VSC binning IB2 (skips FS-only pipeline switches completely).
         bool last_bin_pipe_valid = false;
         uint64_t last_bin_vs_va = 0ULL;
@@ -1414,7 +1417,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                                PassInnerState &pstate) -> NmEmitStatus {
         const auto &c = commands[idx];
         const auto &c_relocs = relocs_by_cmd[idx];
-        const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
+        const uint32_t n_rel = limits.skip_reloc_tables ? 0u : static_cast<uint32_t>(c_relocs.size());
         const uint32_t n_new_bo = record_only ? 0u : count_new_bos_for(dst_writer, idx);
         NmEmitStatus rs = NM_EMIT_OK;
 
@@ -1567,8 +1570,28 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
-                    rs = emit_render_pipeline_state_dynamic(
-                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, &pstate.dyn_pipe_cache);
+                    NmDynPipePrecomp *hit_pre = nullptr;
+                    for (uint32_t pi = 0u; pi < 4u; ++pi) {
+                        if (pstate.dyn_precomp[pi].valid &&
+                            pstate.dyn_precomp[pi].key_off == c.payload_offset &&
+                            pstate.dyn_precomp[pi].key_len == c.payload_bytes) {
+                            hit_pre = &pstate.dyn_precomp[pi];
+                            break;
+                        }
+                    }
+                    if (!hit_pre) {
+                        NmDynPipePrecomp &slot = pstate.dyn_precomp[pstate.dyn_precomp_next & 3u];
+                        pstate.dyn_precomp_next = (pstate.dyn_precomp_next + 1u) & 3u;
+                        slot.valid = false;
+                        rs = precompute_render_pipeline_state_dynamic(
+                            rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, slot);
+                        if (rs != NM_EMIT_OK) return rs;
+                        slot.key_off = c.payload_offset;
+                        slot.key_len = c.payload_bytes;
+                        hit_pre = &slot;
+                    }
+                    rs = emit_render_pipeline_state_dynamic_precomp(
+                        dst_writer, *hit_pre, &pstate.dyn_pipe_cache);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.last_sds_va = sds_va;
                     pstate.last_sds_dwords = sds_dwords;
@@ -3168,7 +3191,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         if (tls_gmem_preamble_batch.words.capacity() > 65536u) {
                             std::vector<uint32_t>().swap(tls_gmem_preamble_batch.words);
                         }
-                        if (tls_gmem_body_batch.words.capacity() > 1048576u) {
+                        if (tls_gmem_body_batch.words.capacity() > 2097152u) {
                             std::vector<uint32_t>().swap(tls_gmem_body_batch.words);
                         }
                         IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
@@ -3313,6 +3336,13 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         }
                         bool gmem_hoisted_wait_fence = false;
                         bool gmem_hoisted_signal_fence = false;
+                        // Record safe command-boundary chunk ends so > 0xFFFFF-dword GMEM bodies
+                        // (e.g. 15,000+ draw MotionMark Paths passes) split into multiple legal
+                        // <= 0xFFFFF-dword CP_INDIRECT_BUFFER IB2 calls instead of failing -11.
+                        static constexpr uint32_t kMaxIb2ChunkTarget = 0xD0000u;
+                        static thread_local std::vector<uint32_t> tls_body_ib2_cuts;
+                        tls_body_ib2_cuts.clear();
+                        uint32_t body_chunk_start = 0u;
                         for (uint32_t j = ci + 1u; j < end_ci; ++j) {
                             const uint16_t op = commands[j].opcode;
                             if (op == NM_CMD_WAIT_FENCE && commands[j].inline_args[0] == 0ULL &&
@@ -3327,6 +3357,11 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             }
                             st = emit_render_pass_inner_cmd(body_scratch, j, true, gmem_pstate);
                             if (st != NM_EMIT_OK) return st;
+                            const uint32_t cur_dw = body_scratch.current_word_count();
+                            if (cur_dw - body_chunk_start >= kMaxIb2ChunkTarget) {
+                                tls_body_ib2_cuts.push_back(cur_dw);
+                                body_chunk_start = cur_dw;
+                            }
                         }
                         if (gmem_pstate.oq_hw_open && gmem_pstate.oq_slot_idx >= 0) {
                             const uint64_t close_va = limits.oq_scratch_va +
@@ -3525,10 +3560,11 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             const bool use_ib2 =
                                 limits.enable_gmem_ib2 &&
                                 tiles > 1u &&
-                                body_words > 8u &&
-                                body_words <= 0xFFFFFu;
+                                body_words > 8u;
+                            const uint64_t ib2_chunk_calls =
+                                use_ib2 ? (1ULL + static_cast<uint64_t>(body_words) / static_cast<uint64_t>(kMaxIb2ChunkTarget)) : 0ULL;
                             const uint64_t per_tile_words =
-                                tile_ctrl_words + (use_ib2 ? 4ULL : static_cast<uint64_t>(body_words));
+                                tile_ctrl_words + (use_ib2 ? (4ULL * ib2_chunk_calls) : static_cast<uint64_t>(body_words));
                             const uint64_t extra_reset_words =
                                 (tiles > 1u)
                                     ? static_cast<uint64_t>(tiles - 1u) * tile_reset_dwords(reset_mask)
@@ -3541,7 +3577,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                           static_cast<uint64_t>(tiles) * per_tile_words +
                                           extra_reset_words + 64ULL;
                             if (use_ib2) {
-                                b.ib2_words = static_cast<uint64_t>(body_words);
+                                b.ib2_words = static_cast<uint64_t>(body_words) + ib2_chunk_calls * 16ULL;
                                 const uint64_t ib2_pad = (b.ib2_words + 15ULL) & ~15ULL;
                                 b.combined_words = ((b.ib1_words + 15ULL) & ~15ULL) + ib2_pad;
                             } else {
@@ -4578,15 +4614,23 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                           !fb_fetch_gmem_unsupported;
                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
-                        SegmentedBatch binning_body_batch{};
+                        static thread_local SegmentedBatch tls_binning_body_batch;
+                        static thread_local std::vector<uint32_t> tls_bin_ib2_cuts;
+                        if (tls_binning_body_batch.words.capacity() > 2097152u) {
+                            std::vector<uint32_t>().swap(tls_binning_body_batch.words);
+                        }
+                        tls_binning_body_batch.words.clear();
+                        tls_bin_ib2_cuts.clear();
+                        SegmentedBatch &binning_body_batch = tls_binning_body_batch;
                         NmSysmemLrzState bin_lrz_result{};
                         if (use_hw_vsc) {
-                            IbWriter bin_scratch(scratch_lim);
+                            IbWriter bin_scratch(scratch_lim, std::move(tls_binning_body_batch));
                             NmEmitStatus bst = bin_scratch.ensure_budget(
                                 scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                                 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                             if (bst == NM_EMIT_OK) bst = bin_scratch.begin_pass(pass_id, true);
                             PassInnerState bin_pstate{};
+                            uint32_t bin_chunk_start = 0u;
                             for (size_t si = 0; bst == NM_EMIT_OK && si < fused_spans.size(); ++si) {
                                 if (si > 0u) {
                                     bst = emit_metal_default_dynamic_state(bin_scratch, rp.render_width, rp.render_height);
@@ -4619,22 +4663,30 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                         continue;
                                     }
                                     bst = emit_render_pass_inner_cmd(bin_scratch, j, true, bin_pstate);
+                                    if (bst == NM_EMIT_OK) {
+                                        const uint32_t bdw = bin_scratch.current_word_count();
+                                        if (bdw - bin_chunk_start >= kMaxIb2ChunkTarget) {
+                                            tls_bin_ib2_cuts.push_back(bdw);
+                                            bin_chunk_start = bdw;
+                                        }
+                                    }
                                 }
                                 if (si == 0u) bin_lrz_result = bin_pstate.lrz;
                             }
                             if (bst == NM_EMIT_OK) bst = bin_scratch.end_pass(pass_id);
-                            if (bst == NM_EMIT_OK) bst = bin_scratch.finish(binning_body_batch);
-                            if (bst != NM_EMIT_OK || binning_body_batch.words.empty() ||
-                                binning_body_batch.words.size() > 0xFFFFFu) {
+                            if (bst == NM_EMIT_OK) bst = bin_scratch.finish(tls_binning_body_batch);
+                            if (bst != NM_EMIT_OK || binning_body_batch.words.empty()) {
                                 use_hw_vsc = false;
-                                binning_body_batch = {};
+                                binning_body_batch.words.clear();
+                                tls_bin_ib2_cuts.clear();
                             }
                         }
+                        const uint64_t bin_chunk_calls = use_hw_vsc ? (1ULL + tls_bin_ib2_cuts.size()) : 0ULL;
                         uint64_t vsc_bin_ib2_dw = use_hw_vsc
-                            ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
+                            ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + bin_chunk_calls * 16ULL + 15ULL) & ~15ULL)
                             : 0ULL;
                         uint64_t vsc_overhead_dw = use_hw_vsc
-                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
+                            ? (160ULL + 4ULL * bin_chunk_calls + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
                             : 0ULL;
                         const uint64_t hoisted_fence_dw =
                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
@@ -4871,10 +4923,10 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                 invalidate_lrz_va(rp.depth_stencil.va);
                             }
 
-                            // G2-1 + OPT-NM1: Append IB2 body (whole, or split after each framebuffer-
-                            // fetch bind) and optional SB6_FS_TEX descriptors strictly AFTER
-                            // committing this pass to its final segment.
-                            uint32_t ib2_word_offset = 0u;
+                            // G2-1 + OPT-NM1: Append IB2 body (whole, chunked if > 0xFFFFF dwords,
+                            // or split after each framebuffer-fetch bind) and optional SB6_FS_TEX
+                            // descriptors strictly AFTER committing this pass to its final segment.
+                            std::vector<std::pair<uint32_t, uint32_t>> body_ib2_spans; // (ib2_off, count)
                             std::vector<GmemBodyChunk> body_chunks;
                             if (split_body_for_fb_load) {
                                 body_chunks = split_body_at_fb_loads();
@@ -4885,9 +4937,30 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                     if (st != NM_EMIT_OK) return st;
                                 }
                             } else if (gmem_budget.use_ib2 && body_word_count > 0u) {
-                                st = writer.append_ib2_block(body_batch.words.data(), body_word_count,
-                                                             &ib2_word_offset);
-                                if (st != NM_EMIT_OK) return st;
+                                if (body_word_count <= 0xFFFFFu) {
+                                    uint32_t off = 0u;
+                                    st = writer.append_ib2_block(body_batch.words.data(), body_word_count, &off);
+                                    if (st != NM_EMIT_OK) return st;
+                                    body_ib2_spans.emplace_back(off, body_word_count);
+                                } else {
+                                    uint32_t prev = 0u;
+                                    for (uint32_t cut : tls_body_ib2_cuts) {
+                                        if (cut <= prev || cut > body_word_count) continue;
+                                        uint32_t off = 0u;
+                                        const uint32_t cnt = cut - prev;
+                                        st = writer.append_ib2_block(body_batch.words.data() + prev, cnt, &off);
+                                        if (st != NM_EMIT_OK) return st;
+                                        body_ib2_spans.emplace_back(off, cnt);
+                                        prev = cut;
+                                    }
+                                    if (prev < body_word_count) {
+                                        uint32_t off = 0u;
+                                        const uint32_t cnt = body_word_count - prev;
+                                        st = writer.append_ib2_block(body_batch.words.data() + prev, cnt, &off);
+                                        if (st != NM_EMIT_OK) return st;
+                                        body_ib2_spans.emplace_back(off, cnt);
+                                    }
+                                }
                             }
                             uint32_t fb_desc_word_offset = 0u;
                             if (gmem_fb_tex_count > 0u) {
@@ -4928,15 +5001,38 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
 
                             // Hardware VSC Binning Pass (run_hw_vsc computed above).
                             if (run_hw_vsc) {
-                                uint32_t bin_ib2_offset = 0u;
-                                const uint32_t bin_ib2_count = static_cast<uint32_t>(binning_body_batch.words.size());
-                                st = writer.append_ib2_block(binning_body_batch.words.data(), bin_ib2_count,
-                                                             &bin_ib2_offset);
-                                if (st != NM_EMIT_OK) return st;
+                                const uint32_t bin_ib2_total = static_cast<uint32_t>(binning_body_batch.words.size());
+                                std::vector<std::pair<uint32_t, uint32_t>> bin_ib2_spans;
+                                if (bin_ib2_total <= 0xFFFFFu) {
+                                    uint32_t off = 0u;
+                                    st = writer.append_ib2_block(binning_body_batch.words.data(), bin_ib2_total, &off);
+                                    if (st != NM_EMIT_OK) return st;
+                                    bin_ib2_spans.emplace_back(off, bin_ib2_total);
+                                } else {
+                                    uint32_t prev = 0u;
+                                    for (uint32_t cut : tls_bin_ib2_cuts) {
+                                        if (cut <= prev || cut > bin_ib2_total) continue;
+                                        uint32_t off = 0u;
+                                        const uint32_t cnt = cut - prev;
+                                        st = writer.append_ib2_block(binning_body_batch.words.data() + prev, cnt, &off);
+                                        if (st != NM_EMIT_OK) return st;
+                                        bin_ib2_spans.emplace_back(off, cnt);
+                                        prev = cut;
+                                    }
+                                    if (prev < bin_ib2_total) {
+                                        uint32_t off = 0u;
+                                        const uint32_t cnt = bin_ib2_total - prev;
+                                        st = writer.append_ib2_block(binning_body_batch.words.data() + prev, cnt, &off);
+                                        if (st != NM_EMIT_OK) return st;
+                                        bin_ib2_spans.emplace_back(off, cnt);
+                                    }
+                                }
                                 st = emit_gmem_binning_pass_begin(writer, rp, plan, vsc_plan, limits.vsc_bo_va);
                                 if (st != NM_EMIT_OK) return st;
-                                st = writer.emit_ib2_call(bin_ib2_offset, bin_ib2_count);
-                                if (st != NM_EMIT_OK) return st;
+                                for (const auto &sp : bin_ib2_spans) {
+                                    st = writer.emit_ib2_call(sp.first, sp.second);
+                                    if (st != NM_EMIT_OK) return st;
+                                }
                                 st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
                                 if (st != NM_EMIT_OK) return st;
 
@@ -4998,11 +5094,14 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                         }
                                     } else if (body_word_count > 0u) {
                                         if (gmem_budget.use_ib2) {
-                                            st = writer.emit_ib2_call(ib2_word_offset, body_word_count);
+                                            for (const auto &sp : body_ib2_spans) {
+                                                st = writer.emit_ib2_call(sp.first, sp.second);
+                                                if (st != NM_EMIT_OK) return st;
+                                            }
                                         } else {
                                             st = writer.emit_raw_words(body_batch.words.data(), body_word_count);
+                                            if (st != NM_EMIT_OK) return st;
                                         }
-                                        if (st != NM_EMIT_OK) return st;
                                     }
                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
                                                                 tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr);

@@ -2771,10 +2771,9 @@ impl CommandPlan {
             Ok(idx)
         };
 
+        let skip_ro_relocs = scratch.skip_read_relocs && self.next_pass_id <= 1;
         let mut ro_cache_pass: u32 = 0;
-        let mut ro_cache: [(u64, u32); 16] = [(0, 0); 16];
-        let mut ro_cache_len: usize = 0;
-        let mut ro_cache_next: usize = 0;
+        let mut ro_cache: [(u64, u32); 32] = [(0, 0); 32];
         let mut emit_barrier_if_needed = |hazards: &mut HazardTracker,
                                           commands: &mut Vec<NmCommandRecord>,
                                           pass_id: u32,
@@ -2785,21 +2784,18 @@ impl CommandPlan {
             if pass_id != 0 && acc == ACCESS_READ {
                 if ro_cache_pass != pass_id {
                     ro_cache_pass = pass_id;
-                    ro_cache_len = 0;
-                    ro_cache_next = 0;
+                    ro_cache = [(0, 0); 32];
                 } else {
-                    for entry in &ro_cache[..ro_cache_len] {
-                        if entry.0 == tok.id && entry.1 == stg {
-                            return;
-                        }
+                    let entry = ro_cache[(tok.id as usize) & 31];
+                    if entry.0 == tok.id && entry.1 == stg {
+                        return;
                     }
                 }
             } else {
                 ro_cache_pass = 0;
-                ro_cache_len = 0;
             }
             if let Some(req) = hazards.record_access(registry, tok, stg, acc) {
-                ro_cache_len = 0;
+                ro_cache_pass = 0;
                 let mut flg = if unsplittable {
                     command_flags::IN_UNSPLITTABLE_PASS
                 } else {
@@ -2842,13 +2838,7 @@ impl CommandPlan {
                     inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), res_hints, 0, 0],
                 });
             } else if pass_id != 0 && acc == ACCESS_READ {
-                if ro_cache_len < ro_cache.len() {
-                    ro_cache[ro_cache_len] = (tok.id, stg);
-                    ro_cache_len += 1;
-                } else {
-                    ro_cache[ro_cache_next] = (tok.id, stg);
-                    ro_cache_next = (ro_cache_next + 1) & 15;
-                }
+                ro_cache[(tok.id as usize) & 31] = (tok.id, stg);
             }
         };
 
@@ -4697,31 +4687,33 @@ impl CommandPlan {
                         payload_bytes: pay_len,
                         inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: vs_idx,
-                        offset_in_resource: pso.vs_offset,
-                        expected_va: vs_va,
-                        access_flags: ACCESS_EXEC,
-                        reserved: 0,
-                    });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: fs_idx,
-                        offset_in_resource: pso.fs_offset,
-                        expected_va: fs_va,
-                        access_flags: ACCESS_EXEC,
-                        reserved: 0,
-                    });
-                    if let Some((sidx, soff, sva)) = sds_reloc {
+                    if !skip_ro_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
-                            resource_index: sidx,
-                            offset_in_resource: soff,
-                            expected_va: sva,
-                            access_flags: ACCESS_READ,
+                            resource_index: vs_idx,
+                            offset_in_resource: pso.vs_offset,
+                            expected_va: vs_va,
+                            access_flags: ACCESS_EXEC,
                             reserved: 0,
                         });
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: fs_idx,
+                            offset_in_resource: pso.fs_offset,
+                            expected_va: fs_va,
+                            access_flags: ACCESS_EXEC,
+                            reserved: 0,
+                        });
+                        if let Some((sidx, soff, sva)) = sds_reloc {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: sidx,
+                                offset_in_resource: soff,
+                                expected_va: sva,
+                                access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
                     }
                     let e_start = ext2_start as usize;
                     let e_end = e_start + (ext2_len as usize);
@@ -4880,15 +4872,17 @@ impl CommandPlan {
                         payload_bytes: raw.len() as u32,
                         inline_args: [bindings.len() as u64, attrs.len() as u64, 0, 0, 0],
                     });
-                    for &(ridx, off, va) in vb_relocs.iter() {
-                        relocs.push(NmRelocEntry {
-                            command_index: cmd_idx,
-                            resource_index: ridx,
-                            offset_in_resource: off,
-                            expected_va: va,
-                            access_flags: ACCESS_READ,
-                            reserved: 0,
-                        });
+                    if !skip_ro_relocs {
+                        for &(ridx, off, va) in vb_relocs.iter() {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: ridx,
+                                offset_in_resource: off,
+                                expected_va: va,
+                                access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::SetDepthStencilState { ds } => {
@@ -5061,14 +5055,16 @@ impl CommandPlan {
                             0,
                         ],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: ridx,
-                        offset_in_resource: offset,
-                        expected_va: va,
-                        access_flags: ACCESS_READ,
-                        reserved: 0,
-                    });
+                    if !skip_ro_relocs {
+                        relocs.push(NmRelocEntry {
+                            command_index: cmd_idx,
+                            resource_index: ridx,
+                            offset_in_resource: offset,
+                            expected_va: va,
+                            access_flags: ACCESS_READ,
+                            reserved: 0,
+                        });
+                    }
                 }
                 PlannedOp::SetGraphicsBindless {
                     slot,
@@ -5136,23 +5132,27 @@ impl CommandPlan {
                         payload_bytes: 0,
                         inline_args: [u64::from(slot), va, 0, 0, 0],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: ridx,
-                        offset_in_resource: offset,
-                        expected_va: va,
-                        access_flags: ACCESS_READ,
-                        reserved: 0,
-                    });
-                    for &(idx, access) in ref_indices.iter() {
+                    if !skip_ro_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
-                            resource_index: idx,
-                            offset_in_resource: 0,
-                            expected_va: resources[idx as usize].gpu_addr.va,
-                            access_flags: access,
+                            resource_index: ridx,
+                            offset_in_resource: offset,
+                            expected_va: va,
+                            access_flags: ACCESS_READ,
                             reserved: 0,
                         });
+                    }
+                    for &(idx, access) in ref_indices.iter() {
+                        if !skip_ro_relocs || (access & ACCESS_WRITE) != 0 {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: idx,
+                                offset_in_resource: 0,
+                                expected_va: resources[idx as usize].gpu_addr.va,
+                                access_flags: access,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::SetComputeBindless {
@@ -5224,23 +5224,27 @@ impl CommandPlan {
                         payload_bytes: 0,
                         inline_args: [u64::from(slot), va, 0, 0, 0],
                     });
-                    relocs.push(NmRelocEntry {
-                        command_index: cmd_idx,
-                        resource_index: ridx,
-                        offset_in_resource: offset,
-                        expected_va: va,
-                        access_flags: ACCESS_READ,
-                        reserved: 0,
-                    });
-                    for &(idx, access) in ref_indices.iter() {
+                    if !skip_ro_relocs {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
-                            resource_index: idx,
-                            offset_in_resource: 0,
-                            expected_va: resources[idx as usize].gpu_addr.va,
-                            access_flags: access,
+                            resource_index: ridx,
+                            offset_in_resource: offset,
+                            expected_va: va,
+                            access_flags: ACCESS_READ,
                             reserved: 0,
                         });
+                    }
+                    for &(idx, access) in ref_indices.iter() {
+                        if !skip_ro_relocs || (access & ACCESS_WRITE) != 0 {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: idx,
+                                offset_in_resource: 0,
+                                expected_va: resources[idx as usize].gpu_addr.va,
+                                access_flags: access,
+                                reserved: 0,
+                            });
+                        }
                     }
                 }
                 PlannedOp::SetShaderUbo {
@@ -7091,6 +7095,9 @@ pub struct PrepareScratch {
     /// R15-1: Verified `StorageModeManaged`-only NoCopy root BO token IDs for this commit.
     /// Populated under device lock by the FFI caller right before `prepare_inprocess_in_place_with_scratch`.
     pub managed_root_ids: crate::FxHashSet<u64>,
+    /// vsc_r8: Skip read-only `NmRelocEntry` pushing on single-pass batches when PM4 uses direct-VA
+    /// (`skip_reloc_tables`); write relocs are ALWAYS preserved for UAV/multi-tile hazard checks.
+    pub skip_read_relocs: bool,
 }
 
 impl PrepareScratch {
