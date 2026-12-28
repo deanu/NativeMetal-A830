@@ -3021,7 +3021,7 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
         .bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true,
         .enabled = true, .ntex = ps_ntex,
     );
-    const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
+    const std::pair<uint32_t, uint32_t> full_prog_cfg[12] = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
         {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
@@ -3035,8 +3035,40 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
         {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
         {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
     };
-    NmEmitStatus st = writer.emit_context_reg_bunch(prog_cfg_crb, sizeof(prog_cfg_crb) / sizeof(prog_cfg_crb[0]));
-    if (st != NM_EMIT_OK) return st;
+    NmEmitStatus st = NM_EMIT_OK;
+    if (!dyn_cache) {
+        st = writer.emit_context_reg_bunch(full_prog_cfg, 12u);
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        // Cache the 11 stateful prog_cfg regs (slots 12..22) and ALWAYS emit SP_UPDATE_CNTL
+        // (index 1, shader-state latch trigger). Shrinks per-draw prog_cfg from 25 -> 2..7 dwords.
+        std::pair<uint32_t, uint32_t> diff_crb[12];
+        size_t diff_n = 0u;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            if (i == 1u) {
+                diff_crb[diff_n++] = full_prog_cfg[1u];
+                continue;
+            }
+            const uint32_t slot = 12u + (i < 1u ? 0u : (i - 1u));
+            const uint32_t val = full_prog_cfg[i].second;
+            if (((dyn_cache->valid_mask & (1u << slot)) != 0u) && dyn_cache->vals[slot] == val) {
+                continue;
+            }
+            diff_crb[diff_n++] = full_prog_cfg[i];
+        }
+        if (diff_n == 1u) {
+            st = writer.emit_reg32(sp_upd);
+        } else {
+            st = writer.emit_context_reg_bunch(diff_crb, diff_n);
+        }
+        if (st != NM_EMIT_OK) return st;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            if (i == 1u) continue;
+            const uint32_t slot = 12u + (i < 1u ? 0u : (i - 1u));
+            dyn_cache->valid_mask |= (1u << slot);
+            dyn_cache->vals[slot] = full_prog_cfg[i].second;
+        }
+    }
 
     const auto valid_regid = [](uint32_t r) { return r != 0xFCu && r <= 0xFFu; };
     const uint32_t ij0 = link_ext

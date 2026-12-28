@@ -826,6 +826,7 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
 #define NM_V2_DRAW_BUNDLE_DRAW_INDEXED        (1u << 15)
 #define NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT  (1u << 16)
 #define NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT  (1u << 17)
+#define NM_V2_DRAW_BUNDLE_BIND_PIPELINE_FAST  (1u << 18)
 
 typedef struct NmV2BindlessBundleSlot {
     uint32_t slot;
@@ -941,6 +942,7 @@ typedef struct NmV2DrawBundle {
     uint64_t fs_consts_bo_offset;
     uint32_t fs_consts_num_vec4s;
     uint32_t _pad_fs_consts_ind;
+    uint64_t pipe_fast_key;
 } NmV2DrawBundle;
 
 int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,

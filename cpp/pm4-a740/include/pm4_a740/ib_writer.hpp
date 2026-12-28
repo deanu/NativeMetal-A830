@@ -548,7 +548,7 @@ NmEmitStatus emit_render_pipeline_state_immutable(
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
 struct NmDynPipeCache {
     uint32_t valid_mask = 0u;
-    uint32_t vals[12] = {};
+    uint32_t vals[24] = {};
     void reset() { valid_mask = 0u; }
     void inval_init_tex() { valid_mask &= ~(1u << 0u); }
     void inval_gras_su() { valid_mask &= ~((1u << 4u) | (1u << 5u)); }

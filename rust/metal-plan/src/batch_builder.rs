@@ -184,6 +184,7 @@ struct PlannedRenderPipeline {
     sds_va: u64,
     sds_dwords: u32,
     sds_bo: Option<NmResourceToken>,
+    fast_key: u64,
 }
 
 /// Compute-pipeline bind payload, kept out of line for the same reason.
@@ -1208,6 +1209,42 @@ impl CommandPlan {
         sds_dwords: u32,
         sds_bo: Option<NmResourceToken>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_slice_with_key(
+            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo, 0,
+        )
+    }
+
+    pub fn bind_render_pipeline_fast_key(&mut self, fast_key: u64) -> Result<(), PlanError> {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if fast_key == 0 {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        for idx in (0..self.arenas.render_pipelines.len()).rev() {
+            if self.arenas.render_pipelines[idx].fast_key == fast_key {
+                self.ops.push(PlannedOp::BindRenderPipeline {
+                    pipeline: idx as u32,
+                });
+                return Ok(());
+            }
+        }
+        Err(EmitStatus::InvalidArgument.into())
+    }
+
+    pub fn bind_render_pipeline_sds_slice_with_key(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+        fast_key: u64,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
@@ -1223,15 +1260,16 @@ impl CommandPlan {
         let scan_start = self.arenas.render_pipelines.len().saturating_sub(8);
         for idx in (scan_start..self.arenas.render_pipelines.len()).rev() {
             let prev = &self.arenas.render_pipelines[idx];
-            if prev.sds_va == sds_va
-                && prev.sds_dwords == sds_dwords
-                && prev.fill_mode == fill_mode
-                && prev.sds_bo == sds_bo
-                && prev.pso == pso
-                && prev.mrt_ext == mrt_ext
-                && prev.linkage_ext == linkage_ext
-                && prev.ext2 == ext2
-                && prev.ext2_bos.of(&self.arenas.tokens) == ext2_bos
+            if (fast_key != 0 && prev.fast_key == fast_key)
+                || (prev.sds_va == sds_va
+                    && prev.sds_dwords == sds_dwords
+                    && prev.fill_mode == fill_mode
+                    && prev.sds_bo == sds_bo
+                    && prev.pso == pso
+                    && prev.mrt_ext == mrt_ext
+                    && prev.linkage_ext == linkage_ext
+                    && prev.ext2 == ext2
+                    && prev.ext2_bos.of(&self.arenas.tokens) == ext2_bos)
             {
                 self.ops.push(PlannedOp::BindRenderPipeline {
                     pipeline: idx as u32,
@@ -1263,6 +1301,7 @@ impl CommandPlan {
             sds_va,
             sds_dwords,
             sds_bo,
+            fast_key,
         });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
         Ok(())
@@ -2819,7 +2858,12 @@ impl CommandPlan {
         // `pass_has_self_feedback` avoids Adreno 750 GRAS_SC_CNTL FLUSH_PER_OVERLAP_AND_OVERWRITE
         // serialization stalls and restores Hardware LRZ reuse on decal / transparent passes!
         let mut pass_ds_read_only: BTreeMap<u32, bool> = BTreeMap::new();
-        {
+        let any_pass_has_ds = self
+            .arenas
+            .pass_descs
+            .iter()
+            .any(|rp| rp.depth_stencil_attachment.is_some());
+        if any_pass_has_ds {
             static DISABLE_RO_DS_NO_FB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let disable_ro_ds = *DISABLE_RO_DS_NO_FB.get_or_init(|| {
                 matches!(std::env::var("NATIVE_METAL_DISABLE_RO_DS_NO_FB").as_deref(), Ok(v) if !v.is_empty() && v != "0")
@@ -2950,9 +2994,25 @@ impl CommandPlan {
             let mut va_cache: [(u64, u64, u64); 8] = [(0, 0, 0); 8];
             let mut va_cache_len: usize = 0;
             let mut va_cache_next: usize = 0;
-            let mut matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
+            let mut safe_tok_pass: u32 = 0;
+            let mut safe_toks: [u64; 4] = [0; 4];
+            let mut safe_tok_next: usize = 0;
+            let mut matches_target = |pid: u32, tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
                 if targets.is_empty() {
                     return false;
+                }
+                if safe_tok_pass == pid {
+                    if tok.id == safe_toks[0]
+                        || tok.id == safe_toks[1]
+                        || tok.id == safe_toks[2]
+                        || tok.id == safe_toks[3]
+                    {
+                        return false;
+                    }
+                } else {
+                    safe_tok_pass = pid;
+                    safe_toks = [0; 4];
+                    safe_tok_next = 0;
                 }
                 if targets.iter().any(|&(tid, _, _)| tok.id == tid) {
                     return true;
@@ -2976,11 +3036,20 @@ impl CommandPlan {
                     res
                 };
                 if va == 0 || end <= va {
+                    if tok.id != 0 {
+                        safe_toks[safe_tok_next] = tok.id;
+                        safe_tok_next = (safe_tok_next + 1) & 3;
+                    }
                     return false;
                 }
-                targets
+                let hit = targets
                     .iter()
-                    .any(|&(_, tva, tend)| tva != 0 && tend > tva && va < tend && tva < end)
+                    .any(|&(_, tva, tend)| tva != 0 && tend > tva && va < tend && tva < end);
+                if !hit && tok.id != 0 {
+                    safe_toks[safe_tok_next] = tok.id;
+                    safe_tok_next = (safe_tok_next + 1) & 3;
+                }
+                hit
             };
             let arenas = &self.arenas;
             for op in &self.ops {
@@ -3024,7 +3093,7 @@ impl CommandPlan {
                             if let Some(used) = self.pass_use_resources.get(pass_id) {
                                 if used.iter().any(|&(tok, _)| {
                                     tok.kind != native_metal_schema::ResourceKind::Heap as u16
-                                        && matches_target(tok, &scan_targets)
+                                        && matches_target(*pass_id, tok, &scan_targets)
                                 }) {
                                     scan_self_fb = true;
                                     set_pass_flag(pass_flags, *pass_id, PASS_FLAG_SELF_FEEDBACK);
@@ -3062,7 +3131,7 @@ impl CommandPlan {
                                 .iter()
                                 .any(|&(tok, acc)| {
                                     (acc & ACCESS_GMEM_PRELOAD) == 0
-                                        && matches_target(tok, &scan_targets)
+                                        && matches_target(scan_pid, tok, &scan_targets)
                                 })
                         {
                             scan_self_fb = true;
@@ -3081,7 +3150,7 @@ impl CommandPlan {
                     | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. }
                         if scan_pid != 0 && !scan_self_fb =>
                     {
-                        if matches_target(*buffer, &scan_targets) {
+                        if matches_target(scan_pid, *buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
@@ -3090,14 +3159,14 @@ impl CommandPlan {
                         if bindings
                             .of(&arenas.vb_bindings)
                             .iter()
-                            .any(|b| matches_target(b.buffer, &scan_targets))
+                            .any(|b| matches_target(scan_pid, b.buffer, &scan_targets))
                         {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
                     }
                     PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 && !scan_self_fb => {
-                        if matches_target(*index_buffer, &scan_targets) {
+                        if matches_target(scan_pid, *index_buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
@@ -3105,7 +3174,7 @@ impl CommandPlan {
                     PlannedOp::DrawPrimitivesIndirect {
                         indirect_buffer, ..
                     } if scan_pid != 0 && !scan_self_fb => {
-                        if matches_target(*indirect_buffer, &scan_targets) {
+                        if matches_target(scan_pid, *indirect_buffer, &scan_targets) {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
                         }
@@ -3115,8 +3184,8 @@ impl CommandPlan {
                         indirect_buffer,
                         ..
                     } if scan_pid != 0 && !scan_self_fb => {
-                        if matches_target(*index_buffer, &scan_targets)
-                            || matches_target(*indirect_buffer, &scan_targets)
+                        if matches_target(scan_pid, *index_buffer, &scan_targets)
+                            || matches_target(scan_pid, *indirect_buffer, &scan_targets)
                         {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3150,7 +3219,7 @@ impl CommandPlan {
         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
-        if allow_gmem_batch {
+        if allow_gmem_batch && self.arenas.pass_descs.len() >= 2 {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
                 &mut self.arenas,
@@ -4497,6 +4566,7 @@ impl CommandPlan {
                         sds_va,
                         sds_dwords,
                         sds_bo,
+                        fast_key: _,
                     } = arenas.render_pipelines[pipeline as usize];
                     let (pay_off, pay_len, vs_va, fs_va, vs_idx, fs_idx, sds_reloc, ext2_start, ext2_len) =
                         if let Some(cached) = pipe_emit_cache[pipeline as usize] {

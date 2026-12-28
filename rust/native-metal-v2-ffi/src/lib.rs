@@ -7548,6 +7548,7 @@ pub const NM_V2_DRAW_BUNDLE_DRAW_DIRECT: u32 = 1 << 14;
 pub const NM_V2_DRAW_BUNDLE_DRAW_INDEXED: u32 = 1 << 15;
 pub const NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT: u32 = 1 << 16;
 pub const NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT: u32 = 1 << 17;
+pub const NM_V2_DRAW_BUNDLE_BIND_PIPELINE_FAST: u32 = 1 << 18;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -7679,6 +7680,7 @@ pub struct NmV2DrawBundle {
     pub fs_consts_bo_offset: u64,
     pub fs_consts_num_vec4s: u32,
     pub _pad_fs_consts_ind: u32,
+    pub pipe_fast_key: u64,
 }
 
 /// Bindless table references passed across the FFI as parallel arrays (validated, borrowed for
@@ -8183,6 +8185,8 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
         }
 
         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
+        let pipe_fast_only = (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE_FAST) != 0
+            && (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) == 0;
         let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 {
             match build_render_pipeline_args(
                 bnd.pipe_desc,
@@ -8391,7 +8395,11 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
         };
 
         let tx_res: Result<(), i32> = p.run_transactional(|p| {
-            if let Some((pso, ext, link, ext2_opt, ext2_bos)) = pipe_args {
+            if pipe_fast_only {
+                if p.bind_render_pipeline_fast_key(bnd.pipe_fast_key).is_err() {
+                    return Err(NM_V2_ERR_PLAN);
+                }
+            } else if let Some((pso, ext, link, ext2_opt, ext2_bos)) = pipe_args {
                 let sds_bo = if bnd.sds_bo_id != 0 {
                     Some(token_from_raw(
                         bnd.sds_bo_id,
@@ -8402,7 +8410,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 } else {
                     None
                 };
-                if p.bind_render_pipeline_sds_slice(
+                if p.bind_render_pipeline_sds_slice_with_key(
                     pso,
                     ext,
                     link,
@@ -8412,6 +8420,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     bnd.sds_va,
                     bnd.sds_dwords,
                     sds_bo,
+                    bnd.pipe_fast_key,
                 )
                 .is_err()
                 {
