@@ -1154,6 +1154,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         // body there and emits the load from IB1 on every tile.
         uint32_t fb_tex_desc_off = 0u;
         uint32_t fb_tex_count = 0u;
+        uint64_t fb_tex_va = 0ULL;
         std::vector<uint32_t> *fb_load_offsets = nullptr;
         bool indirect_wfm_done = false;
         bool binning_only = false;
@@ -1570,8 +1571,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
-                if (reads_fb) {
-                    if (pstate.fb_load_offsets != nullptr) {
+                if (reads_fb && !pstate.binning_only) {
+                    if (pstate.fb_tex_va != 0ULL && pstate.fb_tex_count > 0u) {
+                        rs = dst_writer.emit_fs_tex_va_load(pstate.fb_tex_va, pstate.fb_tex_count);
+                        if (rs != NM_EMIT_OK) return rs;
+                    } else if (pstate.fb_load_offsets != nullptr) {
                         pstate.fb_load_offsets->push_back(dst_writer.word_count());
                     } else if (pstate.fb_tex_count > 0u) {
                         rs = dst_writer.emit_fs_tex_indirect_load(pstate.fb_tex_desc_off, pstate.fb_tex_count);
@@ -2233,9 +2237,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
                 }
-                // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
-                // WFI + UCHE invalidate + WFI (zero CCU clean, zero DDR roundtrip!).
+                // OPT-NM1: Inside a GMEM tile replay, Gen8 relies on GRAS_SC_CNTL
+                // FLUSH_PER_OVERLAP_AND_OVERWRITE (matching Turnip GMEM raster-order access)
+                // without stalling every draw with WFI + UCHE invalidate + WFI.
                 if (fb_fetch_only) {
+                    if constexpr (nm::kPm4Gen8) {
+                        static const bool sGen8NoGmemFbWfi = []() {
+                            const char *e = std::getenv("NM_A830_GMEM_NO_FB_WFI");
+                            return !(e && e[0] == '0' && e[1] == '\0');
+                        }();
+                        if (sGen8NoGmemFbWfi) return NM_EMIT_OK;
+                    }
                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
                 }
                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
@@ -3046,7 +3058,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (tls_gmem_preamble_batch.words.capacity() > 65536u) {
                             std::vector<uint32_t>().swap(tls_gmem_preamble_batch.words);
                         }
-                        if (tls_gmem_body_batch.words.capacity() > 262144u) {
+                        if (tls_gmem_body_batch.words.capacity() > 1048576u) {
                             std::vector<uint32_t>().swap(tls_gmem_body_batch.words);
                         }
                         IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
@@ -3076,14 +3088,36 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
                         gmem_pstate.has_depth_plane =
                             rp.has_depth_stencil && !gmem_pstate.ds_is_s8_only;
-                        gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                        // Gen8 fast path: place GMEM FB-fetch descriptors in the spare tail of the
+                        // persistent VSC BO (populated once per pass via CP_MEM_WRITE before tiles)
+                        // so SB6_FS_TEX reloads emit inline inside the single IB2 body instead of
+                        // splitting body_batch into thousands of IB1 chunks per tile.
+                        const uint64_t fb_desc_vsc_va =
+                            (nm::kPm4Gen8 && limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES + 1024u)
+                                ? (limits.vsc_bo_va + NM_A740_VSC_MIN_BO_BYTES)
+                                : 0ULL;
+                        bool use_vsc_fb_desc_va = false;
+                        uint32_t pre_fb_tex_count = 0u;
+                        if (fb_desc_vsc_va != 0ULL) {
+                            const uint32_t pre_fb_mask = scan_pass_fb_fetch_mask(ci, end_ci);
+                            if (pre_fb_mask != 0u) {
+                                std::vector<uint32_t> tmp_fb_desc;
+                                if (pack_fb_fetch_descriptors(rp, &plan, pre_fb_mask, tmp_fb_desc, pre_fb_tex_count) &&
+                                    pre_fb_tex_count > 0u) {
+                                    use_vsc_fb_desc_va = true;
+                                }
+                            }
+                        }
+                        gmem_pstate.fb_tex_va = use_vsc_fb_desc_va ? fb_desc_vsc_va : 0ULL;
+                        gmem_pstate.fb_tex_count = use_vsc_fb_desc_va ? pre_fb_tex_count : 0u;
+                        gmem_pstate.fb_load_offsets = use_vsc_fb_desc_va ? nullptr : &body_fb_load_offsets;
                         gmem_pstate.has_stencil_plane =
                             rp.has_depth_stencil &&
                             (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
                              rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
                              has_sep_stencil);
                         gmem_pstate.color_count = rp.color_count;
-                        gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
                         // Gen8 GMEM+VSC Hardware LRZ eligibility peek (iceland 0088).
                         static const bool sDisableCrossPassLrzGmem = []() {
                             const char *e = getenv("NATIVE_METAL_DISABLE_CROSS_PASS_LRZ");
@@ -3690,7 +3724,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // Record fused pass command spans [begin_ci, end_ci] (initial span is P1).
                         uint32_t cur_end_ci = end_ci;
                         bool cur_unsplittable = unsplittable;
-                        if (oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
+                        if (!use_vsc_fb_desc_va && oq_vis_va == 0ULL && cur_pass_oq.slots.empty() &&
                             gmem_budget.combined_words + 64ULL <= eff_dw_limit &&
                             unique_bos.size() <= limits.max_bo_refs_per_ib &&
                             total_pass_relocs <= limits.max_relocs_per_ib &&
@@ -4109,6 +4143,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
                             if (!pre_vsc_fb_guard_disabled() &&
+                                !(nm::kPm4Gen8 && a840_vsc_enabled(limits.chip_id)) &&
                                 gmem_active_tiles > 4u &&
                                 (pass_draw_count >= 4u ||
                                  fb_fetch_barrier_count >= 2u ||
@@ -4153,9 +4188,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {
                             const uint64_t tiles = static_cast<uint64_t>(gmem_active_tiles);
                             if (body_fb_load_offsets.empty()) {
-                                // One load at tile begin (FB-fetch barrier without FB-fetch pipelines):
-                                // flush + load ~24 dw/tile.
-                                b.ib1_words += tiles * 24ULL;
+                                // One load at tile begin (FB-fetch barrier without FB-fetch pipelines,
+                                // or Gen8 inline VA reload inside IB2): flush + load ~24 dw/tile,
+                                // plus optional one-time CP_MEM_WRITE descriptor upload into VSC tail.
+                                b.ib1_words += tiles * 24ULL + (use_vsc_fb_desc_va ? (fb_desc_dw + 24ULL) : 0ULL);
                                 b.ib2_words = ((b.ib2_words + 15ULL) & ~15ULL) + fb_desc_dw;
                             } else {
                                 // Split body: per tile 8 dw flush, each piece as a 4 dw IB2 call or
@@ -4211,7 +4247,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         const bool vsc_tile_draw_fit =
                             !pass_has_indirect_draw &&
-                            pass_draw_count <= (nm::kPm4Gen8 ? 8192u : 2048u) &&
+                            pass_draw_count <= (nm::kPm4Gen8 ? 32768u : 2048u) &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= (nm::kPm4Gen8 ? 4u : 16u)));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
@@ -4436,10 +4472,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 binning_body_batch = {};
                             }
                         }
-                        const uint64_t vsc_bin_ib2_dw = use_hw_vsc
+                        uint64_t vsc_bin_ib2_dw = use_hw_vsc
                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
                             : 0ULL;
-                        const uint64_t vsc_overhead_dw = use_hw_vsc
+                        uint64_t vsc_overhead_dw = use_hw_vsc
                             ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
                             : 0ULL;
                         const uint64_t hoisted_fence_dw =
@@ -4450,6 +4486,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             : (static_cast<uint64_t>(cur_pass_oq.extra_host_dwords()) +
                                6ULL * static_cast<uint64_t>(gmem_active_tiles));
                         const uint64_t gmem_lrz_dw = gmem_lrz_eligible ? 48ULL : 0ULL;
+                        const uint64_t a8xx_amble_dw =
+                            nm::kPm4Gen8 ? (kA8xxBinPreambleIb1Dwords + kA8xxBinPreambleIb2Dwords) : 0ULL;
+                        if (use_hw_vsc &&
+                            (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw +
+                             vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw + a8xx_amble_dw) > limits.max_dwords_per_ib &&
+                            (gmem_budget.combined_words + 72ULL + hoisted_fence_dw +
+                             oq_gmem_dw + gmem_lrz_dw + a8xx_amble_dw) <= limits.max_dwords_per_ib) {
+                            use_hw_vsc = false;
+                            binning_body_batch = {};
+                            vsc_bin_ib2_dw = 0ULL;
+                            vsc_overhead_dw = 0ULL;
+                        }
 
                         // Pass A P1 (Mesa tu_cmd_buffer.cc:3733-3744): multi-tile GMEM replays the
                         // draw body once per tile, which would duplicate VS/FS UAV writes/atomics or
@@ -4685,6 +4733,34 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     static_cast<uint32_t>(gmem_fb_desc_words.size()),
                                     &fb_desc_word_offset);
                                 if (st != NM_EMIT_OK) return st;
+                                if (use_vsc_fb_desc_va && fb_desc_vsc_va != 0ULL) {
+                                    // Populate the persistent VSC tail slot once per pass so IB2
+                                    // inline SB6_FS_TEX reloads read the exact GMEM descriptors.
+                                    const uint32_t total_dw = static_cast<uint32_t>(gmem_fb_desc_words.size());
+                                    uint32_t cursor_dw = 0u;
+                                    while (cursor_dw < total_dw) {
+                                        const uint32_t chunk = std::min<uint32_t>(64u, total_dw - cursor_dw);
+                                        uint32_t pkt[2u + 64u];
+                                        const uint64_t dst_va = fb_desc_vsc_va + static_cast<uint64_t>(cursor_dw) * 4ULL;
+                                        pkt[0] = static_cast<uint32_t>(dst_va & 0xFFFFFFFFu);
+                                        pkt[1] = static_cast<uint32_t>((dst_va >> 32u) & 0xFFFFFFFFu);
+                                        std::memcpy(pkt + 2u, gmem_fb_desc_words.data() + cursor_dw,
+                                                    static_cast<size_t>(chunk) * sizeof(uint32_t));
+                                        st = writer.emit_pkt7(CP_MEM_WRITE, pkt, 2u + chunk);
+                                        if (st != NM_EMIT_OK) return st;
+                                        cursor_dw += chunk;
+                                    }
+                                    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                                    if (st != NM_EMIT_OK) return st;
+                                    const uint32_t inv_ev = static_cast<uint32_t>(CP_EVENT_WRITE7_0(
+                                        .event = CACHE_INVALIDATE7,
+                                        .write_src = EV_WRITE_USER_32B,
+                                        .write_dst = EV_DST_RAM).value);
+                                    st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_ev, 1u);
+                                    if (st != NM_EMIT_OK) return st;
+                                    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                                    if (st != NM_EMIT_OK) return st;
+                                }
                             }
 
                             // Hardware VSC Binning Pass (run_hw_vsc computed above).
