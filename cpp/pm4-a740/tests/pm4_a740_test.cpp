@@ -12671,6 +12671,97 @@ static void test_r5_chrome_msaa4x_clear_sysmem_fallback_prepass() {
     assert(nm_pm4_a740_emit_batch(bad_batch.data(), bad_batch.size(), as_gen, nullptr, &bad_res) ==
            NM_EMIT_ERR_UNSUPPORTED_FEATURE);
 
+    // Single-tile standalone buffer-only barrier (res_hints == 4, args = (VS|FS, VS|FS, 4)) inside
+    // a zero-DDR memoryless MRT+DS pass (e.g. RenderBox 352x352 desktop widget) MUST stay in GMEM.
+    {
+        NmRenderPassBeginPayload rp_w{};
+        rp_w.color_count = 3;
+        rp_w.has_depth_stencil = 1;
+        rp_w.sample_count = 1;
+        rp_w.render_mode = NM_RENDER_MODE_GMEM;
+        rp_w.render_width = 352;
+        rp_w.render_height = 352;
+        rp_w.colors[0].va = NM_ADRENO740_VA_START + 0x6100000ULL;
+        rp_w.colors[0].size_bytes = 1536u * 352u;
+        rp_w.colors[0].array_pitch_bytes = 1536u * 352u;
+        rp_w.colors[0].width = 352;
+        rp_w.colors[0].height = 352;
+        rp_w.colors[0].stride_bytes = 1536;
+        rp_w.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp_w.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp_w.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp_w.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp_w.colors[0].sample_count = 1;
+        // color[1], color[2], depth[0]: zero-DDR memoryless (va == 0, store == DONT_CARE)
+        rp_w.colors[1].width = 352;
+        rp_w.colors[1].height = 352;
+        rp_w.colors[1].stride_bytes = 3072;
+        rp_w.colors[1].pixel_format = NM_FMT_RG32_FLOAT;
+        rp_w.colors[1].layout = NM_LAYOUT_TILED_6_3;
+        rp_w.colors[1].load_action = NM_LOAD_ACTION_CLEAR;
+        rp_w.colors[1].store_action = NM_STORE_ACTION_DONT_CARE;
+        rp_w.colors[1].sample_count = 1;
+        rp_w.colors[2].width = 352;
+        rp_w.colors[2].height = 352;
+        rp_w.colors[2].stride_bytes = 1536;
+        rp_w.colors[2].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp_w.colors[2].layout = NM_LAYOUT_TILED_6_3;
+        rp_w.colors[2].load_action = NM_LOAD_ACTION_CLEAR;
+        rp_w.colors[2].store_action = NM_STORE_ACTION_DONT_CARE;
+        rp_w.colors[2].sample_count = 1;
+        rp_w.depth_stencil.width = 352;
+        rp_w.depth_stencil.height = 352;
+        rp_w.depth_stencil.stride_bytes = 1536;
+        rp_w.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        rp_w.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp_w.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp_w.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+        rp_w.depth_stencil.sample_count = 1;
+
+        std::vector<uint8_t> pl_w(sizeof(rp_w));
+        std::memcpy(pl_w.data(), &rp_w, sizeof(rp_w));
+        NmCommandRecord buf_bar = c_bar;
+        buf_bar.inline_args[0] = 6ULL; // VS|FS
+        buf_bar.inline_args[1] = 6ULL; // VS|FS
+        buf_bar.inline_args[2] = 4ULL; // standalone buffer-only
+
+        // Positive: single-tile (128x128 fits 1 tile even on 1 MiB A740 GMEM) -> NM_EMIT_OK.
+        NmRenderPassBeginPayload rp_1t = rp_w;
+        rp_1t.render_width = 128;
+        rp_1t.render_height = 128;
+        for (uint32_t i = 0; i < 3; ++i) { rp_1t.colors[i].width = 128; rp_1t.colors[i].height = 128; }
+        rp_1t.depth_stencil.width = 128;
+        rp_1t.depth_stencil.height = 128;
+        std::memcpy(pl_w.data(), &rp_1t, sizeof(rp_1t));
+        auto ok_1t = build_batch(as_gen, {c_begin, buf_bar, c_end}, {}, {}, {}, pl_w);
+        NmPm4SegmentedResult ok_res{};
+        assert(nm_pm4_a740_emit_batch(ok_1t.data(), ok_1t.size(), as_gen, nullptr, &ok_res) == NM_EMIT_OK);
+        nm_pm4_a740_result_free(&ok_res);
+
+        // Negative 1: non-buffer hint (res_hints == 1) on same 1-tile memoryless pass -> fail closed (-12).
+        NmCommandRecord tex_bar = buf_bar;
+        tex_bar.inline_args[2] = 1ULL;
+        auto bad_tex = build_batch(as_gen, {c_begin, tex_bar, c_end}, {}, {}, {}, pl_w);
+        NmPm4SegmentedResult bad_tex_res{};
+        assert(nm_pm4_a740_emit_batch(bad_tex.data(), bad_tex.size(), as_gen, nullptr, &bad_tex_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+        // Negative 2: multi-tile (2048x2048) with buffer-only barrier + zero-DDR memoryless -> fail closed (-12).
+        NmRenderPassBeginPayload rp_mt = rp_w;
+        rp_mt.render_width = 2048;
+        rp_mt.render_height = 2048;
+        rp_mt.colors[0].size_bytes = 8192u * 2048u;
+        rp_mt.colors[0].stride_bytes = 8192;
+        for (uint32_t i = 0; i < 3; ++i) { rp_mt.colors[i].width = 2048; rp_mt.colors[i].height = 2048; }
+        rp_mt.depth_stencil.width = 2048;
+        rp_mt.depth_stencil.height = 2048;
+        std::memcpy(pl_w.data(), &rp_mt, sizeof(rp_mt));
+        auto bad_mt = build_batch(as_gen, {c_begin, buf_bar, c_end}, {}, {}, {}, pl_w);
+        NmPm4SegmentedResult bad_mt_res{};
+        assert(nm_pm4_a740_emit_batch(bad_mt.data(), bad_mt.size(), as_gen, nullptr, &bad_mt_res) ==
+               NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    }
+
     // 2. 2x MSAA color CLEAR + both resolve store actions (MULTISAMPLE_RESOLVE & STORE_AND_MULTISAMPLE_RESOLVE).
     const uint64_t resolve_va = NM_ADRENO740_VA_START + 0x6200000ULL;
     NmRenderPassAttachmentDesc res_att{};
