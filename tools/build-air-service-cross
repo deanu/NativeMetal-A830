@@ -23,7 +23,8 @@ fi
 mkdir "$1"
 out=$(realpath -e "$1")
 export CARGO_TARGET_DIR=$out/cargo-target
-tag=$(printf '%s %s\n' "$(git rev-parse HEAD^{tree})" "$MESA_TREE" | sha256sum | cut -c1-12)
+air_tree=$(git rev-parse HEAD:cpp/air-to-nir HEAD:cpp/compiler-shim HEAD:schema/include HEAD:patches HEAD:tools/a830-build-config | sha256sum | cut -c1-40)
+tag=$(printf '%s %s\n' "$air_tree" "$MESA_TREE" | sha256sum | cut -c1-12)
 printf 'commit=%s\nmesa=%s\ntag=%s\nmode=%s\n' "$(git rev-parse HEAD)" "$MESA_TREE" "$tag" "$6" >"$out/build.txt"
 MACOSX_DEPLOYMENT_TARGET=27.0 cargo +nightly build --locked --release -Z build-std \
     --target arm64e-apple-darwin -p native-metal-v2-ffi --features gpu-abi-v16
