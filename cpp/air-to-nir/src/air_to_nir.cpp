@@ -4238,6 +4238,80 @@ private:
         return nir_atomic_op_iadd;
     }
 
+    bool lower_fp32_atomic_rmw_cas(const PointerRef &ptr,
+                                   nir_atomic_op aop,
+                                   nir_def *val,
+                                   bool force_local,
+                                   nir_def *&out_def) {
+        if (!val || val->bit_size != 32u || val->num_components != 1u) {
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        "only 32-bit scalar float atomic RMW is supported via CAS lowering");
+        }
+        nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+        nir_def *init_u32 = nullptr;
+        if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
+            nir_def *sh_off = threadgroup_offset(ptr, off);
+            struct _nir_load_shared_indices idx{};
+            idx.base = 0;
+            idx.align_mul = 4;
+            idx.align_offset = 0;
+            init_u32 = _nir_build_load_shared(&b_, 1, 32, sh_off, idx);
+        } else if (ptr.kind == PtrKind::GlobalAddr) {
+            nir_def *addr = effective_global_va(ptr);
+            struct _nir_load_global_indices gidx{};
+            gidx.access = static_cast<enum gl_access_qualifier>(0);
+            gidx.align_mul = 4;
+            gidx.align_offset = 0;
+            init_u32 = _nir_build_load_global(&b_, 1, 32, addr, gidx);
+        } else if (ptr.kind == PtrKind::DeviceBuffer) {
+            nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                          : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+            struct _nir_load_ssbo_indices idx{};
+            idx.access = static_cast<enum gl_access_qualifier>(0);
+            idx.align_mul = 4;
+            idx.align_offset = 0;
+            init_u32 = _nir_build_load_ssbo(&b_, 1, 32, buf, off, idx);
+        } else {
+            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "float atomic RMW on non-device/non-threadgroup pointer");
+        }
+
+        nir_variable *exp_var = create_temp_var(glsl_uint_type(), "fp_atom_exp");
+        nir_store_var(&b_, exp_var, init_u32, 1);
+
+        ++dynamic_cf_depth_;
+        nir_loop *loop = nir_push_loop(&b_);
+        nir_def *exp_u32 = nir_load_var(&b_, exp_var);
+        nir_def *new_u32 = nullptr;
+        if (aop == nir_atomic_op_fadd) {
+            new_u32 = nir_fadd(&b_, exp_u32, val);
+        } else if (aop == nir_atomic_op_fmin) {
+            new_u32 = nir_fmin(&b_, exp_u32, val);
+        } else if (aop == nir_atomic_op_fmax) {
+            new_u32 = nir_fmax(&b_, exp_u32, val);
+        } else {
+            nir_pop_loop(&b_, loop);
+            --dynamic_cf_depth_;
+            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported float atomic RMW op");
+        }
+        nir_def *prev_u32 = nullptr;
+        if (!lower_atomic_cmpxchg(ptr, exp_u32, new_u32, force_local, prev_u32)) {
+            nir_pop_loop(&b_, loop);
+            --dynamic_cf_depth_;
+            return false;
+        }
+        nir_store_var(&b_, exp_var, prev_u32, 1);
+        // Bitwise equality (nir_ieq) guarantees termination even when memory holds NaN or -0.0f.
+        nir_def *ok = nir_ieq(&b_, prev_u32, exp_u32);
+        nir_if *brk_if = nir_push_if(&b_, ok);
+        nir_jump(&b_, nir_jump_break);
+        nir_pop_if(&b_, brk_if);
+        nir_pop_loop(&b_, loop);
+        --dynamic_cf_depth_;
+
+        out_def = nir_load_var(&b_, exp_var);
+        return true;
+    }
+
     bool lower_atomic_rmw(const PointerRef &ptr,
                           nir_atomic_op aop,
                           nir_def *val,
@@ -4277,6 +4351,9 @@ private:
             out_def = nir_load_var(&b_, tmp);
             return true;
         }
+        if (aop == nir_atomic_op_fadd || aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax) {
+            return lower_fp32_atomic_rmw_cas(ptr, aop, val, force_local, out_def);
+        }
         if (force_local || ptr.kind == PtrKind::ThreadgroupBuffer) {
             // B1-P0.2: Mesa ir3 emit_intrinsic_atomic_shared() ignores nir_intrinsic_base(intr)
             // and only reads src[0] -> fold shared_base + off into src[0] and set idx.base = 0!
@@ -4296,6 +4373,11 @@ private:
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
+        }
+        for (auto &b : meta_.bindings) {
+            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= NM_AIR_ACCESS_WRITE;
+            }
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
