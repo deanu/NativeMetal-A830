@@ -11535,11 +11535,12 @@ struct NMV2SingleSampleResolveCopy {
             }
             return false;
         }
-        bool lookupMasked(const void *data, size_t length, const uint64_t mask[4],
-                          __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
-            const auto key = nm_slice_prefix(data, length, mask);
+        bool lookupMaskedWithKey(const void *data, size_t length, const uint64_t mask[4],
+                                 uint64_t key,
+                                 __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
             const uint8_t *src = (const uint8_t *)data;
-            for (const auto &e : entries) {
+            for (unsigned i = 0u; i < 4u; ++i) {
+                const auto &e = entries[(next + 3u - i) & 3u];
                 if (e.prefix != key || !e.sparse || e.length != length || !e.bo ||
                     memcmp(e.slotMask, mask, sizeof(e.slotMask)) != 0) {
                     continue;
@@ -11566,13 +11567,21 @@ struct NMV2SingleSampleResolveCopy {
             }
             return false;
         }
+        bool lookupMasked(const void *data, size_t length, const uint64_t mask[4],
+                          __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
+            return lookupMaskedWithKey(data, length, mask, nm_slice_prefix(data, length, mask), bo, offset);
+        }
         void remember(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length) {
             entries[next] = {bo, offset, length, {}, false, nm_slice_prefix(data, length)};
             next = (next + 1u) & 3u;
         }
-        void rememberMasked(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
-            entries[next] = {bo, offset, length, {mask[0], mask[1], mask[2], mask[3]}, true, nm_slice_prefix(data, length, mask)};
+        void rememberMaskedWithKey(NMV2TransientBO *bo, uint64_t offset, size_t length,
+                                   const uint64_t mask[4], uint64_t key) {
+            entries[next] = {bo, offset, length, {mask[0], mask[1], mask[2], mask[3]}, true, key};
             next = (next + 1u) & 3u;
+        }
+        void rememberMasked(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
+            rememberMaskedWithKey(bo, offset, length, mask, nm_slice_prefix(data, length, mask));
         }
     } _fragmentDataCache, _tableCache[2];
     uint32_t _fsDirtyBufMask;
@@ -22717,7 +22726,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     uint64_t *outOffset) {
     if (outChunk) *outChunk = nil;
     if (outOffset) *outOffset = 0ULL;
-    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u || !cb->_device) return NO;
+    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u) return NO;
     // R15-2: A740 SP_*_BINDLESS_BASE / FDL6_TEX_CONST_DWORDS requires 64-byte alignment
     // (hardware-verified against Mesa Turnip `tu_cmd_buffer.cc` & `a6xx.xml.h`).
     const size_t descAlign = nm_v2_desc_page_align_enabled() ? 4096u : 64u;
@@ -22741,12 +22750,14 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             return YES;
         }
     }
+    id<MTLDevice> dev = cb->_device;
+    if (!dev) return NO;
     const size_t maxChunkBytes = (size_t)nm_v2_desc_arena_chunk_bytes();
     if (sliceBytes > maxChunkBytes) {
         NMV2TransientBO *standalone = nm_v2_alloc_transient_bo(
-            cb->_device, NM_RES_DESCRIPTOR_POOL, nullptr, 0, sliceBytes);
+            dev, NM_RES_DESCRIPTOR_POOL, nullptr, 0, sliceBytes);
         if (!standalone) return NO;
-        NMV2DeviceState *st = nm_v2_state(cb->_device);
+        NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(dev);
         if (st && st->_dev) {
             nm_v2_resource_mark_cpu_written(st->_dev, standalone->_res.token_id,
                                             standalone->_res.token_generation,
@@ -22762,7 +22773,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         if (outChunk) *outChunk = standalone;
         return YES;
     }
-    NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
+    NMV2DeviceState *st = cb->_deviceState ? cb->_deviceState : nm_v2_state(dev);
     if (!st || !st->_dev) return NO;
     const bool large = !nm_v2_desc_page_align_enabled() && sliceBytes > 4096 &&
                        sliceBytes <= NM_A740_BINDLESS_TABLE_BYTES;
@@ -22792,7 +22803,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         }
     }
     uint64_t off = 0ULL;
-    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:cb->_device
+    NMV2TransientBO *chunk = [st _allocSharedArenaSliceForDevice:dev
                                                           isDesc:YES
                                                       sliceBytes:reqBytes
                                                        outOffset:&off];
@@ -32284,8 +32295,11 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                     }
                     effMask[w] = m;
                 }
-                if (!_tableCache[bindlessSlot].lookupMasked(scratch, poolBytes, effMask, &descPool, &descPoolOff)) {
-                    uint8_t *dst = allocateTable(YES);
+                const uint64_t cacheKey = nm_slice_prefix(scratch, poolBytes, effMask);
+                if (!_tableCache[bindlessSlot].lookupMaskedWithKey(scratch, poolBytes, effMask, cacheKey, &descPool, &descPoolOff)) {
+                    // sparseCache guarantees every reflected & written slot in effMask was zeroed
+                    // or written in `scratch` and is copied below; skip redundant full-slice memset.
+                    uint8_t *dst = allocateTable(NO);
                     if (!dst) return NO;
                     for (uint32_t w = 0u; w < 4u; ++w) {
                         uint64_t bits = effMask[w];
@@ -32296,7 +32310,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                             memcpy(dst + off, scratch + off, NM_A740_BINDLESS_DESC_BYTES);
                         }
                     }
-                    _tableCache[bindlessSlot].rememberMasked(scratch, descPool, descPoolOff, poolBytes, effMask);
+                    _tableCache[bindlessSlot].rememberMaskedWithKey(descPool, descPoolOff, poolBytes, effMask, cacheKey);
                 }
             } else if (cacheable && !_tableCache[bindlessSlot].lookup(scratch, poolBytes, &descPool, &descPoolOff)) {
                 uint8_t *dst = allocateTable(NO);

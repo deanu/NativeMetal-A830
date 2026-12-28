@@ -216,9 +216,7 @@ bool IbWriter::last_pkt_was_wfi() const {
 
 void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
     if (count == 0u) return;
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + count);
-    std::memcpy(batch_.words.data() + base, words, static_cast<size_t>(count) * sizeof(uint32_t));
+    batch_.words.insert(batch_.words.end(), words, words + count);
 }
 
 NmEmitStatus IbWriter::open_segment(bool is_continuation) {
@@ -763,11 +761,8 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
     }
     const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + 1u + count);
-    uint32_t *dst = batch_.words.data() + base;
-    dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count));
-    std::memcpy(dst + 1, values, static_cast<size_t>(count) * sizeof(uint32_t));
+    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
+    batch_.words.insert(batch_.words.end(), values, values + count);
     return NM_EMIT_OK;
 }
 
@@ -781,11 +776,11 @@ NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
     }
     const NmEmitStatus st = claim_ib1_words(2u);
     if (st != NM_EMIT_OK) return st;
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + 2u);
-    uint32_t *dst = batch_.words.data() + base;
-    dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u);
-    dst[1] = static_cast<uint32_t>(reg.value & 0xFFFFFFFFu);
+    const uint32_t w[2] = {
+        pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u),
+        static_cast<uint32_t>(reg.value & 0xFFFFFFFFu),
+    };
+    batch_.words.insert(batch_.words.end(), w, w + 2);
     return NM_EMIT_OK;
 }
 
@@ -796,12 +791,12 @@ NmEmitStatus IbWriter::emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
     const uint64_t combined = value | reg_lo.value;
     const NmEmitStatus st = claim_ib1_words(3u);
     if (st != NM_EMIT_OK) return st;
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + 3u);
-    uint32_t *dst = batch_.words.data() + base;
-    dst[0] = pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u);
-    dst[1] = static_cast<uint32_t>(combined & 0xFFFFFFFFu);
-    dst[2] = static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu);
+    const uint32_t w[3] = {
+        pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u),
+        static_cast<uint32_t>(combined & 0xFFFFFFFFu),
+        static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu),
+    };
+    batch_.words.insert(batch_.words.end(), w, w + 3);
     return NM_EMIT_OK;
 }
 
@@ -903,12 +898,9 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
     }
     const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + 1u + count);
-    uint32_t *dst = batch_.words.data() + base;
-    dst[0] = pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count));
+    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
     if (count > 0u) {
-        std::memcpy(dst + 1, payload, static_cast<size_t>(count) * sizeof(uint32_t));
+        batch_.words.insert(batch_.words.end(), payload, payload + count);
     }
     last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);  // W12 G11
     return NM_EMIT_OK;
@@ -951,13 +943,21 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));
-    const size_t base = batch_.words.size();
-    batch_.words.resize(base + total_dwords);
-    uint32_t *dst = batch_.words.data() + base;
-    *dst++ = hdr;
-    for (size_t i = 0; i < count; ++i) {
-        *dst++ = reg_vals[i].first;
-        *dst++ = reg_vals[i].second;
+    if (count <= 32u) {
+        uint32_t tmp[1u + 64u];
+        tmp[0] = hdr;
+        for (size_t i = 0; i < count; ++i) {
+            tmp[1u + i * 2u] = reg_vals[i].first;
+            tmp[2u + i * 2u] = reg_vals[i].second;
+        }
+        batch_.words.insert(batch_.words.end(), tmp, tmp + total_dwords);
+    } else {
+        batch_.words.reserve(batch_.words.size() + total_dwords);
+        batch_.words.push_back(hdr);
+        for (size_t i = 0; i < count; ++i) {
+            batch_.words.push_back(reg_vals[i].first);
+            batch_.words.push_back(reg_vals[i].second);
+        }
     }
     seg.word_count += total_dwords;
     last_pkt_was_wfi_ = false;  // W12 G11: this path writes words without claim_ib1_words
