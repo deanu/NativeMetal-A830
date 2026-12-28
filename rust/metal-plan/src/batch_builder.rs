@@ -250,7 +250,7 @@ struct ArenaMark {
 
 /// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
 /// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
-const MAX_RETAINED_ARENA_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETAINED_ARENA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SPARE_COLOR_VECS: usize = 8;
 
 #[inline]
@@ -1215,6 +1215,29 @@ impl CommandPlan {
             && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
         {
             return Err(EmitStatus::InvalidArgument.into());
+        }
+        // Deduplicate against recent unique pipelines in this plan (e.g. PathFiller alternating
+        // 2 PSOs across thousands of draws): avoids duplicating ~700B PlannedRenderPipeline structs
+        // and redundant explicit_leases updates, while remaining 100% rollback-safe because
+        // `run_transactional` truncates both `arenas.render_pipelines` and `explicit_leases`.
+        let scan_start = self.arenas.render_pipelines.len().saturating_sub(8);
+        for idx in (scan_start..self.arenas.render_pipelines.len()).rev() {
+            let prev = &self.arenas.render_pipelines[idx];
+            if prev.sds_va == sds_va
+                && prev.sds_dwords == sds_dwords
+                && prev.fill_mode == fill_mode
+                && prev.sds_bo == sds_bo
+                && prev.pso == pso
+                && prev.mrt_ext == mrt_ext
+                && prev.linkage_ext == linkage_ext
+                && prev.ext2 == ext2
+                && prev.ext2_bos.of(&self.arenas.tokens) == ext2_bos
+            {
+                self.ops.push(PlannedOp::BindRenderPipeline {
+                    pipeline: idx as u32,
+                });
+                return Ok(());
+            }
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
@@ -2660,34 +2683,52 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
-        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
-        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+        // R16-2 / vsc_r6: 4-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+        let mut last_res: [((u64, u32), u32); 4] = [((0, 0), 0); 4];
         let mut ensure_res = |tok: NmResourceToken,
                               resources: &mut Vec<NmResourceDescriptor>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             let key = (tok.id, tok.generation);
             if key.0 != 0 {
-                if last_res0.0 == key {
-                    return Ok(last_res0.1);
+                if last_res[0].0 == key {
+                    return Ok(last_res[0].1);
                 }
-                if last_res1.0 == key {
-                    core::mem::swap(&mut last_res0, &mut last_res1);
-                    return Ok(last_res0.1);
+                if last_res[1].0 == key {
+                    last_res.swap(0, 1);
+                    return Ok(last_res[0].1);
+                }
+                if last_res[2].0 == key {
+                    let hit = last_res[2];
+                    last_res[2] = last_res[1];
+                    last_res[1] = last_res[0];
+                    last_res[0] = hit;
+                    return Ok(hit.1);
+                }
+                if last_res[3].0 == key {
+                    let hit = last_res[3];
+                    last_res[3] = last_res[2];
+                    last_res[2] = last_res[1];
+                    last_res[1] = last_res[0];
+                    last_res[0] = hit;
+                    return Ok(hit.1);
                 }
             }
             if let Some(&idx) = map.get(&key) {
-                last_res1 = last_res0;
-                last_res0 = (key, idx);
+                last_res[3] = last_res[2];
+                last_res[2] = last_res[1];
+                last_res[1] = last_res[0];
+                last_res[0] = (key, idx);
                 return Ok(idx);
             }
             let managed = registry.get_live(tok)?;
             let idx = resources.len() as u32;
             resources.push(managed.descriptor);
             map.insert(key, idx);
-            last_res1 = last_res0;
-            last_res0 = (key, idx);
+            last_res[3] = last_res[2];
+            last_res[2] = last_res[1];
+            last_res[1] = last_res[0];
+            last_res[0] = (key, idx);
             Ok(idx)
         };
 
@@ -3228,6 +3269,9 @@ impl CommandPlan {
         let resolve_descs = &mut scratch.resolve_descs;
         let resolve_atts = &mut scratch.resolve_atts;
         let pass_att_domains = &mut scratch.pass_att_domains;
+        let mut pipe_emit_cache: Vec<Option<(u32, u32, u64, u64, u32, u32, Option<(u32, u64, u64)>, u32, u32)>> =
+            vec![None; self.arenas.render_pipelines.len()];
+        ext2_relocs.clear();
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
         let mut compute_concurrent = false;
         let mut concurrent_synced_toks: Vec<u64> = Vec::new();
@@ -3359,15 +3403,32 @@ impl CommandPlan {
                             };
                             let visit_hoist_targets =
                                 |f: &mut dyn FnMut(NmResourceToken, u32, u32)| {
+                                    // Direct-mapped 32-entry dedup table avoids repeating
+                                    // `aliases_pass_attachment` + `HazardTracker` across thousands
+                                    // of draws that reuse the same arena/VBO/IBO/UBO tokens.
+                                    let mut seen: [(u64, u32, u32, u32); 32] = [(0, 0, 0, 0); 32];
+                                    let mut visit_one = |tok: NmResourceToken, stg: u32, acc: u32| {
+                                        if tok.id == 0 {
+                                            return;
+                                        }
+                                        let slot = ((tok.id ^ (tok.id >> 5) ^ u64::from(stg) ^ u64::from(acc))
+                                            & 31) as usize;
+                                        let key = (tok.id, tok.generation, stg, acc);
+                                        if seen[slot] == key {
+                                            return;
+                                        }
+                                        seen[slot] = key;
+                                        if !aliases_pass_attachment(tok) {
+                                            f(tok, stg, acc);
+                                        }
+                                    };
                                     if let Some(used) = self.pass_use_resources.get(&pass_id) {
                                         for &(utok, uacc) in used {
-                                            if !aliases_pass_attachment(utok) {
-                                                f(
-                                                    utok,
-                                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
-                                                    uacc,
-                                                );
-                                            }
+                                            visit_one(
+                                                utok,
+                                                stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                uacc,
+                                            );
                                         }
                                     }
                                     let mut last_hoist_ib: Option<NmResourceToken> = None;
@@ -3379,9 +3440,7 @@ impl CommandPlan {
                                             }
                                             PlannedOp::SetVertexBuffers { bindings, .. } => {
                                                 for b in bindings.of(&arenas.vb_bindings) {
-                                                    if !aliases_pass_attachment(b.buffer) {
-                                                        f(b.buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                    }
+                                                    visit_one(b.buffer, stage_mask::VERTEX, ACCESS_READ);
                                                 }
                                             }
                                             PlannedOp::SetGraphicsBindless {
@@ -3389,36 +3448,30 @@ impl CommandPlan {
                                                 referenced_resources,
                                                 ..
                                             } => {
-                                                if !aliases_pass_attachment(*pool) {
-                                                    f(
-                                                        *pool,
-                                                        stage_mask::VERTEX | stage_mask::FRAGMENT,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
+                                                visit_one(
+                                                    *pool,
+                                                    stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                                    ACCESS_READ,
+                                                );
                                                 for &(tok, acc) in
                                                     referenced_resources.of(&arenas.resource_refs)
                                                 {
-                                                    if !aliases_pass_attachment(tok) {
-                                                        f(
-                                                            tok,
-                                                            stage_mask::VERTEX
-                                                                | stage_mask::FRAGMENT,
-                                                            acc,
-                                                        );
-                                                    }
+                                                    visit_one(
+                                                        tok,
+                                                        stage_mask::VERTEX
+                                                            | stage_mask::FRAGMENT,
+                                                        acc,
+                                                    );
                                                 }
                                             }
                                             PlannedOp::SetShaderUbo { stage, buffer, .. } => {
-                                                if !aliases_pass_attachment(*buffer) {
-                                                    let ubo_stage = match *stage {
-                                                        0 => stage_mask::VERTEX,
-                                                        4 => stage_mask::FRAGMENT,
-                                                        5 => stage_mask::COMPUTE,
-                                                        _ => stage_mask::ALL_COMMANDS,
-                                                    };
-                                                    f(*buffer, ubo_stage, ACCESS_READ);
-                                                }
+                                                let ubo_stage = match *stage {
+                                                    0 => stage_mask::VERTEX,
+                                                    4 => stage_mask::FRAGMENT,
+                                                    5 => stage_mask::COMPUTE,
+                                                    _ => stage_mask::ALL_COMMANDS,
+                                                };
+                                                visit_one(*buffer, ubo_stage, ACCESS_READ);
                                             }
                                             PlannedOp::DrawIndexedPrimitives {
                                                 index_buffer,
@@ -3426,38 +3479,30 @@ impl CommandPlan {
                                             } => {
                                                 if last_hoist_ib != Some(*index_buffer) {
                                                     last_hoist_ib = Some(*index_buffer);
-                                                    if !aliases_pass_attachment(*index_buffer) {
-                                                        f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                    }
+                                                    visit_one(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
                                                 }
                                             }
                                             PlannedOp::DrawPrimitivesIndirect {
                                                 indirect_buffer,
                                                 ..
                                             } => {
-                                                if !aliases_pass_attachment(*indirect_buffer) {
-                                                    f(
-                                                        *indirect_buffer,
-                                                        stage_mask::VERTEX,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
+                                                visit_one(
+                                                    *indirect_buffer,
+                                                    stage_mask::VERTEX,
+                                                    ACCESS_READ,
+                                                );
                                             }
                                             PlannedOp::DrawIndexedPrimitivesIndirect {
                                                 index_buffer,
                                                 indirect_buffer,
                                                 ..
                                             } => {
-                                                if !aliases_pass_attachment(*index_buffer) {
-                                                    f(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
-                                                }
-                                                if !aliases_pass_attachment(*indirect_buffer) {
-                                                    f(
-                                                        *indirect_buffer,
-                                                        stage_mask::VERTEX,
-                                                        ACCESS_READ,
-                                                    );
-                                                }
+                                                visit_one(*index_buffer, stage_mask::VERTEX, ACCESS_READ);
+                                                visit_one(
+                                                    *indirect_buffer,
+                                                    stage_mask::VERTEX,
+                                                    ACCESS_READ,
+                                                );
                                             }
                                             _ => {}
                                         }
@@ -4453,115 +4498,124 @@ impl CommandPlan {
                         sds_dwords,
                         sds_bo,
                     } = arenas.render_pipelines[pipeline as usize];
-                    let ext2_bos = ext2_bos.of(&arenas.tokens);
-                    let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
-                    let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
-                    let vs_desc = resources[vs_idx as usize];
-                    let fs_desc = resources[fs_idx as usize];
-                    let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                    let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                    if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
-                        return Err(EmitStatus::BoundsOverflow.into());
-                    }
-                    let mut sds_reloc: Option<(u32, u64, u64)> = None;
-                    if sds_va != 0 {
-                        let sds_bytes = u64::from(sds_dwords) * 4;
-                        let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
-                            return Err(EmitStatus::InvalidArgument.into());
-                        };
-                        let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                        let sdesc = resources[sidx as usize];
-                        let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
-                            return Err(EmitStatus::BoundsOverflow.into());
-                        };
-                        if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
-                            return Err(EmitStatus::BoundsOverflow.into());
-                        }
-                        sds_reloc = Some((sidx, off, sds_va));
-                    }
-                    ext2_relocs.clear();
-                    for &tok in ext2_bos {
-                        if tok.id != 0 {
-                            let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                            let rva = resources[ridx as usize].gpu_addr.va;
-                            ext2_relocs.push((ridx, rva));
-                        }
-                    }
-                    let mut pl = pso.to_payload(vs_va, fs_va);
-                    pl.fill_mode = fill_mode;
-                    while payload.len() % 8 != 0 {
-                        payload.push(0);
-                    }
-                    let pay_off = payload.len() as u32;
-                    let raw = unsafe {
-                        core::slice::from_raw_parts(
-                            (&pl as *const native_metal_schema::NmRenderPipelinePayload).cast::<u8>(),
-                            core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>(),
-                        )
-                    };
-                    payload.extend_from_slice(raw);
-                    let mut pay_len = raw.len() as u32;
-                    if mrt_ext.is_some() || linkage_ext.is_some() || ext2.is_some() {
-                        let ext_pl = if let Some(ext) = mrt_ext {
-                            ext.to_payload()
+                    let (pay_off, pay_len, vs_va, fs_va, vs_idx, fs_idx, sds_reloc, ext2_start, ext2_len) =
+                        if let Some(cached) = pipe_emit_cache[pipeline as usize] {
+                            cached
                         } else {
-                            let mut mrts = [native_metal_schema::NmRenderPipelineMrtState::default(); 8];
-                            for m in &mut mrts {
-                                m.ps_output_regid = 0xFC;
+                            let ext2_bos = ext2_bos.of(&arenas.tokens);
+                            let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                            let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+                            let vs_desc = resources[vs_idx as usize];
+                            let fs_desc = resources[fs_idx as usize];
+                            let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                            let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                            if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
+                                return Err(EmitStatus::BoundsOverflow.into());
                             }
-                            let mrt_count = if pso.mrt0_format != 0 { 1 } else { 0 };
-                            mrts[0] = native_metal_schema::NmRenderPipelineMrtState {
-                                pixel_format: pso.mrt0_format,
-                                color_write_mask: (pso.color_write_mask & 0xF) as u8,
-                                blend_enable: u8::from(pso.blend_enable),
-                                src_rgb_factor: pso.src_rgb_factor as u8,
-                                dst_rgb_factor: pso.dst_rgb_factor as u8,
-                                rgb_blend_op: pso.rgb_blend_op as u8,
-                                src_alpha_factor: pso.src_alpha_factor as u8,
-                                dst_alpha_factor: pso.dst_alpha_factor as u8,
-                                alpha_blend_op: pso.alpha_blend_op as u8,
-                                ps_output_regid: (pso.ps_output_regid & 0xFF) as u8,
-                                ps_output_half: u8::from((pso.fs_flags & (1 << 2)) != 0),
-                                reserved: 0,
+                            let mut sds_reloc: Option<(u32, u64, u64)> = None;
+                            if sds_va != 0 {
+                                let sds_bytes = u64::from(sds_dwords) * 4;
+                                let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
+                                    return Err(EmitStatus::InvalidArgument.into());
+                                };
+                                let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                                let sdesc = resources[sidx as usize];
+                                let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
+                                    return Err(EmitStatus::BoundsOverflow.into());
+                                };
+                                if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
+                                    return Err(EmitStatus::BoundsOverflow.into());
+                                }
+                                sds_reloc = Some((sidx, off, sds_va));
+                            }
+                            let ext2_start = ext2_relocs.len() as u32;
+                            for &tok in ext2_bos {
+                                if tok.id != 0 {
+                                    let ridx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                                    let rva = resources[ridx as usize].gpu_addr.va;
+                                    ext2_relocs.push((ridx, rva));
+                                }
+                            }
+                            let ext2_len = (ext2_relocs.len() as u32) - ext2_start;
+                            let mut pl = pso.to_payload(vs_va, fs_va);
+                            pl.fill_mode = fill_mode;
+                            while payload.len() % 8 != 0 {
+                                payload.push(0);
+                            }
+                            let pay_off = payload.len() as u32;
+                            let raw = unsafe {
+                                core::slice::from_raw_parts(
+                                    (&pl as *const native_metal_schema::NmRenderPipelinePayload).cast::<u8>(),
+                                    core::mem::size_of::<native_metal_schema::NmRenderPipelinePayload>(),
+                                )
                             };
-                            NmRenderPipelineMrtExtPayload {
-                                mrt_count,
-                                fs_depth_regid: 0xFC,
-                                fs_smask_regid: 0xFC,
-                                flags: 0,
-                                mrts,
+                            payload.extend_from_slice(raw);
+                            let mut pay_len = raw.len() as u32;
+                            if mrt_ext.is_some() || linkage_ext.is_some() || ext2.is_some() {
+                                let ext_pl = if let Some(ext) = mrt_ext {
+                                    ext.to_payload()
+                                } else {
+                                    let mut mrts = [native_metal_schema::NmRenderPipelineMrtState::default(); 8];
+                                    for m in &mut mrts {
+                                        m.ps_output_regid = 0xFC;
+                                    }
+                                    let mrt_count = if pso.mrt0_format != 0 { 1 } else { 0 };
+                                    mrts[0] = native_metal_schema::NmRenderPipelineMrtState {
+                                        pixel_format: pso.mrt0_format,
+                                        color_write_mask: (pso.color_write_mask & 0xF) as u8,
+                                        blend_enable: u8::from(pso.blend_enable),
+                                        src_rgb_factor: pso.src_rgb_factor as u8,
+                                        dst_rgb_factor: pso.dst_rgb_factor as u8,
+                                        rgb_blend_op: pso.rgb_blend_op as u8,
+                                        src_alpha_factor: pso.src_alpha_factor as u8,
+                                        dst_alpha_factor: pso.dst_alpha_factor as u8,
+                                        alpha_blend_op: pso.alpha_blend_op as u8,
+                                        ps_output_regid: (pso.ps_output_regid & 0xFF) as u8,
+                                        ps_output_half: u8::from((pso.fs_flags & (1 << 2)) != 0),
+                                        reserved: 0,
+                                    };
+                                    NmRenderPipelineMrtExtPayload {
+                                        mrt_count,
+                                        fs_depth_regid: 0xFC,
+                                        fs_smask_regid: 0xFC,
+                                        flags: 0,
+                                        mrts,
+                                    }
+                                };
+                                let ext_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineMrtExtPayload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(ext_raw);
+                                pay_len += ext_raw.len() as u32;
                             }
+                            if linkage_ext.is_some() || ext2.is_some() {
+                                let link_pl = linkage_ext.unwrap_or_default();
+                                let link_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(link_raw);
+                                pay_len += link_raw.len() as u32;
+                            }
+                            if let Some(ext2_pl) = ext2 {
+                                let ext2_raw = unsafe {
+                                    core::slice::from_raw_parts(
+                                        (&ext2_pl as *const NmRenderPipelineExt2Payload).cast::<u8>(),
+                                        core::mem::size_of::<NmRenderPipelineExt2Payload>(),
+                                    )
+                                };
+                                payload.extend_from_slice(ext2_raw);
+                                pay_len += ext2_raw.len() as u32;
+                            }
+                            let entry = (pay_off, pay_len, vs_va, fs_va, vs_idx, fs_idx, sds_reloc, ext2_start, ext2_len);
+                            pipe_emit_cache[pipeline as usize] = Some(entry);
+                            entry
                         };
-                        let ext_raw = unsafe {
-                            core::slice::from_raw_parts(
-                                (&ext_pl as *const NmRenderPipelineMrtExtPayload).cast::<u8>(),
-                                core::mem::size_of::<NmRenderPipelineMrtExtPayload>(),
-                            )
-                        };
-                        payload.extend_from_slice(ext_raw);
-                        pay_len += ext_raw.len() as u32;
-                    }
-                    if linkage_ext.is_some() || ext2.is_some() {
-                        let link_pl = linkage_ext.unwrap_or_default();
-                        let link_raw = unsafe {
-                            core::slice::from_raw_parts(
-                                (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
-                                core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
-                            )
-                        };
-                        payload.extend_from_slice(link_raw);
-                        pay_len += link_raw.len() as u32;
-                    }
-                    if let Some(ext2_pl) = ext2 {
-                        let ext2_raw = unsafe {
-                            core::slice::from_raw_parts(
-                                (&ext2_pl as *const NmRenderPipelineExt2Payload).cast::<u8>(),
-                                core::mem::size_of::<NmRenderPipelineExt2Payload>(),
-                            )
-                        };
-                        payload.extend_from_slice(ext2_raw);
-                        pay_len += ext2_raw.len() as u32;
-                    }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BindRenderPipeline as u16,
@@ -4599,7 +4653,9 @@ impl CommandPlan {
                             reserved: 0,
                         });
                     }
-                    for &(ridx, rva) in ext2_relocs.iter() {
+                    let e_start = ext2_start as usize;
+                    let e_end = e_start + (ext2_len as usize);
+                    for &(ridx, rva) in &ext2_relocs[e_start..e_end] {
                         relocs.push(NmRelocEntry {
                             command_index: cmd_idx,
                             resource_index: ridx,
@@ -7042,16 +7098,77 @@ impl PreparedVecs {
     }
 
     pub fn fits_pool_budget(&self) -> bool {
-        self.resources.capacity() <= 8192
-            && self.pending_cache_prep.capacity() <= 8192
-            && self.commands.capacity() <= 65536
-            && self.relocs.capacity() <= 65536
-            && self.fences.capacity() <= 512
-            && self.payload.capacity() <= 8 * 1024 * 1024
+        self.resources.capacity() <= 16384
+            && self.pending_cache_prep.capacity() <= 16384
+            && self.commands.capacity() <= 262144
+            && self.relocs.capacity() <= 262144
+            && self.fences.capacity() <= 1024
+            && self.payload.capacity() <= 16 * 1024 * 1024
     }
 }
 
 impl PreparedInProcessBatch {
+    #[inline]
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
+    }
+
+    #[inline]
+    pub fn batch_flags(&self) -> u32 {
+        self.batch_flags
+    }
+
+    #[inline]
+    pub fn commands(&self) -> &[NmCommandRecord] {
+        &self.commands
+    }
+
+    #[inline]
+    pub fn resources(&self) -> &[NmResourceDescriptor] {
+        &self.resources
+    }
+
+    #[inline]
+    pub fn relocs(&self) -> &[NmRelocEntry] {
+        &self.relocs
+    }
+
+    #[inline]
+    pub fn fences(&self) -> &[NmFenceDependency] {
+        &self.fences
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// Consume without wire-serializing: returns a `FrozenBatch` with empty `batch_bytes`
+    /// (for Phase 3 metadata/leases/telemetry) plus the reusable `PreparedVecs`.
+    pub fn into_frozen_metadata_and_vecs(self) -> (FrozenBatch, PreparedVecs) {
+        let command_count = self.commands.len();
+        let vecs = PreparedVecs {
+            resources: self.resources,
+            pending_cache_prep: self.pending_cache_prep,
+            commands: self.commands,
+            relocs: self.relocs,
+            fences: self.fences,
+            payload: self.payload,
+        };
+        (
+            FrozenBatch {
+                batch_id: self.batch_id,
+                address_space_generation: self.address_space_generation,
+                batch_bytes: Vec::new(),
+                leases: self.leases,
+                required_cache_actions: self.required_cache_actions,
+                command_count,
+                telemetry: self.telemetry,
+            },
+            vecs,
+        )
+    }
+
     pub fn serialize_inprocess(self) -> Result<FrozenBatch, PlanError> {
         let (frozen, _) = self.serialize_inprocess_into(Vec::new())?;
         Ok(frozen)

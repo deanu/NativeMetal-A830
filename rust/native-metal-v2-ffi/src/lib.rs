@@ -217,17 +217,39 @@ struct NmPm4SegmentedResult {
 }
 
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+#[repr(C)]
+struct NmPm4BatchSlices {
+    backend_kind: u32,
+    batch_flags: u32,
+    address_space_generation: u64,
+    batch_id: u64,
+    commands: *const native_metal_schema::NmCommandRecord,
+    command_count: u32,
+    _pad0: u32,
+    resources: *const NmResourceDescriptor,
+    resource_count: u32,
+    _pad1: u32,
+    relocs: *const native_metal_schema::NmRelocEntry,
+    reloc_count: u32,
+    _pad2: u32,
+    fences: *const native_metal_schema::NmFenceDependency,
+    fence_count: u32,
+    _pad3: u32,
+    payload: *const u8,
+    payload_bytes: u32,
+    _pad4: u32,
+}
+
+#[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
 unsafe extern "C" {
-    fn nm_pm4_a740_emit_batch_inprocess_borrowed(
-        batch_bytes: *const u8,
-        batch_len: usize,
+    fn nm_pm4_a740_emit_batch_slices_borrowed(
+        slices: *const NmPm4BatchSlices,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
-    fn nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
-        batch_bytes: *const u8,
-        batch_len: usize,
+    fn nm_pm4_a740_emit_batch_slices_borrowed_with_oq(
+        slices: *const NmPm4BatchSlices,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         oq_config: *const NmPm4OqConfig,
@@ -251,16 +273,14 @@ unsafe extern "C" {
         out_word_count: *mut u32,
     ) -> i32;
     // NM0: the A8XX instantiation of the same emitter (cpp/pm4-a8xx, linked into libpm4_a740.a).
-    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed(
-        batch_bytes: *const u8,
-        batch_len: usize,
+    fn nm_pm4_a8xx_emit_batch_slices_borrowed(
+        slices: *const NmPm4BatchSlices,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         out_result: *mut NmPm4SegmentedResult,
     ) -> i32;
-    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
-        batch_bytes: *const u8,
-        batch_len: usize,
+    fn nm_pm4_a8xx_emit_batch_slices_borrowed_with_oq(
+        slices: *const NmPm4BatchSlices,
         expected_as_generation: u64,
         config: *const NmPm4EmitConfig,
         oq_config: *const NmPm4OqConfig,
@@ -9163,10 +9183,11 @@ fn batch_commit_impl(
             build_nm_pm4_oq_config(oq_scratch),
         );
 
-        // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
-        // `pm4-a740` completely outside `d.inner.lock()` so concurrent worker threads
-        // (`resource_alloc`, `wait_fence`, `prepare_cpu_read`) are never stalled!
+        // Phase 2 (UNLOCKED): On live macOS, emit PM4 directly from `prepared`'s slices (zero-copy,
+        // skipping flat wire-buffer serialization memcpy completely!). Host-mock / tests still
+        // serialize into `wire_buf` for `last_frozen_batch_bytes` inspection.
         let planned = r3_us(trace);
+        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
         let (mut frozen, recycled_vecs) = match prepared.serialize_inprocess_into(wire_buf) {
             Ok(pair) => pair,
             Err(e) => {
@@ -9176,6 +9197,8 @@ fn batch_commit_impl(
                 return NM_V2_ERR_PLAN;
             }
         };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        d.checkin_wire_buf(wire_buf);
 
         let serialized = r3_us(trace);
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -9291,42 +9314,56 @@ fn batch_commit_impl(
                 _pad6: 0,
             };
             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
+            let slices = NmPm4BatchSlices {
+                backend_kind: prepared.backend_kind() as u32,
+                batch_flags: prepared.batch_flags(),
+                address_space_generation: prepared.address_space_generation,
+                batch_id: prepared.batch_id,
+                commands: prepared.commands().as_ptr(),
+                command_count: prepared.commands().len() as u32,
+                _pad0: 0,
+                resources: prepared.resources().as_ptr(),
+                resource_count: prepared.resources().len() as u32,
+                _pad1: 0,
+                relocs: prepared.relocs().as_ptr(),
+                reloc_count: prepared.relocs().len() as u32,
+                _pad2: 0,
+                fences: prepared.fences().as_ptr(),
+                fence_count: prepared.fences().len() as u32,
+                _pad3: 0,
+                payload: prepared.payload().as_ptr(),
+                payload_bytes: prepared.payload().len() as u32,
+                _pad4: 0,
+            };
             let rc = unsafe {
                 if route == Pm4Route::A8xx {
-                    // Gen8 occlusion queries: same scratch-slot contract, A8XX instance (ZPASS_DONE
-                    // sample counts; WFI + CP_BARRIER after each end and an RB_DONE_TS wait before
-                    // the results are read, see sysmem_3d.cpp emit_oq_end / emit_oq_epilogue).
                     if let Some(ref oq) = oq_cfg {
-                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
-                            frozen.batch_bytes.as_ptr(),
-                            frozen.batch_bytes.len(),
+                        nm_pm4_a8xx_emit_batch_slices_borrowed_with_oq(
+                            &slices,
                             as_gen,
                             &cfg,
                             oq,
                             &mut seg_res,
                         )
                     } else {
-                        nm_pm4_a8xx_emit_batch_inprocess_borrowed(
-                            frozen.batch_bytes.as_ptr(),
-                            frozen.batch_bytes.len(),
+                        nm_pm4_a8xx_emit_batch_slices_borrowed(
+                            &slices,
                             as_gen,
                             &cfg,
                             &mut seg_res,
                         )
                     }
                 } else if let Some(ref oq) = oq_cfg {
-                    nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
-                        frozen.batch_bytes.as_ptr(),
-                        frozen.batch_bytes.len(),
+                    nm_pm4_a740_emit_batch_slices_borrowed_with_oq(
+                        &slices,
                         as_gen,
                         &cfg,
                         oq,
                         &mut seg_res,
                     )
                 } else {
-                    nm_pm4_a740_emit_batch_inprocess_borrowed(
-                        frozen.batch_bytes.as_ptr(),
-                        frozen.batch_bytes.len(),
+                    nm_pm4_a740_emit_batch_slices_borrowed(
+                        &slices,
                         as_gen,
                         &cfg,
                         &mut seg_res,
@@ -9346,23 +9383,27 @@ fn batch_commit_impl(
                         core::ffi::CStr::from_ptr(p).to_str().unwrap_or("")
                     }
                 };
+                let (frozen_err, err_vecs) = prepared.into_frozen_metadata_and_vecs();
+                d.checkin_prepared_vecs(err_vecs);
                 if let Ok(mut g) = d.inner.lock() {
                     g.last_error = format!(
-                        "nm_pm4_{}_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}",
+                        "nm_pm4_{}_emit_batch_slices status={} [{}] payload={} cmds={} leases={} gmem={} sysmem={}",
                         if route == Pm4Route::A8xx { "a8xx" } else { "a740" },
                         rc,
                         pm4_detail,
-                        frozen.batch_bytes.len(),
-                        frozen.command_count,
-                        frozen.leases.len(),
-                        frozen.telemetry.gmem_pass_count,
-                        frozen.telemetry.sysmem_pass_count
+                        slices.payload_bytes,
+                        frozen_err.command_count,
+                        frozen_err.leases.len(),
+                        frozen_err.telemetry.gmem_pass_count,
+                        frozen_err.telemetry.sysmem_pass_count
                     );
                 }
                 return NM_V2_ERR_EMIT;
             }
             BorrowedPm4Guard(seg_res, route)
         };
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        let (mut frozen, recycled_vecs) = prepared.into_frozen_metadata_and_vecs();
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         let seg_res = &borrowed_pm4.0;
 

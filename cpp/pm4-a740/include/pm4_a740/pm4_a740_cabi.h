@@ -134,8 +134,39 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result);
+/* Zero-copy in-process batch slices view: avoids flat wire serialization copies when emitting
+ * synchronously from an in-process `metal-plan::PreparedInProcessBatch`. */
+typedef struct NmPm4BatchSlices {
+    uint32_t backend_kind;
+    uint32_t batch_flags;
+    uint64_t address_space_generation;
+    uint64_t batch_id;
+    const NmCommandRecord *commands;
+    uint32_t command_count;
+    uint32_t _pad0;
+    const NmResourceDescriptor *resources;
+    uint32_t resource_count;
+    uint32_t _pad1;
+    const NmRelocEntry *relocs;
+    uint32_t reloc_count;
+    uint32_t _pad2;
+    const NmFenceDependency *fences;
+    uint32_t fence_count;
+    uint32_t _pad3;
+    const uint8_t *payload;
+    uint32_t payload_bytes;
+    uint32_t _pad4;
+} NmPm4BatchSlices;
+
 NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    NmPm4SegmentedResult *out_result);
+NmEmitStatus nm_pm4_a740_emit_batch_slices_borrowed(
+    const NmPm4BatchSlices *slices, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, NmPm4SegmentedResult *out_result);
+NmEmitStatus nm_pm4_a740_emit_batch_slices_borrowed_with_oq(
+    const NmPm4BatchSlices *slices, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result);
 void nm_pm4_a740_release_borrowed(void);
