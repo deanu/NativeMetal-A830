@@ -29,6 +29,9 @@ thread_local uint32_t g_pm4_last_op = 0u;
 thread_local const char *g_pm4_last_tag = "none";
 thread_local NmRenderPassBeginPayload g_pm4_last_rp{};
 thread_local bool g_pm4_has_rp = false;
+thread_local uint64_t g_pm4_mid_bar_a0 = 0ULL;
+thread_local uint64_t g_pm4_mid_bar_a1 = 0ULL;
+thread_local uint64_t g_pm4_mid_bar_a2 = 0ULL;
 } // namespace
 
 namespace nm::pm4 {
@@ -939,47 +942,15 @@ void append_rd_section(std::vector<uint8_t> &out, uint32_t type, const void *dat
 
 } // namespace
 
-static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
-                                            uint64_t expected_as_generation, const IbLimits &limits,
-                                            int verify_checksum, SegmentedBatch &out) {
-    NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
-                                                     verify_checksum);
-    if (st != NM_EMIT_OK) {
-        return st;
-    }
-
-    NmCommandBatchHeader hdr{};
-    std::memcpy(&hdr, batch_bytes, sizeof(hdr));
-
-    // Zero-copy aligned span view into validated `batch_bytes` (falls back to vector copy only if unaligned).
-    auto make_aligned_view = []<typename T>(const uint8_t *base, uint32_t offset, uint32_t count,
-                                            uint32_t bytes, std::vector<T> &storage) -> const T * {
-        if (count == 0) return nullptr;
-        const uint8_t *ptr = base + offset;
-        if ((reinterpret_cast<uintptr_t>(ptr) % alignof(T)) == 0u) {
-            return reinterpret_cast<const T *>(ptr);
-        }
-        storage.resize(count);
-        std::memcpy(storage.data(), ptr, bytes);
-        return storage.data();
-    };
-    std::vector<NmCommandRecord> commands_storage;
-    std::vector<NmResourceDescriptor> resources_storage;
-    std::vector<NmRelocEntry> relocs_storage;
-    std::vector<NmFenceDependency> fences_storage;
-    const NmCommandRecord *commands =
-        make_aligned_view.template operator()<NmCommandRecord>(
-            batch_bytes, hdr.commands_offset, hdr.command_count, hdr.commands_bytes, commands_storage);
-    const NmResourceDescriptor *resources =
-        make_aligned_view.template operator()<NmResourceDescriptor>(
-            batch_bytes, hdr.resources_offset, hdr.resource_count, hdr.resources_bytes, resources_storage);
-    const NmRelocEntry *relocs =
-        make_aligned_view.template operator()<NmRelocEntry>(
-            batch_bytes, hdr.relocs_offset, hdr.reloc_count, hdr.relocs_bytes, relocs_storage);
-    const NmFenceDependency *fences =
-        make_aligned_view.template operator()<NmFenceDependency>(
-            batch_bytes, hdr.fences_offset, hdr.fence_count, hdr.fences_bytes, fences_storage);
-
+static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
+                                              const NmCommandRecord *commands,
+                                              const NmResourceDescriptor *resources,
+                                              const NmRelocEntry *relocs,
+                                              const NmFenceDependency *fences,
+                                              const uint8_t *payload_base,
+                                              const IbLimits &limits,
+                                              SegmentedBatch &out) {
+    NmEmitStatus st = NM_EMIT_OK;
     // Flat CSR index for relocs grouped by command_index (eliminates N per-command heap vectors).
     struct RelocSpan {
         const NmRelocEntry *ptr;
@@ -1042,7 +1013,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     IbWriter writer(limits, std::move(out));
     writer.reserve_words(std::min<size_t>(
-        std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 65536u));
+        std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 262144u));
     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {
         writer.add_fence(fences[fi]);
     }
@@ -1308,7 +1279,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             return 0u;
         }
         NmRenderPipelinePayload p{};
-        std::memcpy(&p, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(p));
+        std::memcpy(&p, payload_base + c.payload_offset, sizeof(p));
         return (p.fs_flags >> 8u) & 0xFFu;
     };
     auto scan_pass_fb_fetch_mask = [&](uint32_t b_ci, uint32_t e_ci) -> uint32_t {
@@ -1505,12 +1476,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_sds_dwords", sds_dw_raw, 0xFFFFu);
                 }
                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
-                const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                const uint8_t *cur_pipe_ptr = payload_base + c.payload_offset;
                 if (pstate.last_pipe_valid &&
                     c.payload_bytes == pstate.last_pipe_len &&
                     pstate.last_sds_va == sds_va &&
                     pstate.last_sds_dwords == sds_dwords &&
-                    std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
+                    std::memcmp(cur_pipe_ptr, payload_base + pstate.last_pipe_off,
                                 c.payload_bytes) == 0) {
                     if (!record_only) {
                         rs = attach_refs_for(idx);
@@ -1783,10 +1754,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     (c.payload_bytes % sizeof(NmViewportScissorPayload)) != 0u) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                const uint8_t *cur_vp_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                const uint8_t *cur_vp_ptr = payload_base + c.payload_offset;
                 if (pstate.last_vp_valid &&
                     c.payload_bytes == pstate.last_vp_len &&
-                    std::memcmp(cur_vp_ptr, batch_bytes + hdr.payload_offset + pstate.last_vp_off,
+                    std::memcmp(cur_vp_ptr, payload_base + pstate.last_vp_off,
                                 c.payload_bytes) == 0) {
                     return NM_EMIT_OK;
                 }
@@ -1812,10 +1783,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (!dst_writer.in_pass() || c.payload_bytes < sizeof(NmVertexInputPayload)) {
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
-                const uint8_t *cur_vi_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                const uint8_t *cur_vi_ptr = payload_base + c.payload_offset;
                 if (pstate.last_vi_valid &&
                     c.payload_bytes == pstate.last_vi_len &&
-                    std::memcmp(cur_vi_ptr, batch_bytes + hdr.payload_offset + pstate.last_vi_off,
+                    std::memcmp(cur_vi_ptr, payload_base + pstate.last_vi_off,
                                 c.payload_bytes) == 0) {
                     if (!record_only) {
                         rs = attach_refs_for(idx);
@@ -1845,7 +1816,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 NmDepthStencilPayload ds{};
-                std::memcpy(&ds, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(ds));
+                std::memcpy(&ds, payload_base + c.payload_offset, sizeof(ds));
                 // Metal semantics + A740 S8-only DEPTH6_32 safety: when the pass has no depth plane
                 // (e.g. standalone STENCIL8 or color-only pass), force depth test/write disabled so
                 // RB never reads or writes the dummy Z32 plane.
@@ -2044,7 +2015,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.gfx_bindless_dirty = false;
                 }
                 return emit_graphics_constants(dst_writer, stage, dst_off,
-                                               batch_bytes + hdr.payload_offset + c.payload_offset,
+                                               payload_base + c.payload_offset,
                                                c.payload_bytes);
             }
             case NM_CMD_SET_GRAPHICS_BINDLESS: {
@@ -2121,10 +2092,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 if (pstate.binning_only) return NM_EMIT_OK;
-                const uint8_t *cur_pf_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                const uint8_t *cur_pf_ptr = payload_base + c.payload_offset;
                 if (pstate.last_pf_valid &&
                     c.payload_bytes == pstate.last_pf_len &&
-                    std::memcmp(cur_pf_ptr, batch_bytes + hdr.payload_offset + pstate.last_pf_off,
+                    std::memcmp(cur_pf_ptr, payload_base + pstate.last_pf_off,
                                 c.payload_bytes) == 0) {
                     return NM_EMIT_OK;
                 }
@@ -2196,7 +2167,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (c.payload_bytes > 0u) {
                     if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
                     uint32_t pr_words[2]{};
-                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                    std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
                     pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
                     pr_custom_idx = pr_words[1];
@@ -2295,7 +2266,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (c.payload_bytes > 0u) {
                     if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
                     uint32_t pr_words[2]{};
-                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+                    std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
                     pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
                     pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
                     pr_custom_idx = pr_words[1];
@@ -2488,7 +2459,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                     NmRenderPassBeginPayload rp{};
-                    std::memcpy(&rp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(rp));
+                    std::memcpy(&rp, payload_base + cmd.payload_offset, sizeof(rp));
                     g_pm4_last_rp = rp;
                     g_pm4_has_rp = true;
                     g_pm4_last_tag = "begin_pass";
@@ -2508,7 +2479,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return NM_EMIT_ERR_INVALID_ARGUMENT;
                             }
                             std::memcpy(&resolve_colors[i],
-                                        batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
+                                        payload_base + cmd.payload_offset + resolve_cursor,
                                         sizeof(NmRenderPassAttachmentDesc));
                             resolve_cursor += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
                             resolve_mask |= (1u << i);
@@ -2522,7 +2493,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             return NM_EMIT_ERR_INVALID_ARGUMENT;
                         }
                         std::memcpy(&sep_stencil,
-                                    batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
+                                    payload_base + cmd.payload_offset + resolve_cursor,
                                     sizeof(NmRenderPassAttachmentDesc));
                         resolve_cursor += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
                         has_sep_stencil = true;
@@ -2876,7 +2847,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     blended = false;
                                     if (commands[j].payload_bytes >= sizeof(NmRenderPipelinePayload)) {
                                         NmRenderPipelinePayload p{};
-                                        std::memcpy(&p, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(p));
+                                        std::memcpy(&p, payload_base + commands[j].payload_offset, sizeof(p));
                                         blended = p.blend_enable != 0;
                                     }
                                 }
@@ -2886,7 +2857,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 #if NM_PM4_GEN8
                                     NmViewportScissorPayload vp{};
                                     if (commands[j].payload_bytes == sizeof(vp)) {
-                                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(vp));
+                                        std::memcpy(&vp, payload_base + commands[j].payload_offset, sizeof(vp));
                                     }
                                     partial_view |= vp.viewport_count != 1 || vp.scissor_x || vp.scissor_y ||
                                                     vp.scissor_w != rp.render_width || vp.scissor_h != rp.render_height ||
@@ -3371,21 +3342,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         SegmentedBatch &body_batch = tls_gmem_body_batch;
 
                         // Deduplicate BO refs & sum relocs across [ci .. end_ci] for exact budgeting.
+                        // Under `skip_reloc_tables` (macOS direct-VA submit), IB output emits zero
+                        // per-IB bo_refs/relocs, so skip the O(N_draws) PassTokenList scan.
                         PassTokenList unique_bos;
                         uint32_t total_pass_relocs = 0u;
-                        auto note_bo = [&](const NmResourceToken &tok) { unique_bos.add(tok); };
-                        for (uint32_t j = ci; j <= end_ci; ++j) {
-                            const auto &c = commands[j];
-                            for (uint32_t r = 0; r < c.resource_count; ++r) {
-                                note_bo(resources[c.resource_start + r].token);
+                        if (!limits.skip_reloc_tables) {
+                            auto note_bo = [&](const NmResourceToken &tok) { unique_bos.add(tok); };
+                            for (uint32_t j = ci; j <= end_ci; ++j) {
+                                const auto &c = commands[j];
+                                for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                    note_bo(resources[c.resource_start + r].token);
+                                }
+                                for (const auto &rel : relocs_by_cmd[j]) {
+                                    note_bo(resources[rel.resource_index].token);
+                                    total_pass_relocs += 1u;
+                                }
                             }
-                            for (const auto &rel : relocs_by_cmd[j]) {
-                                note_bo(resources[rel.resource_index].token);
-                                total_pass_relocs += 1u;
+                            if (!cur_pass_oq.slots.empty() && limits.oq_scratch_token.id != 0u) {
+                                note_bo(limits.oq_scratch_token);
                             }
-                        }
-                        if (!cur_pass_oq.slots.empty() && limits.oq_scratch_token.id != 0u) {
-                            note_bo(limits.oq_scratch_token);
                         }
 
                         // Exact dynamic-state categories mutated inside the GMEM pass body (across all
@@ -3423,7 +3398,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                     NmViewportScissorPayload vp{};
                                                     std::memcpy(
                                                         &vp,
-                                                        batch_bytes + hdr.payload_offset + c.payload_offset +
+                                                        payload_base + c.payload_offset +
                                                             vi * sizeof(NmViewportScissorPayload),
                                                         sizeof(vp));
                                                     if (vp.viewport_index == 0u) {
@@ -3654,7 +3629,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         return true;
                                     }
                                     NmViewportScissorPayload vp{};
-                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vp));
+                                    std::memcpy(&vp, payload_base + c.payload_offset, sizeof(vp));
                                     if (vp.viewport_index != 0u || vp.viewport_count > 1u) {
                                         return true;
                                     }
@@ -3745,7 +3720,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 } else if (c.opcode == NM_CMD_SET_VERTEX_BUFFERS &&
                                            c.payload_bytes >= sizeof(NmVertexInputPayload)) {
                                     NmVertexInputPayload vi{};
-                                    std::memcpy(&vi, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(vi));
+                                    std::memcpy(&vi, payload_base + c.payload_offset, sizeof(vi));
                                     const uint32_t bc = (vi.binding_count <= 16u) ? vi.binding_count : 16u;
                                     for (uint32_t b = 0; b < bc; ++b) {
                                         if (range_overlaps_any(vi.bindings[b].va, vi.bindings[b].size_bytes, ranges)) {
@@ -3890,7 +3865,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         ((next_cmd.flags & NM_CMD_FLAG_IN_UNSPLITTABLE_PASS) != 0);
                                     NmRenderPassBeginPayload rp2{};
                                     std::memcpy(&rp2,
-                                                batch_bytes + hdr.payload_offset + next_cmd.payload_offset,
+                                                payload_base + next_cmd.payload_offset,
                                                 sizeof(rp2));
                                     if (rp2.render_mode != NM_RENDER_MODE_GMEM || rp2.color_count > 8u) {
                                         break;
@@ -3907,7 +3882,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                 break;
                                             }
                                             std::memcpy(&resolve2[i],
-                                                        batch_bytes + hdr.payload_offset + next_cmd.payload_offset + rc2,
+                                                        payload_base + next_cmd.payload_offset + rc2,
                                                         sizeof(NmRenderPassAttachmentDesc));
                                             rc2 += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
                                             resolve_mask2 |= (1u << i);
@@ -4033,17 +4008,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
 
                                     // Compute combined BO refs, relocs, and total GMEM dwords BEFORE accepting!
-                                    auto cand_bos = unique_bos;
+                                    PassTokenList cand_bos;
                                     uint32_t cand_relocs = total_pass_relocs;
-                                    auto note_cand_bo = [&](const NmResourceToken &tok) { cand_bos.add(tok); };
-                                    for (uint32_t j = next_ci; j <= end2; ++j) {
-                                        const auto &c = commands[j];
-                                        for (uint32_t r = 0; r < c.resource_count; ++r) {
-                                            note_cand_bo(resources[c.resource_start + r].token);
-                                        }
-                                        for (const auto &rel : relocs_by_cmd[j]) {
-                                            note_cand_bo(resources[rel.resource_index].token);
-                                            cand_relocs += 1u;
+                                    if (!limits.skip_reloc_tables) {
+                                        cand_bos = unique_bos;
+                                        auto note_cand_bo = [&](const NmResourceToken &tok) { cand_bos.add(tok); };
+                                        for (uint32_t j = next_ci; j <= end2; ++j) {
+                                            const auto &c = commands[j];
+                                            for (uint32_t r = 0; r < c.resource_count; ++r) {
+                                                note_cand_bo(resources[c.resource_start + r].token);
+                                            }
+                                            for (const auto &rel : relocs_by_cmd[j]) {
+                                                note_cand_bo(resources[rel.resource_index].token);
+                                                cand_relocs += 1u;
+                                            }
                                         }
                                     }
                                     const size_t cand_body_len = body_batch.words.size() + cand_p2_batch.words.size();
@@ -4176,7 +4154,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         case NM_CMD_SET_VIEWPORT_SCISSOR: {
                                             if (c.payload_bytes != sizeof(NmViewportScissorPayload)) return out;
                                             NmViewportScissorPayload vp{};
-                                            std::memcpy(&vp, batch_bytes + hdr.payload_offset + c.payload_offset,
+                                            std::memcpy(&vp, payload_base + c.payload_offset,
                                                         sizeof(vp));
                                             if (vp.viewport_index != 0u || vp.viewport_count > 1u) return out;
                                             const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
@@ -4194,7 +4172,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                             if (c.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
                                                 NmRenderPipelineLinkageExtPayload link{};
                                                 std::memcpy(&link,
-                                                            batch_bytes + hdr.payload_offset + c.payload_offset + off_link,
+                                                            payload_base + c.payload_offset + off_link,
                                                             sizeof(link));
                                                 if (link.viewport_loc < 255u) return out;
                                             }
@@ -4276,6 +4254,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     has_fb_fetch_barrier = true;
                                     fb_fetch_barrier_count += 1u;
                                 } else {
+                                    if (!has_general_midpass_barrier) {
+                                        g_pm4_mid_bar_a0 = commands[j].inline_args[0];
+                                        g_pm4_mid_bar_a1 = commands[j].inline_args[1];
+                                        g_pm4_mid_bar_a2 = commands[j].inline_args[2];
+                                    }
                                     has_general_midpass_barrier = true;
                                 }
                             } else if (op == NM_CMD_DRAW_PRIMITIVES ||
@@ -4701,6 +4684,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
                             }
                             auto count_unseen_gmem_bos = [&]() -> uint32_t {
+                                if (limits.skip_reloc_tables) return 0u;
                                 uint32_t unseen = 0u;
                                 for (const auto &ub : unique_bos.items) {
                                     if (!writer.has_bo_ref(ub)) unseen += 1u;
@@ -5671,7 +5655,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return NM_EMIT_ERR_INVALID_ARGUMENT;
                     }
                     NmComputePipelineReflection refl{};
-                    std::memcpy(&refl, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(refl));
+                    std::memcpy(&refl, payload_base + cmd.payload_offset, sizeof(refl));
                     if (refl.instrlen > 0) cs.instrlen = refl.instrlen;
                     // Per pinned a6xx.xml, SP_CS_CNTL_1.SHARED_SIZE is 5 bits (0..31):
                     // 0 = 32 KiB, N > 0 = (N + 1) * 1 KiB. Match Mesa Turnip/Freedreno:
@@ -5799,14 +5783,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         uint32_t stack_pkt[64]{};
                         stack_pkt[0] = static_cast<uint32_t>(ls0.value);
                         std::memcpy(stack_pkt + 3,
-                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    payload_base + cmd.payload_offset,
                                     cmd.payload_bytes);
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
                     } else {
                         std::vector<uint32_t> load_pkt(pkt_words, 0);
                         load_pkt[0] = static_cast<uint32_t>(ls0.value);
                         std::memcpy(load_pkt.data() + 3,
-                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    payload_base + cmd.payload_offset,
                                     cmd.payload_bytes);
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(), pkt_words);
                     }
@@ -5998,14 +5982,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         uint32_t stack_pkt[64]{};
                         stack_pkt[0] = static_cast<uint32_t>(ls0.value);
                         std::memcpy(stack_pkt + 3,
-                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    payload_base + cmd.payload_offset,
                                     cmd.payload_bytes);
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, stack_pkt, pkt_words);
                     } else {
                         std::vector<uint32_t> load_pkt(pkt_words, 0);
                         load_pkt[0] = static_cast<uint32_t>(ls0.value);
                         std::memcpy(load_pkt.data() + 3,
-                                    batch_bytes + hdr.payload_offset + cmd.payload_offset,
+                                    payload_base + cmd.payload_offset,
                                     cmd.payload_bytes);
                         st = writer.emit_pkt7(CP_LOAD_STATE6_FRAG, load_pkt.data(), pkt_words);
                     }
@@ -6891,7 +6875,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 NmBufferTextureCopyPayload cp{};
-                std::memcpy(&cp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(cp));
+                std::memcpy(&cp, payload_base + cmd.payload_offset, sizeof(cp));
                 if (cp.buf_va == 0ULL || cp.tex_va == 0ULL ||
                     cp.tex_width == 0u || cp.tex_height == 0u ||
                     cp.copy_width == 0u || cp.copy_height == 0u ||
@@ -7540,7 +7524,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     return NM_EMIT_ERR_INVALID_ARGUMENT;
                 }
                 NmMipmapGenPayload mp{};
-                std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
+                std::memcpy(&mp, payload_base + cmd.payload_offset, sizeof(mp));
                 if (mp.layout != NM_LAYOUT_LINEAR) {
                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                 }
@@ -8109,6 +8093,91 @@ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
     return NM_EMIT_OK;
 }
 
+NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+                                     uint64_t expected_as_generation, const IbLimits &limits,
+                                     int verify_checksum, SegmentedBatch &out) {
+    NmEmitStatus st = nm_command_batch_validate_opts(batch_bytes, batch_len, expected_as_generation,
+                                                     verify_checksum);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+
+    NmCommandBatchHeader hdr{};
+    std::memcpy(&hdr, batch_bytes, sizeof(hdr));
+
+    auto make_aligned_view = []<typename T>(const uint8_t *base, uint32_t offset, uint32_t count,
+                                            uint32_t bytes, std::vector<T> &storage) -> const T * {
+        if (count == 0) return nullptr;
+        const uint8_t *ptr = base + offset;
+        if ((reinterpret_cast<uintptr_t>(ptr) % alignof(T)) == 0u) {
+            return reinterpret_cast<const T *>(ptr);
+        }
+        storage.resize(count);
+        std::memcpy(storage.data(), ptr, bytes);
+        return storage.data();
+    };
+    std::vector<NmCommandRecord> commands_storage;
+    std::vector<NmResourceDescriptor> resources_storage;
+    std::vector<NmRelocEntry> relocs_storage;
+    std::vector<NmFenceDependency> fences_storage;
+    const NmCommandRecord *commands =
+        make_aligned_view.template operator()<NmCommandRecord>(
+            batch_bytes, hdr.commands_offset, hdr.command_count, hdr.commands_bytes, commands_storage);
+    const NmResourceDescriptor *resources =
+        make_aligned_view.template operator()<NmResourceDescriptor>(
+            batch_bytes, hdr.resources_offset, hdr.resource_count, hdr.resources_bytes, resources_storage);
+    const NmRelocEntry *relocs =
+        make_aligned_view.template operator()<NmRelocEntry>(
+            batch_bytes, hdr.relocs_offset, hdr.reloc_count, hdr.relocs_bytes, relocs_storage);
+    const NmFenceDependency *fences =
+        make_aligned_view.template operator()<NmFenceDependency>(
+            batch_bytes, hdr.fences_offset, hdr.fence_count, hdr.fences_bytes, fences_storage);
+    const uint8_t *payload_base = (hdr.payload_bytes > 0u) ? (batch_bytes + hdr.payload_offset) : nullptr;
+    return emit_command_batch_parsed(hdr, commands, resources, relocs, fences, payload_base, limits, out);
+}
+
+static NmEmitStatus emit_command_batch_slices(const NmPm4BatchSlices &slices,
+                                              uint64_t expected_as_generation,
+                                              const IbLimits &limits,
+                                              SegmentedBatch &out) {
+    if (expected_as_generation != 0ULL &&
+        slices.address_space_generation != expected_as_generation) {
+        return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+    }
+    if ((slices.command_count > 0u && !slices.commands) ||
+        (slices.resource_count > 0u && !slices.resources) ||
+        (slices.reloc_count > 0u && !slices.relocs) ||
+        (slices.fence_count > 0u && !slices.fences) ||
+        (slices.payload_bytes > 0u && !slices.payload)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0u; i < slices.command_count; ++i) {
+        const auto &c = slices.commands[i];
+        if (static_cast<uint64_t>(c.resource_start) + c.resource_count > slices.resource_count ||
+            static_cast<uint64_t>(c.payload_offset) + c.payload_bytes > slices.payload_bytes) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+    }
+    for (uint32_t i = 0u; i < slices.reloc_count; ++i) {
+        const auto &r = slices.relocs[i];
+        if (r.command_index >= slices.command_count || r.resource_index >= slices.resource_count) {
+            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+    }
+    NmCommandBatchHeader hdr{};
+    hdr.backend_kind = slices.backend_kind;
+    hdr.flags = slices.batch_flags;
+    hdr.address_space_generation = slices.address_space_generation;
+    hdr.batch_id = slices.batch_id;
+    hdr.command_count = slices.command_count;
+    hdr.resource_count = slices.resource_count;
+    hdr.reloc_count = slices.reloc_count;
+    hdr.fence_count = slices.fence_count;
+    hdr.payload_bytes = slices.payload_bytes;
+    return emit_command_batch_parsed(hdr, slices.commands, slices.resources, slices.relocs,
+                                     slices.fences, slices.payload, limits, out);
+}
+
 NmEmitStatus emit_command_batch(const uint8_t *batch_bytes, size_t batch_len,
                                 uint64_t expected_as_generation, const IbLimits &limits,
                                 SegmentedBatch &out) {
@@ -8123,12 +8192,12 @@ thread_local nm::pm4::SegmentedBatch g_tls_emit_batch;
 thread_local bool g_tls_emit_borrowed = false;
 
 void trim_tls_emit_batch(nm::pm4::SegmentedBatch &batch) {
-    // Cap retained TLS scratch capacity (<= 2 MiB words / 1 MiB IB2) so occasional huge
-    // frames do not pin excess memory permanently on idle threads.
-    if (batch.words.capacity() > 524288u) {
+    // Cap retained TLS scratch capacity (<= 8 MiB words / 4 MiB IB2) so occasional huge
+    // frames stay warm without per-frame realloc/madvise thrashing.
+    if (batch.words.capacity() > 2097152u) {
         std::vector<uint32_t>().swap(batch.words);
     }
-    if (batch.ib2_words.capacity() > 262144u) {
+    if (batch.ib2_words.capacity() > 1048576u) {
         std::vector<uint32_t>().swap(batch.ib2_words);
     }
     if (batch.bo_refs.capacity() > 4096u) {
@@ -8140,6 +8209,7 @@ void trim_tls_emit_batch(nm::pm4::SegmentedBatch &batch) {
 }
 
 NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+                                  const NmPm4BatchSlices *slices,
                                   uint64_t expected_as_generation,
                                   const NmPm4EmitConfig *config,
                                   const NmPm4OqConfig *oq_config,
@@ -8158,6 +8228,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
     g_pm4_last_op = 0u;
     g_pm4_last_tag = "none";
     g_pm4_has_rp = false;
+    g_pm4_mid_bar_a0 = 0ULL;
+    g_pm4_mid_bar_a1 = 0ULL;
+    g_pm4_mid_bar_a2 = 0ULL;
 
 #if defined(__EXCEPTIONS) && __EXCEPTIONS
     try {
@@ -8202,14 +8275,19 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
         }
 
         nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;
-        NmEmitStatus st = nm::pm4::emit_command_batch_opts(
-            batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
+        NmEmitStatus st = slices
+            ? nm::pm4::emit_command_batch_slices(*slices, expected_as_generation, limits, batch)
+            : nm::pm4::emit_command_batch_opts(
+                  batch_bytes, batch_len, expected_as_generation, limits, verify_checksum, batch);
         if (st != NM_EMIT_OK) {
             if (g_pm4_has_rp) {
                 const auto &r = g_pm4_last_rp;
                 std::snprintf(g_pm4_err_detail, sizeof(g_pm4_err_detail),
-                    "ci=%u op=%u tag=%s rp=%ux%u s=%u mode=%u res=%u c=%u(fmt=%u,lay=%u,ld=%u,st=%u,str=%u) ds=%u(fmt=%u,lay=%u,ld=%u)",
+                    "ci=%u op=%u tag=%s bar=(%llu,%llu,%llu) rp=%ux%u s=%u mode=%u res=%u c=%u(fmt=%u,lay=%u,ld=%u,st=%u,str=%u) ds=%u(fmt=%u,lay=%u,ld=%u)",
                     g_pm4_last_ci, g_pm4_last_op, g_pm4_last_tag,
+                    static_cast<unsigned long long>(g_pm4_mid_bar_a0),
+                    static_cast<unsigned long long>(g_pm4_mid_bar_a1),
+                    static_cast<unsigned long long>(g_pm4_mid_bar_a2),
                     r.render_width, r.render_height, r.sample_count, r.render_mode, r.reserved,
                     r.color_count, r.colors[0].pixel_format, r.colors[0].layout,
                     r.colors[0].load_action, r.colors[0].store_action, r.colors[0].stride_bytes,
@@ -8290,7 +8368,7 @@ NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len
                                     uint64_t expected_as_generation,
                                     const NmPm4EmitConfig *config,
                                     NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, nullptr, 1,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, nullptr, 1,
                                 false, out_result);
 }
 
@@ -8298,7 +8376,7 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
                                               uint64_t expected_as_generation,
                                               const NmPm4EmitConfig *config,
                                               NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, nullptr, 0,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, nullptr, 0,
                                 false, out_result);
 }
 
@@ -8306,7 +8384,7 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_byte
                                                        uint64_t expected_as_generation,
                                                        const NmPm4EmitConfig *config,
                                                        NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, nullptr, 0,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, nullptr, 0,
                                 true, out_result);
 }
 
@@ -8315,7 +8393,7 @@ NmEmitStatus nm_pm4_a740_emit_batch_with_oq(const uint8_t *batch_bytes, size_t b
                                             const NmPm4EmitConfig *config,
                                             const NmPm4OqConfig *oq_config,
                                             NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config, 1,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, oq_config, 1,
                                 false, out_result);
 }
 
@@ -8323,7 +8401,7 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config, 0,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, oq_config, 0,
                                 false, out_result);
 }
 
@@ -8331,7 +8409,24 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
     NmPm4SegmentedResult *out_result) {
-    return emit_batch_cabi_impl(batch_bytes, batch_len, expected_as_generation, config, oq_config, 0,
+    return emit_batch_cabi_impl(batch_bytes, batch_len, nullptr, expected_as_generation, config, oq_config, 0,
+                                true, out_result);
+}
+
+NmEmitStatus nm_pm4_a740_emit_batch_slices_borrowed(
+    const NmPm4BatchSlices *slices, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, NmPm4SegmentedResult *out_result) {
+    if (!slices) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    return emit_batch_cabi_impl(nullptr, 0u, slices, expected_as_generation, config, nullptr, 0,
+                                true, out_result);
+}
+
+NmEmitStatus nm_pm4_a740_emit_batch_slices_borrowed_with_oq(
+    const NmPm4BatchSlices *slices, uint64_t expected_as_generation,
+    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+    NmPm4SegmentedResult *out_result) {
+    if (!slices) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    return emit_batch_cabi_impl(nullptr, 0u, slices, expected_as_generation, config, oq_config, 0,
                                 true, out_result);
 }
 

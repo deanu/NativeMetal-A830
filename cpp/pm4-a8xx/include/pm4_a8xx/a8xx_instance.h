@@ -18,6 +18,8 @@
 #define nm_pm4_a740_emit_batch_with_oq       nm_pm4_a8xx_emit_batch_with_oq
 #define nm_pm4_a740_emit_batch_inprocess_with_oq nm_pm4_a8xx_emit_batch_inprocess_with_oq
 #define nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq
+#define nm_pm4_a740_emit_batch_slices_borrowed nm_pm4_a8xx_emit_batch_slices_borrowed
+#define nm_pm4_a740_emit_batch_slices_borrowed_with_oq nm_pm4_a8xx_emit_batch_slices_borrowed_with_oq
 #define nm_pm4_a740_release_borrowed         nm_pm4_a8xx_release_borrowed
 #define nm_pm4_a740_take_last_failure        nm_pm4_a8xx_take_last_failure
 #define nm_pm4_a740_last_error_detail        nm_pm4_a8xx_last_error_detail
