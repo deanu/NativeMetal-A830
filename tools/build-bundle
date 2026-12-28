@@ -65,8 +65,10 @@ endian = 'little'
 needs_exe_wrapper = true
 EOF
 prepare_mesa "$OUT/mesa" "$OUT/mesa-build" -Dlibunwind=disabled --cross-file "$OUT/arm64e.ini"
-# The source tree includes the patch series and all AIR lowering code.
-TAG=$(printf '%s %s\n' "$NATIVEMETAL_TREE" "$MESA_TREE" | shasum -a 256 | cut -c1-12)
+# Scope the AIR cache tag to inputs that can change compiled IR3 output so
+# runtime/PM4/planner updates never invalidate on-disk .nmir3 shader caches.
+AIR_TREE=$(git rev-parse HEAD:cpp/air-to-nir HEAD:cpp/compiler-shim HEAD:schema/include HEAD:patches HEAD:tools/a830-build-config | shasum -a 256 | cut -c1-40)
+TAG=$(printf '%s %s\n' "$AIR_TREE" "$MESA_TREE" | shasum -a 256 | cut -c1-12)
 compiler_flags "$OUT/mesa" "$OUT/mesa-build" "$TAG"
 
 # ---- 4. Rust FFI staticlib for arm64e. ----
