@@ -4298,8 +4298,12 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         bool fallback_sysmem = false;
                         // Distinguish general mid-pass barriers (memoryBarrierWithScope: /
                         // textureBarrier -> SYSMEM) from OPT-NM1 FB-fetch-only barriers
-                        // (inline_args[0] == 1 -> stays in GMEM + IB2 via SB6_FS_TEX!).
+                        // (inline_args[0] == 1 -> stays in GMEM + IB2 via SB6_FS_TEX!) and
+                        // single-tile standalone buffer-only barriers (res_hints == 4, non-heap /
+                        // non-aliasable buffer hazard where the single tile executes the body
+                        // once without VSC binning and UCHE clean/inv + WFI is exact in GMEM).
                         bool has_general_midpass_barrier = false;
+                        bool has_single_tile_buf_barrier = false;
                         bool has_fb_fetch_barrier = false;
                         uint32_t fb_fetch_barrier_count = 0u;
                         uint32_t pass_draw_count = 0u;
@@ -4309,6 +4313,11 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                 if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
                                     has_fb_fetch_barrier = true;
                                     fb_fetch_barrier_count += 1u;
+                                } else if (plan.total_tiles == 1u &&
+                                           commands[j].inline_args[0] != 0ULL &&
+                                           commands[j].inline_args[1] != 0ULL &&
+                                           commands[j].inline_args[2] == 4ULL) {
+                                    has_single_tile_buf_barrier = true;
                                 } else {
                                     if (!has_general_midpass_barrier) {
                                         g_pm4_mid_bar_a0 = commands[j].inline_args[0];
@@ -4613,6 +4622,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             (!layer_stack || fused_spans.size() > 1u) && (base_high_tile_demote || a740_high_tile_color_demote);
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
+                                          !has_single_tile_buf_barrier &&
                                           !fb_fetch_gmem_unsupported;
                         // Record VS-only binning IB2 (skipping CP_LOAD_STATE6_FRAG FS constants/UBOs/prefetch,
                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
