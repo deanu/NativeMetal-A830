@@ -1171,6 +1171,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool gmem_per_pipe_spm = false;
         bool gmem_ordered_valid = false;
         bool gmem_ordered_active = false;
+        // Cached dynamic pipeline registers for SDS binds (cleared on segment change / non-SDS).
+        NmDynPipeCache dyn_pipe_cache{};
+        uint32_t dyn_pipe_seg = 0u;
+        // VS-only pipeline dedup for VSC binning IB2 (skips FS-only pipeline switches completely).
+        bool last_bin_pipe_valid = false;
+        uint64_t last_bin_vs_va = 0ULL;
+        uint64_t last_bin_vs_pvt_va = 0ULL;
+        uint32_t last_bin_vs_cl = 0u;
+        uint32_t last_bin_vs_ilen = 0u;
+        uint32_t last_bin_vs_fregs = 0u;
+        uint32_t last_bin_vs_hregs = 0u;
+        uint32_t last_bin_vs_flags = 0u;
+        uint32_t last_bin_vpc_stride = 0u;
+        uint32_t last_bin_pos_loc = 0u;
+        uint32_t last_bin_psize_loc = 0u;
+        uint32_t last_bin_vfd_v = 0u;
+        uint32_t last_bin_vfd_i = 0u;
+        uint32_t last_bin_fill_mode = 0u;
+        uint32_t last_bin_ext2_vs = 0u;
+        uint32_t last_bin_clip_mask = 0u;
+        uint32_t last_bin_vs_dp_off = 0u;
+        uint32_t last_bin_vs_dp_dw = 0u;
         uint64_t oq_vis_buf_va = 0ULL;
         uint64_t oq_vis_buf_size = 0ULL;
         uint64_t oq_scratch_va = 0ULL;
@@ -1431,6 +1453,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 return NM_EMIT_OK;
             }
             const auto zmode = oq_on ? A6XX_LATE_Z : A6XX_EARLY_Z;
+            pstate.dyn_pipe_cache.inval_z_plane();
             NmEmitStatus zs = w.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
             if (zs != NM_EMIT_OK) return zs;
             return w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(NM_PM4_CHIP, .z_mode = zmode));
@@ -1519,12 +1542,52 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     ext2_ptr = &ext2;
                 }
                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                // VSC binning IB2 executes VS + rasterizer only; skip FS-only pipeline switches
+                // when SDS + all VS/VPC/VFD/rasterizer state match the previously bound pipeline.
+                const uint32_t cur_ext2_vs = ext2_ptr
+                    ? (ext2_ptr->ext2_flags & (NM_EXT2_FLAG_HAS_PSIZE | NM_EXT2_FLAG_RASTER_DISCARD |
+                                               NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1 | NM_EXT2_FLAG_VS_PVT_PER_WAVE))
+                    : 0u;
+                const uint32_t cur_clip_mask = ext2_ptr ? ext2_ptr->clip_mask : 0u;
+                const uint64_t cur_vs_pvt_va = ext2_ptr ? ext2_ptr->vs_pvtmem_va : 0ULL;
+                const uint32_t cur_vs_dp_off = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
+                const uint32_t cur_vs_dp_dw = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
+                if (pstate.binning_only && sds_va != 0ULL && pstate.last_bin_pipe_valid &&
+                    !pstate.lrz.active &&
+                    rp_pl.vs_va == pstate.last_bin_vs_va &&
+                    cur_vs_pvt_va == pstate.last_bin_vs_pvt_va &&
+                    rp_pl.vs_constlen_vec4s == pstate.last_bin_vs_cl &&
+                    rp_pl.vs_instrlen == pstate.last_bin_vs_ilen &&
+                    rp_pl.vs_full_regs == pstate.last_bin_vs_fregs &&
+                    rp_pl.vs_half_regs == pstate.last_bin_vs_hregs &&
+                    rp_pl.vs_flags == pstate.last_bin_vs_flags &&
+                    rp_pl.vpc_stride == pstate.last_bin_vpc_stride &&
+                    rp_pl.pos_loc == pstate.last_bin_pos_loc &&
+                    rp_pl.psize_loc == pstate.last_bin_psize_loc &&
+                    rp_pl.vfd_vertex_regid == pstate.last_bin_vfd_v &&
+                    rp_pl.vfd_instance_regid == pstate.last_bin_vfd_i &&
+                    rp_pl.cull_mode == pstate.cull_mode &&
+                    (rp_pl.front_facing_cw != 0u) == pstate.front_cw &&
+                    rp_pl.fill_mode == pstate.last_bin_fill_mode &&
+                    cur_ext2_vs == pstate.last_bin_ext2_vs &&
+                    cur_clip_mask == pstate.last_bin_clip_mask &&
+                    cur_vs_dp_off == pstate.last_bin_vs_dp_off &&
+                    cur_vs_dp_dw == pstate.last_bin_vs_dp_dw) {
+                    pstate.last_pipe_valid = true;
+                    pstate.last_pipe_off = c.payload_offset;
+                    pstate.last_pipe_len = c.payload_bytes;
+                    return NM_EMIT_OK;
+                }
                 if (!record_only) {
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
                     const uint32_t pipe_budget = ((sds_va != 0ULL) ? 64u : 404u) + fb_load_budget + oq_z_budget;
                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
+                    if (pstate.dyn_pipe_seg != dst_writer.segment_count()) {
+                        pstate.dyn_pipe_cache.reset();
+                        pstate.dyn_pipe_seg = dst_writer.segment_count();
+                    }
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -1533,11 +1596,34 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
                     }
-                    rs = emit_render_pipeline_state_dynamic(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                    rs = emit_render_pipeline_state_dynamic(
+                        dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, &pstate.dyn_pipe_cache);
                     if (rs != NM_EMIT_OK) return rs;
                     pstate.last_sds_va = sds_va;
                     pstate.last_sds_dwords = sds_dwords;
+                    if (pstate.binning_only) {
+                        pstate.last_bin_pipe_valid = true;
+                        pstate.last_bin_vs_va = rp_pl.vs_va;
+                        pstate.last_bin_vs_pvt_va = cur_vs_pvt_va;
+                        pstate.last_bin_vs_cl = rp_pl.vs_constlen_vec4s;
+                        pstate.last_bin_vs_ilen = rp_pl.vs_instrlen;
+                        pstate.last_bin_vs_fregs = rp_pl.vs_full_regs;
+                        pstate.last_bin_vs_hregs = rp_pl.vs_half_regs;
+                        pstate.last_bin_vs_flags = rp_pl.vs_flags;
+                        pstate.last_bin_vpc_stride = rp_pl.vpc_stride;
+                        pstate.last_bin_pos_loc = rp_pl.pos_loc;
+                        pstate.last_bin_psize_loc = rp_pl.psize_loc;
+                        pstate.last_bin_vfd_v = rp_pl.vfd_vertex_regid;
+                        pstate.last_bin_vfd_i = rp_pl.vfd_instance_regid;
+                        pstate.last_bin_fill_mode = rp_pl.fill_mode;
+                        pstate.last_bin_ext2_vs = cur_ext2_vs;
+                        pstate.last_bin_clip_mask = cur_clip_mask;
+                        pstate.last_bin_vs_dp_off = cur_vs_dp_off;
+                        pstate.last_bin_vs_dp_dw = cur_vs_dp_dw;
+                    }
                 } else {
+                    pstate.dyn_pipe_cache.reset();
+                    pstate.last_bin_pipe_valid = false;
                     if (pstate.last_sds_va != 0ULL) {
                         rs = dst_writer.emit_disable_all_draw_states();
                         if (rs != NM_EMIT_OK) return rs;
@@ -1550,6 +1636,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 // Mesa tu_cmd_buffer.cc:8306: standalone STENCIL8 (implemented as DEPTH6_32 + separate S8)
                 // forces A6XX_LATE_Z so early-Z never consults the dummy Z32 depth plane!
                 if (pstate.ds_is_s8_only) {
+                    pstate.dyn_pipe_cache.inval_z_plane();
                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(NM_PM4_CHIP, .z_mode = A6XX_LATE_Z));
@@ -1569,6 +1656,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
                 pstate.pipe_base_late_z = pipe_base_lz;
                 if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+                    pstate.dyn_pipe_cache.inval_z_plane();
                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(NM_PM4_CHIP, .z_mode = A6XX_LATE_Z));
@@ -1745,6 +1833,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 rs = emit_vertex_input_state(dst_writer, vi, pstate.vs_sideband_cnt);
                 if (rs == NM_EMIT_OK) {
+                    pstate.dyn_pipe_cache.inval_vfd0();
                     pstate.last_vi_valid = true;
                     pstate.last_vi_off = c.payload_offset;
                     pstate.last_vi_len = c.payload_bytes;
@@ -1821,6 +1910,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
                                            pstate.cull_mode, pstate.front_cw);
                 if (rs == NM_EMIT_OK) {
+                    pstate.dyn_pipe_cache.inval_gras_su();
                     pstate.last_dbias_valid = true;
                     pstate.last_dbias_a0 = c.inline_args[0];
                     pstate.last_dbias_a1 = c.inline_args[1];
@@ -2046,6 +2136,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 rs = emit_fs_prefetch_state(dst_writer, pf);
                 if (rs == NM_EMIT_OK) {
+                    pstate.dyn_pipe_cache.inval_init_tex();
                     pstate.last_pf_valid = true;
                     pstate.last_pf_off = c.payload_offset;
                     pstate.last_pf_len = c.payload_bytes;
@@ -2075,6 +2166,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.gfx_bindless_dirty = false;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
+                    if (pstate.lrz.zmode_dirty) pstate.dyn_pipe_cache.inval_z_plane();
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -2125,6 +2217,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.gfx_bindless_dirty = false;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
+                    if (pstate.lrz.zmode_dirty) pstate.dyn_pipe_cache.inval_z_plane();
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -2171,6 +2264,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.gfx_bindless_dirty = false;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
+                    if (pstate.lrz.zmode_dirty) pstate.dyn_pipe_cache.inval_z_plane();
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -2222,6 +2316,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     pstate.gfx_bindless_dirty = false;
                 }
                 if ((pstate.lrz.active && pstate.lrz.dirty) || pstate.lrz.zmode_dirty) {
+                    if (pstate.lrz.zmode_dirty) pstate.dyn_pipe_cache.inval_z_plane();
                     rs = emit_sysmem_lrz_update_for_draw(dst_writer, pstate.lrz, pstate.last_ds, pstate.last_ds_valid);
                     if (rs != NM_EMIT_OK) return rs;
                 }
@@ -4574,6 +4669,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
+                                g_pm4_last_tag = has_general_midpass_barrier ? "gmem_mid_bar" : "gmem_fb_unsup";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
                         } else if (plan.total_tiles > 1u && pass_body_unsafe_for_multitile_gmem(ci, cur_end_ci)) {
@@ -4581,6 +4677,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
+                                g_pm4_last_tag = "gmem_unsafe_mt";
                                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                             }
                         } else if (gmem_budget.combined_words + 72ULL + hoisted_fence_dw + vsc_overhead_dw + vsc_bin_ib2_dw + oq_gmem_dw + gmem_lrz_dw + (nm::kPm4Gen8 ? (kA8xxBinPreambleIb1Dwords + kA8xxBinPreambleIb2Dwords) : 0ULL) > UINT32_MAX ||
@@ -4589,6 +4686,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (can_fallback_to_sysmem(rp)) {
                                 fallback_sysmem = true;
                             } else {
+                                g_pm4_last_tag = "gmem_dw_cap";
                                 return NM_EMIT_ERR_OUT_OF_CAPACITY;
                             }
                         } else {

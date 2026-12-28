@@ -2691,14 +2691,35 @@ impl CommandPlan {
             Ok(idx)
         };
 
-        let emit_barrier_if_needed = |hazards: &mut HazardTracker,
-                                      commands: &mut Vec<NmCommandRecord>,
-                                      pass_id: u32,
-                                      unsplittable: bool,
-                                      tok: NmResourceToken,
-                                      stg: u32,
-                                      acc: u32| {
+        let mut ro_cache_pass: u32 = 0;
+        let mut ro_cache: [(u64, u32); 16] = [(0, 0); 16];
+        let mut ro_cache_len: usize = 0;
+        let mut ro_cache_next: usize = 0;
+        let mut emit_barrier_if_needed = |hazards: &mut HazardTracker,
+                                          commands: &mut Vec<NmCommandRecord>,
+                                          pass_id: u32,
+                                          unsplittable: bool,
+                                          tok: NmResourceToken,
+                                          stg: u32,
+                                          acc: u32| {
+            if pass_id != 0 && acc == ACCESS_READ {
+                if ro_cache_pass != pass_id {
+                    ro_cache_pass = pass_id;
+                    ro_cache_len = 0;
+                    ro_cache_next = 0;
+                } else {
+                    for entry in &ro_cache[..ro_cache_len] {
+                        if entry.0 == tok.id && entry.1 == stg {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                ro_cache_pass = 0;
+                ro_cache_len = 0;
+            }
             if let Some(req) = hazards.record_access(registry, tok, stg, acc) {
+                ro_cache_len = 0;
                 let mut flg = if unsplittable {
                     command_flags::IN_UNSPLITTABLE_PASS
                 } else {
@@ -2740,6 +2761,14 @@ impl CommandPlan {
                     payload_bytes: 0,
                     inline_args: [u64::from(req.src_stages), u64::from(req.dst_stages), res_hints, 0, 0],
                 });
+            } else if pass_id != 0 && acc == ACCESS_READ {
+                if ro_cache_len < ro_cache.len() {
+                    ro_cache[ro_cache_len] = (tok.id, stg);
+                    ro_cache_len += 1;
+                } else {
+                    ro_cache[ro_cache_next] = (tok.id, stg);
+                    ro_cache_next = (ro_cache_next + 1) & 15;
+                }
             }
         };
 
@@ -2877,15 +2906,40 @@ impl CommandPlan {
                     })
                     .unwrap_or((0, 0))
             };
-            let matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
+            let mut va_cache: [(u64, u64, u64); 8] = [(0, 0, 0); 8];
+            let mut va_cache_len: usize = 0;
+            let mut va_cache_next: usize = 0;
+            let mut matches_target = |tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
                 if targets.is_empty() {
                     return false;
                 }
-                let (va, end) = token_va_range(tok);
-                targets.iter().any(|&(tid, tva, tend)| {
-                    tok.id == tid
-                        || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
-                })
+                if targets.iter().any(|&(tid, _, _)| tok.id == tid) {
+                    return true;
+                }
+                let (va, end) = 'va_lookup: {
+                    for entry in &va_cache[..va_cache_len] {
+                        if entry.0 == tok.id {
+                            break 'va_lookup (entry.1, entry.2);
+                        }
+                    }
+                    let res = token_va_range(tok);
+                    if tok.id != 0 {
+                        if va_cache_len < va_cache.len() {
+                            va_cache[va_cache_len] = (tok.id, res.0, res.1);
+                            va_cache_len += 1;
+                        } else {
+                            va_cache[va_cache_next] = (tok.id, res.0, res.1);
+                            va_cache_next = (va_cache_next + 1) & 7;
+                        }
+                    }
+                    res
+                };
+                if va == 0 || end <= va {
+                    return false;
+                }
+                targets
+                    .iter()
+                    .any(|&(_, tva, tend)| tva != 0 && tend > tva && va < tend && tva < end)
             };
             let arenas = &self.arenas;
             for op in &self.ops {

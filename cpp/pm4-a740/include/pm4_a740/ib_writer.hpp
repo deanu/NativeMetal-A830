@@ -546,11 +546,22 @@ NmEmitStatus emit_render_pipeline_state_immutable(
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+struct NmDynPipeCache {
+    uint32_t valid_mask = 0u;
+    uint32_t vals[12] = {};
+    void reset() { valid_mask = 0u; }
+    void inval_init_tex() { valid_mask &= ~(1u << 0u); }
+    void inval_gras_su() { valid_mask &= ~((1u << 4u) | (1u << 5u)); }
+    void inval_z_plane() { valid_mask &= ~((1u << 6u) | (1u << 7u)); }
+    void inval_vfd0() { valid_mask &= ~((1u << 10u) | (1u << 11u)); }
+};
+
 NmEmitStatus emit_render_pipeline_state_dynamic(
     IbWriter &writer, const NmRenderPipelinePayload &pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
-    const NmRenderPipelineExt2Payload *ext2 = nullptr);
+    const NmRenderPipelineExt2Payload *ext2 = nullptr,
+    NmDynPipeCache *dyn_cache = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
