@@ -2599,7 +2599,44 @@ impl CommandPlan {
         scratch: &mut PrepareScratch,
         vecs: PreparedVecs,
     ) -> Result<PreparedInProcessBatch, PlanError> {
-        self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs)
+        let res = self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs);
+        if res.is_err() {
+            self.committed = false;
+        }
+        res
+    }
+
+    /// Collects any zero-DDR memoryless render-pass attachment tokens (`va == 0 && size_bytes == 0`)
+    /// referenced by this plan along with their pass sample count, deduplicated by token id.
+    /// Used by the FFI layer to lazily materialize DDR backing if a pass must fall back to SYSMEM.
+    pub fn collect_zero_ddr_memoryless_attachments(
+        &self,
+        registry: &ResourceRegistry,
+    ) -> Vec<(NmResourceToken, u32)> {
+        let mut out: Vec<(NmResourceToken, u32)> = Vec::new();
+        let mut push_if_zero = |tok: NmResourceToken, samples: u32| {
+            if tok.id == 0 || out.iter().any(|&(t, _)| t.id == tok.id) {
+                return;
+            }
+            if let Ok(m) = registry.get_live(tok) {
+                if m.descriptor.gpu_addr.va == 0 && m.descriptor.gpu_addr.size_bytes == 0 {
+                    out.push((tok, samples.max(1)));
+                }
+            }
+        };
+        for rp in &self.arenas.pass_descs {
+            let samples = rp.sample_count.max(1);
+            for c in &rp.color_attachments {
+                push_if_zero(c.texture, samples);
+            }
+            if let Some(ds) = rp.depth_stencil_attachment {
+                push_if_zero(ds.texture, samples);
+            }
+        }
+        for &(_, st) in &self.pass_separate_stencil {
+            push_if_zero(st.texture, 1);
+        }
+        out
     }
 
     fn freeze_to_batch_opts(

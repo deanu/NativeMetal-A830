@@ -643,6 +643,55 @@ impl ResourceRegistry {
         Ok(token)
     }
 
+    /// Lazily materializes DDR backing for a zero-DDR virtual memoryless resource (`va == 0`,
+    /// `size_bytes == 0`) when a render pass requires SYSMEM fallback (e.g. `real_self_feedback_loop`,
+    /// GMEM budget overflow, or mid-pass barrier). Updates `owned_resident_bytes` identically to
+    /// `register_resource` so subsequent `request_destroy` accounting stays exact.
+    pub fn materialize_memoryless(
+        &mut self,
+        token: NmResourceToken,
+        gpu_va: u64,
+        size_bytes: u64,
+        align_bytes: u32,
+        address_space_generation: u64,
+    ) -> Result<(), ResourceError> {
+        if gpu_va == 0 || size_bytes == 0 {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+        let align = align_bytes.max(4096);
+        if !align.is_power_of_two() || (gpu_va % u64::from(align)) != 0 {
+            return Err(ResourceError::AlignmentInvalid { align });
+        }
+        if gpu_va.checked_add(size_bytes).is_none() {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if entry.descriptor.gpu_addr.va != 0 || entry.descriptor.gpu_addr.size_bytes != 0 {
+            return Ok(());
+        }
+        if Self::charges_owned_quota(&entry.descriptor, entry.parent_token, entry.heap_range) {
+            let next = self
+                .owned_resident_bytes
+                .checked_add(size_bytes)
+                .ok_or(ResourceError::QuotaExceeded("resident_bytes overflow"))?;
+            if next > self.limits.max_resident_bytes {
+                return Err(ResourceError::QuotaExceeded("max_resident_bytes"));
+            }
+            self.owned_resident_bytes = next;
+        }
+        entry.descriptor.gpu_addr.va = gpu_va;
+        entry.descriptor.gpu_addr.size_bytes = size_bytes;
+        entry.descriptor.gpu_addr.align_bytes = align;
+        entry.descriptor.gpu_addr.address_space_generation = address_space_generation;
+        Ok(())
+    }
+
     /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).
     /// For standalone (non-heap) resources this is a Metal-compliant no-op returning `Ok(false)`.
     pub fn mark_aliasable(&mut self, token: NmResourceToken) -> Result<bool, ResourceError> {

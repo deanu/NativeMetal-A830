@@ -616,6 +616,8 @@ struct DeviceInner {
     telemetry: DeviceTelemetry,
     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
     view_to_root: metal_plan::FxHashMap<u64, NmResourceToken>,
+    /// Maps lazily-materialized zero-DDR memoryless virtual token id -> backing kernel BO token.
+    materialized_memoryless_bos: metal_plan::FxHashMap<u64, NmResourceToken>,
     /// Tracks explicit MSAA sample count for tiled resources (default 1 when absent).
     tiled_sample_counts: metal_plan::FxHashMap<u64, u32>,
     /// Exact submitted fence tokens keyed by fence value so address-space generation bumps never
@@ -926,6 +928,12 @@ impl DeviceInner {
                 self.view_to_root.remove(&tok.id);
                 self.tiled_sample_counts.remove(&tok.id);
                 self.cache.remove(tok);
+                if let Some(bo_tok) = self.materialized_memoryless_bos.remove(&tok.id) {
+                    self.note_lrz_bo_freed(bo_tok);
+                    if self.backend.free_bo(bo_tok).is_err() {
+                        self.queue_failed_bo_free(bo_tok);
+                    }
+                }
                 let key = ex_root_key(tok);
                 if self.pending_ex_roots.remove(&key) {
                     self.retired_freed_ex_roots.insert(key);
@@ -1333,6 +1341,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             start_time: std::time::Instant::now(),
             telemetry: DeviceTelemetry::default(),
             view_to_root: metal_plan::FxHashMap::default(),
+            materialized_memoryless_bos: metal_plan::FxHashMap::default(),
             tiled_sample_counts: metal_plan::FxHashMap::default(),
             submitted_fences: BTreeMap::new(),
             pending_bo_free_retries: Vec::new(),
@@ -1415,6 +1424,10 @@ pub extern "C" fn nm_v2_device_destroy(dev: *mut NmV2Device) {
                 if let Ok(mut g) = d.inner.lock() {
                     d.drain_pending_destroys(&mut g);
                     d.drain_pending_cpu_writes(&mut g);
+                    let mat_bos: Vec<NmResourceToken> = g.materialized_memoryless_bos.drain().map(|(_, t)| t).collect();
+                    for bo_tok in mat_bos {
+                        let _ = g.backend.free_bo(bo_tok);
+                    }
                 }
             }
             unsafe {
@@ -3507,6 +3520,20 @@ fn resource_destroy_locked(
                 g.view_to_root.remove(&token_id);
                 g.tiled_sample_counts.remove(&token_id);
                 g.cache.remove(tok);
+                if let Some(bo_tok) = g.materialized_memoryless_bos.remove(&token_id) {
+                    if poll_retire {
+                        g.poll_status_page_retire();
+                    }
+                    let retire_fence = g.last_submitted_fence;
+                    if retire_fence > g.last_completed_fence {
+                        g.pending_fence_bo_frees.push_back((retire_fence, bo_tok));
+                    } else {
+                        g.note_lrz_bo_freed(bo_tok);
+                        if g.backend.free_bo(bo_tok).is_err() {
+                            g.queue_failed_bo_free(bo_tok);
+                        }
+                    }
+                }
                 (NM_V2_OK, NM_V2_DESTROY_FREED)
             } else {
                 if !track_ex_status {
@@ -8981,6 +9008,123 @@ fn batch_commit_impl(
                 prepare_scratch.skip_read_relocs = false;
                 prepare_scratch.managed_root_ids.clear();
                 res
+            };
+            let prepared_res = match prepared_res {
+                Ok(p) => Ok(p),
+                Err(first_err) => {
+                    // If a pass with zero-DDR memoryless attachment(s) (`va == 0`) was forced into
+                    // SYSMEM (e.g. Skia Graphite LoadMSAAFromResolve self-feedback, GMEM budget
+                    // overflow, or mid-pass barrier), lazily materialize DDR backing BOs for those
+                    // virtual tokens and retry prepare_inprocess once. Normal GMEM passes stay 0-DDR.
+                    let zero_ddr = taken_plan.collect_zero_ddr_memoryless_attachments(&g.registry);
+                    let mut materialized_any = false;
+                    for &(mem_tok, pass_samples) in &zero_ddr {
+                        let Ok(managed) = g.registry.get_live(mem_tok) else {
+                            continue;
+                        };
+                        let rdesc = managed.descriptor;
+                        if rdesc.gpu_addr.va != 0 || rdesc.gpu_addr.size_bytes != 0 {
+                            continue;
+                        }
+                        let samples = g
+                            .tiled_sample_counts
+                            .get(&mem_tok.id)
+                            .copied()
+                            .unwrap_or(pass_samples)
+                            .max(1);
+                        let alloc_bytes = if rdesc.layout == ImageLayout::Tiled6_3 as u16 {
+                            metal_plan::layout::compute_tiled63_layout(
+                                rdesc.width,
+                                rdesc.height,
+                                rdesc.pixel_format,
+                                samples,
+                                1,
+                            )
+                            .map(|t| t.total_bo_bytes)
+                            .unwrap_or(0)
+                        } else {
+                            u64::from(rdesc.stride_bytes).saturating_mul(u64::from(rdesc.height))
+                        };
+                        if alloc_bytes == 0 {
+                            continue;
+                        }
+                        let req = ResourceAllocRequest {
+                            kind: rdesc.token.kind,
+                            size_bytes: alloc_bytes,
+                            align_bytes: 4096,
+                            layout: rdesc.layout,
+                            pixel_format: rdesc.pixel_format,
+                            width: rdesc.width,
+                            height: rdesc.height,
+                            stride_bytes: rdesc.stride_bytes,
+                            visibility: NmVisibilityContract {
+                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                cpu_access_mask: 0,
+                                gpu_access_mask: 3,
+                                capability_flags: 0,
+                            },
+                            external_handle: None,
+                        };
+                        let bo_res = match g.backend.allocate_or_import_with_options(&req, None, false, true) {
+                            Ok(bo) => Ok(bo),
+                            Err(_) => {
+                                g.poll_status_page_retire();
+                                g.backend.purge_ib_pool();
+                                g.backend.retry_quarantined_raw_bos();
+                                g.retry_pending_bo_frees();
+                                g.backend.allocate_or_import_with_options(&req, None, false, true)
+                            }
+                        };
+                        if let Ok(bo_desc) = bo_res {
+                            g.sync_registry_generation();
+                            let bo_as_gen = g.registry.address_space_generation();
+                            if g.registry
+                                .materialize_memoryless(
+                                    mem_tok,
+                                    bo_desc.gpu_addr.va,
+                                    bo_desc.gpu_addr.size_bytes,
+                                    bo_desc.gpu_addr.align_bytes,
+                                    bo_as_gen,
+                                )
+                                .is_ok()
+                            {
+                                g.materialized_memoryless_bos.insert(mem_tok.id, bo_desc.token);
+                                materialized_any = true;
+                            } else if g.backend.free_bo(bo_desc.token).is_err() {
+                                g.queue_failed_bo_free(bo_desc.token);
+                            }
+                        }
+                    }
+                    if materialized_any {
+                        let retry_as_gen = g.backend.address_space_generation();
+                        let DeviceInner {
+                            ref registry,
+                            ref mut cache,
+                            ref mut prepare_scratch,
+                            ..
+                        } = *g;
+                        prepare_scratch.managed_root_ids.clear();
+                        for entry in import_seeds {
+                            if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
+                                prepare_scratch.managed_root_ids.insert(entry.token_id);
+                            }
+                        }
+                        let _ = metal_plan::take_last_reject_detail();
+                        prepare_scratch.skip_read_relocs = true;
+                        let retry_res = taken_plan.prepare_inprocess_in_place_with_scratch(
+                            registry,
+                            cache,
+                            retry_as_gen,
+                            prepare_scratch,
+                            metal_plan::PreparedVecs::default(),
+                        );
+                        prepare_scratch.skip_read_relocs = false;
+                        prepare_scratch.managed_root_ids.clear();
+                        retry_res
+                    } else {
+                        Err(first_err)
+                    }
+                }
             };
             let prepared = match prepared_res {
                 Ok(p) => p,
