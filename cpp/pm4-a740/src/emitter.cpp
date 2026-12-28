@@ -3191,7 +3191,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         if (tls_gmem_preamble_batch.words.capacity() > 65536u) {
                             std::vector<uint32_t>().swap(tls_gmem_preamble_batch.words);
                         }
-                        if (tls_gmem_body_batch.words.capacity() > 2097152u) {
+                        if (tls_gmem_body_batch.words.capacity() > 3145728u) {
                             std::vector<uint32_t>().swap(tls_gmem_body_batch.words);
                         }
                         IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
@@ -3204,6 +3204,8 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         SegmentedBatch &preamble_batch = tls_gmem_preamble_batch;
 
                         IbWriter body_scratch(scratch_lim, std::move(tls_gmem_body_batch));
+                        body_scratch.reserve_words(std::min<size_t>(
+                            std::max<size_t>(4096u, static_cast<size_t>(end_ci - ci) * 16u), 524288u));
                         st = body_scratch.ensure_budget(
                             scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                             0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
@@ -4616,7 +4618,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         // which hang Adreno 7XX when executed inside BINNING_PASS / CP_SET_MODE=1).
                         static thread_local SegmentedBatch tls_binning_body_batch;
                         static thread_local std::vector<uint32_t> tls_bin_ib2_cuts;
-                        if (tls_binning_body_batch.words.capacity() > 2097152u) {
+                        if (tls_binning_body_batch.words.capacity() > 3145728u) {
                             std::vector<uint32_t>().swap(tls_binning_body_batch.words);
                         }
                         tls_binning_body_batch.words.clear();
@@ -4625,6 +4627,8 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         NmSysmemLrzState bin_lrz_result{};
                         if (use_hw_vsc) {
                             IbWriter bin_scratch(scratch_lim, std::move(tls_binning_body_batch));
+                            bin_scratch.reserve_words(std::min<size_t>(
+                                std::max<size_t>(4096u, static_cast<size_t>(end_ci - ci) * 12u), 524288u));
                             NmEmitStatus bst = bin_scratch.ensure_budget(
                                 scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
                                 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
