@@ -7710,10 +7710,10 @@ impl<'a> BindlessRefs<'a> {
     /// The referenced resources with their access masks, skipping null (id 0) entries.
     fn iter(self) -> impl Iterator<Item = (NmResourceToken, u32)> + 'a {
         (0..self.ids.len()).filter(move |&i| self.ids[i] != 0).map(move |i| {
-            let access = if self.writes.is_some_and(|w| w[i] != 0) {
-                ACCESS_READ | ACCESS_WRITE
-            } else {
-                ACCESS_READ
+            let access = match self.writes.map(|w| w[i]).unwrap_or(0) {
+                0 => ACCESS_READ,
+                2 => ACCESS_READ | metal_plan::ACCESS_GMEM_PRELOAD,
+                _ => ACCESS_READ | ACCESS_WRITE,
             };
             (
                 token_from_raw(self.ids[i], self.gens[i], self.kinds[i], self.flags[i]),

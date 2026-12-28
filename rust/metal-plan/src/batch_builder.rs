@@ -1601,7 +1601,7 @@ impl CommandPlan {
         self.explicit_leases.add(pool, ACCESS_READ);
         let start = self.arenas.resource_refs.len() as u32;
         for (tok, access) in referenced_resources {
-            self.explicit_leases.add(tok, access);
+            self.explicit_leases.add(tok, access & !ACCESS_GMEM_PRELOAD);
             self.arenas.resource_refs.push((tok, access));
         }
         let referenced_resources = ArenaRange {
@@ -2955,11 +2955,20 @@ impl CommandPlan {
                         ..
                     } if scan_pid != 0 => {
                         let referenced_resources = referenced_resources.of(&arenas.resource_refs);
+                        if referenced_resources
+                            .iter()
+                            .any(|&(_, acc)| (acc & ACCESS_GMEM_PRELOAD) != 0)
+                        {
+                            set_pass_flag(pass_flags, scan_pid, PASS_FLAG_GMEM_PRELOAD);
+                        }
                         if !scan_self_fb
                             && !scan_targets.is_empty()
                             && referenced_resources
                                 .iter()
-                                .any(|&(tok, _)| matches_target(tok, &scan_targets))
+                                .any(|&(tok, acc)| {
+                                    (acc & ACCESS_GMEM_PRELOAD) == 0
+                                        && matches_target(tok, &scan_targets)
+                                })
                         {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -4831,16 +4840,20 @@ impl CommandPlan {
                     ref_indices.clear();
                     for &(tok, access) in referenced_resources {
                         let idx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                        ref_indices.push((idx, access));
-                        emit_barrier_if_needed(
-                            hazards,
-                            &mut commands,
-                            cur_pass_id,
-                            cur_pass_unsplittable,
-                            tok,
-                            stage_mask::VERTEX | stage_mask::FRAGMENT,
-                            access,
-                        );
+                        let is_preload = (access & ACCESS_GMEM_PRELOAD) != 0;
+                        let clean_access = access & !ACCESS_GMEM_PRELOAD;
+                        ref_indices.push((idx, clean_access));
+                        if !is_preload {
+                            emit_barrier_if_needed(
+                                hazards,
+                                &mut commands,
+                                cur_pass_id,
+                                cur_pass_unsplittable,
+                                tok,
+                                stage_mask::VERTEX | stage_mask::FRAGMENT,
+                                clean_access,
+                            );
+                        }
                     }
                     let cmd_idx = commands.len() as u32;
                     commands.push(NmCommandRecord {
@@ -6766,10 +6779,12 @@ pub struct PreparedInProcessBatch {
     pub telemetry: BatchTelemetryStats,
 }
 
+pub const ACCESS_GMEM_PRELOAD: u32 = 1 << 30;
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
 const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
 const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
 const PASS_FLAG_FB_FETCH_BARRIER: u8 = 1 << 3;
+const PASS_FLAG_GMEM_PRELOAD: u8 = 1 << 4;
 
 #[inline]
 fn set_pass_flag(flags: &mut Vec<u8>, pass_id: u32, bit: u8) {
@@ -8125,7 +8140,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             let fb2 = has_pass_flag(
                 pass_flags,
                 pid2,
-                PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER,
+                PASS_FLAG_SELF_FEEDBACK | PASS_FLAG_FB_FETCH_BARRIER | PASS_FLAG_GMEM_PRELOAD,
             );
             // P2 is not checked for GMEM on its own: its Load is replaced by P1's load action in
             // the merged descriptor, which try_merge_gmem_pass_descs checks (e.g. a Load+Store P2 on

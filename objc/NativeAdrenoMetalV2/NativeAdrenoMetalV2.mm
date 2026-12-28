@@ -2784,6 +2784,8 @@ struct NMV2AirInFlightCompile {
     id<MTLComputePipelineState> _tessQuadPso;
     id<MTLComputePipelineState> _tessTriPso;
     id<MTLBuffer> _tessDummyCpBuf;
+    id<MTLLibrary> _gmemPreloadLib;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *_gmemPreloadPsos;
     std::vector<NMV2PhysRange> _faultedDirectRanges;              // #510 P1 #12: quarantined until device teardown
     BOOL _shadowClosing;
     std::atomic<uint64_t> _diagDirectIoSurfaceImports;
@@ -11489,6 +11491,7 @@ struct NMV2SingleSampleResolveCopy {
     BOOL _hasEmittedVsBindless;
     BOOL _hasEmittedFsBindless;
     BOOL _tier2HeapsBound;
+    BOOL _inGmemPreloadDraw;
     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
@@ -24571,6 +24574,102 @@ static const NMV2PassSlotLayout &nm_v2_pass_slot_layout(void) {
     return sLayout;
 }
 
+static uint32_t nm_v2_gmem_linear_preload_bpp(uint16_t nmFmt) {
+    switch (nmFmt) {
+        case NM_FMT_R8_UNORM: return 1u;
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_R16_FLOAT: return 2u;
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_RG16_FLOAT:
+        case NM_FMT_RG11B10_FLOAT: return 4u;
+        case NM_FMT_RGBA16_FLOAT: return 8u;
+        case NM_FMT_RGBA32_FLOAT: return 16u;
+        default: return 0u;
+    }
+}
+
+static NSString *const kNMV2GmemPreloadMslSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct NMV2PreloadOut { float4 pos [[position]]; };\n"
+     "vertex NMV2PreloadOut nm_gmem_preload_vs(uint vid [[vertex_id]]) {\n"
+     "    NMV2PreloadOut o;\n"
+     "    float2 p = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);\n"
+     "    o.pos = float4(p, 0.0f, 1.0f);\n"
+     "    return o;\n"
+     "}\n"
+     "struct NMV2PreloadC0 { float4 c [[color(0)]]; };\n"
+     "struct NMV2PreloadC1 { float4 c [[color(1)]]; };\n"
+     "struct NMV2PreloadC2 { float4 c [[color(2)]]; };\n"
+     "struct NMV2PreloadC3 { float4 c [[color(3)]]; };\n"
+     "struct NMV2PreloadC4 { float4 c [[color(4)]]; };\n"
+     "struct NMV2PreloadC5 { float4 c [[color(5)]]; };\n"
+     "struct NMV2PreloadC6 { float4 c [[color(6)]]; };\n"
+     "struct NMV2PreloadC7 { float4 c [[color(7)]]; };\n"
+     "fragment NMV2PreloadC0 nm_gmem_preload_fs0(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC1 nm_gmem_preload_fs1(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC2 nm_gmem_preload_fs2(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC3 nm_gmem_preload_fs3(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC4 nm_gmem_preload_fs4(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC5 nm_gmem_preload_fs5(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC6 nm_gmem_preload_fs6(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n"
+     "fragment NMV2PreloadC7 nm_gmem_preload_fs7(NMV2PreloadOut in [[stage_in]], texture2d<float, access::read> tex [[texture(0)]]) { return { tex.read(uint2(in.pos.xy)) }; }\n";
+
+static id<MTLRenderPipelineState> nm_v2_get_gmem_preload_pso(id<MTLDevice> dev,
+                                                             NMV2DeviceState *st,
+                                                             uint32_t slot,
+                                                             MTLPixelFormat mtlFmt) {
+    if (!dev || !st || slot >= 8u || mtlFmt == MTLPixelFormatInvalid) return nil;
+    NSNumber *key = @((((uint64_t)slot) << 32u) | (uint64_t)mtlFmt);
+    id<MTLRenderPipelineState> cached = nil;
+    id<MTLLibrary> lib = nil;
+    NMV2_LOCK(st) {
+        cached = st->_gmemPreloadPsos ? st->_gmemPreloadPsos[key] : nil;
+        lib = st->_gmemPreloadLib;
+    }
+    if (cached) return cached;
+    if (!lib) {
+        NSError *err = nil;
+        lib = [dev newLibraryWithSource:kNMV2GmemPreloadMslSource options:nil error:&err];
+        if (!lib) {
+            nm_v2_oslog_err("gmem_preload MSL compile failed: %s",
+                            err ? err.localizedDescription.UTF8String : "unknown");
+            return nil;
+        }
+        NMV2_LOCK(st) {
+            if (!st->_gmemPreloadLib) st->_gmemPreloadLib = lib;
+            lib = st->_gmemPreloadLib;
+        }
+    }
+    id<MTLFunction> vs = [lib newFunctionWithName:@"nm_gmem_preload_vs"];
+    id<MTLFunction> fs = [lib newFunctionWithName:[NSString stringWithFormat:@"nm_gmem_preload_fs%u", slot]];
+    if (!vs || !fs) return nil;
+    MTLRenderPipelineDescriptor *pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+    pdesc.vertexFunction = vs;
+    pdesc.fragmentFunction = fs;
+    pdesc.colorAttachments[slot].pixelFormat = mtlFmt;
+    pdesc.colorAttachments[slot].blendingEnabled = NO;
+    pdesc.colorAttachments[slot].writeMask = MTLColorWriteMaskAll;
+    NSError *perr = nil;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pdesc error:&perr];
+    if (!pso) {
+        nm_v2_oslog_err("gmem_preload PSO build failed slot=%u fmt=%lu: %s",
+                        slot, (unsigned long)mtlFmt, perr ? perr.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    NMV2_LOCK(st) {
+        if (!st->_gmemPreloadPsos) st->_gmemPreloadPsos = [[NSMutableDictionary alloc] init];
+        if (!st->_gmemPreloadPsos[key]) st->_gmemPreloadPsos[key] = pso;
+        cached = st->_gmemPreloadPsos[key];
+    }
+    return cached;
+}
+
 static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     if (__builtin_expect(!tex->_descPodValid && tex->_desc != nil, 0)) {
         MTLTextureDescriptor *d = tex->_desc;
@@ -25684,6 +25783,61 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
         }
     }
 
+    // Exact-rect 3D GMEM preload (mirrors Turnip tu_load_gmem_attachment -> load_3d_blit):
+    // Unpadded 1x Linear IOSurfaces (e.g. Safari 2650x1542 Canvas, height % 4 != 0) cannot use
+    // 16x4-aligned BLIT_EVENT_LOAD without faulting past IOSurfaceGetAllocSize(). Rewrite LOAD ->
+    // DONT_CARE and emit a 3-vertex fullscreen preload draw at pass start so the pass stays in
+    // GMEM + HW VSC + zero-DDR memoryless instead of downgrading to SYSMEM.
+    uint32_t gmemLinearPreloadMask = 0u;
+    id<MTLRenderPipelineState> gmemLinearPreloadPsos[8] = {};
+    {
+        static const bool sGmemLinearLoad = []() {
+            const char *e = getenv("NM_A830_GMEM_LINEAR_LOAD");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        NMV2DeviceState *plSt = _deviceState ? _deviceState : nm_v2_state(_device);
+        if (sGmemLinearLoad && plSt && nm_chip_is_gen8(plSt->_devInfo.chip_id) != 0 &&
+            !attachmentless && rp.render_mode == NM_RENDER_MODE_GMEM &&
+            rp.sample_count == 1u && renderArrayLen <= 1u) {
+            const uint32_t alignedW = (derivedWidth + 15u) & ~15u;
+            const uint32_t alignedH = (derivedHeight + 3u) & ~3u;
+            for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
+                NMV2Texture *tex = colorTextures[i];
+                if (!tex || rp.colors[i].load_action != NM_LOAD_ACTION_LOAD) continue;
+                if (tex->_layout != NM_LAYOUT_LINEAR || tex->_res.gpu_va == 0ULL ||
+                    (tex->_res.gpu_va & 63ULL) != 0ULL || tex->_bytesPerRow == 0u ||
+                    (tex->_bytesPerRow & 63u) != 0u) {
+                    continue;
+                }
+                const uint32_t bpp = nm_v2_gmem_linear_preload_bpp(tex->_nmPixelFormat);
+                if (bpp == 0u) continue;
+                const uint64_t rowBytes = (uint64_t)derivedWidth * (uint64_t)bpp;
+                const uint64_t minExactBytes =
+                    (uint64_t)(derivedHeight - 1u) * (uint64_t)tex->_bytesPerRow + rowBytes;
+                if ((uint64_t)tex->_bytesPerRow < rowBytes || tex->_res.size_bytes < minExactBytes) {
+                    continue;
+                }
+                const BOOL fastLoadSafe =
+                    ((derivedWidth % 16u) == 0u && (derivedHeight % 4u) == 0u) ||
+                    (tex->_iosurface == nullptr &&
+                     (uint64_t)tex->_bytesPerRow >= (uint64_t)alignedW * (uint64_t)bpp &&
+                     tex->_res.size_bytes >= (uint64_t)tex->_bytesPerRow * (uint64_t)alignedH);
+                if (fastLoadSafe) continue;
+                id<MTLRenderPipelineState> pso = nm_v2_get_gmem_preload_pso(
+                    _device, plSt, i, tex->_desc ? tex->_desc.pixelFormat : MTLPixelFormatInvalid);
+                if (pso) {
+                    gmemLinearPreloadPsos[i] = pso;
+                    gmemLinearPreloadMask |= (1u << i);
+                }
+            }
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                if ((gmemLinearPreloadMask & (1u << i)) != 0u) {
+                    rp.colors[i].load_action = NM_LOAD_ACTION_DONT_CARE;
+                }
+            }
+        }
+    }
+
     const int32_t rc = (hasVisDesc || hasSepStencil)
         ? nm_v2_batch_begin_render_pass_mrt_full(
               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
@@ -25831,6 +25985,24 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
                      rp.colors[0].load_action, rp.colors[0].store_action,
                      rp.colors[0].clear_value[0], rp.colors[0].clear_value[1],
                      rp.colors[0].clear_value[2], rp.colors[0].clear_value[3], resolveMask);
+    }
+    if (gmemLinearPreloadMask != 0u) {
+        enc->_inGmemPreloadDraw = YES;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            if ((gmemLinearPreloadMask & (1u << i)) == 0u) continue;
+            [enc setRenderPipelineState:gmemLinearPreloadPsos[i]];
+            [enc setFragmentTexture:colorTextures[i] atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        enc->_inGmemPreloadDraw = NO;
+        enc->_slots->fragmentTextures[0] = nil;
+        enc->_fsTexMaskLo = 0ULL;
+        enc->_fsBindlessDirty = YES;
+        enc->_hasEmittedFsBindless = NO;
+        enc->_lastFsBindlessPso = nil;
+        enc->_pipeline = nil;
+        enc->_requestedPipeline = nil;
+        enc->_pipelineStateDirty = NO;
     }
     return enc;
 }
@@ -31997,11 +32169,12 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                                                                   bindlessSlot, t]];
                     return NO;
                 }
-                if (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
-                    tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture) {
+                if (!_inGmemPreloadDraw &&
+                    (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
+                     tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture)) {
                     nm_v2_append_texture_accesses(_scratchPhysAcc, tex, texWritable);
                 }
-                const uint8_t tw = texWritable ? 1u : 0u;
+                const uint8_t tw = _inGmemPreloadDraw ? 2u : (texWritable ? 1u : 0u);
                 pushRef(tex->_res, tw);
                 if (tex->_plane1Res.token_id != 0) pushRef(tex->_plane1Res, tw);
                 return YES;
