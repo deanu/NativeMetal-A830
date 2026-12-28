@@ -6860,12 +6860,12 @@ impl PreparedVecs {
     }
 
     pub fn fits_pool_budget(&self) -> bool {
-        self.resources.capacity() <= 2048
-            && self.pending_cache_prep.capacity() <= 2048
-            && self.commands.capacity() <= 8192
-            && self.relocs.capacity() <= 16384
-            && self.fences.capacity() <= 256
-            && self.payload.capacity() <= 2 * 1024 * 1024
+        self.resources.capacity() <= 8192
+            && self.pending_cache_prep.capacity() <= 8192
+            && self.commands.capacity() <= 65536
+            && self.relocs.capacity() <= 65536
+            && self.fences.capacity() <= 512
+            && self.payload.capacity() <= 8 * 1024 * 1024
     }
 }
 

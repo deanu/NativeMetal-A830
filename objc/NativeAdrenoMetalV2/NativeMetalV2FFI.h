@@ -144,6 +144,9 @@ int32_t nm_v2_resource_alloc_with_layout(NmV2Device *dev, uint16_t kind, uint64_
                                          uint16_t layout, uint32_t width, uint32_t height,
                                          uint32_t stride_bytes, uint64_t host_import_addr,
                                          NmV2ResourceInfo *out_res);
+int32_t nm_v2_resource_alloc_memoryless(NmV2Device *dev, uint16_t kind, uint16_t pixel_format,
+                                        uint16_t layout, uint32_t width, uint32_t height,
+                                        uint32_t stride_bytes, NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
                                 uint32_t align_bytes, uint16_t pixel_format,
                                 uint16_t layout, uint32_t width, uint32_t height,

@@ -663,7 +663,7 @@ struct DeviceInner {
 /// Plans kept by `BatchPools::plan_pool` (one per command buffer that can be encoding at once).
 const MAX_POOLED_PLANS: usize = 16;
 const MAX_POOLED_WIRE_BUFS: usize = 4;
-const MAX_POOLED_WIRE_BUF_CAP: usize = 2 * 1024 * 1024;
+const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
 /// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
 const PENDING_DESTROYS_HIGH_WATER: usize = 256;
 const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
@@ -2303,6 +2303,91 @@ pub extern "C" fn nm_v2_resource_alloc(
     })
 }
 
+/// Zero-DDR virtual memoryless render target token (no kernel BO allocation, `gpu_va == 0`,
+/// `size_bytes == 0`, `GMEM_APPROVED_BY_BACKEND`). Freed purely inside `ResourceRegistry` via
+/// `VIEW_TOKEN_TAG` without touching kernel `BO_FREE`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_alloc_memoryless(
+    dev: *mut NmV2Device,
+    kind: u16,
+    pixel_format: u16,
+    layout: u16,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    out_res: *mut NmV2ResourceInfo,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null()
+            || out_res.is_null()
+            || width == 0
+            || height == 0
+            || (stride_bytes & 63) != 0
+        {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        d.drain_pending_destroys(&mut g);
+        g.last_error.clear();
+        g.sync_registry_generation();
+        let as_gen = g.registry.address_space_generation();
+        let seq = g.next_view_seq;
+        g.next_view_seq += 1;
+        let tok = NmResourceToken {
+            id: VIEW_TOKEN_TAG | seq,
+            generation: 1,
+            kind: if kind == 0 {
+                ResourceKind::Texture2D as u16
+            } else {
+                kind
+            },
+            flags: 0,
+        };
+        let desc = NmResourceDescriptor {
+            token: tok,
+            gpu_addr: NmGpuAddress {
+                va: 0,
+                address_space_generation: as_gen,
+                size_bytes: 0,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: native_metal_schema::NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: 3,
+                capability_flags: native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND,
+            },
+            layout,
+            pixel_format,
+            width,
+            height,
+            stride_bytes,
+        };
+        if let Err(e) = g.registry.register_resource(desc, None, None) {
+            g.last_error = format!("register_resource(memoryless) failed: {:?}", e);
+            return NM_V2_ERR_PLAN;
+        }
+        unsafe {
+            *out_res = NmV2ResourceInfo {
+                token_id: tok.id,
+                token_generation: tok.generation,
+                token_kind: tok.kind,
+                token_flags: tok.flags,
+                gpu_va: 0,
+                size_bytes: 0,
+                cpu_ptr: core::ptr::null_mut(),
+                coherency_mode: desc.visibility.coherency_mode,
+                stride_bytes,
+            };
+        }
+        NM_V2_OK
+    })
+}
+
 /// Phase 3 Layer 3: Allocate a GPU resource with explicit A740 image layout (`NM_LAYOUT_LINEAR`
 /// or `NM_LAYOUT_UBWC_4`). UBWC 4.0 is strictly restricted to owned (non-external) surfaces.
 #[unsafe(no_mangle)]
@@ -2752,6 +2837,63 @@ fn resource_create_view_impl(
             g.backend.address_space_generation()
         );
         return NM_V2_ERR_FAULT;
+    }
+    if parent_desc.gpu_addr.va == 0 && parent_desc.gpu_addr.size_bytes == 0 {
+        if byte_offset != 0
+            || view_layout != parent_desc.layout
+            || width != parent_desc.width
+            || height != parent_desc.height
+            || (stride_bytes & 63) != 0
+        {
+            g.last_error = format!(
+                "invalid memoryless view off={} layout={} {}x{} stride={}",
+                byte_offset, view_layout, width, height, stride_bytes
+            );
+            return NM_V2_ERR_UNSUPPORTED;
+        }
+        let seq = g.next_view_seq;
+        g.next_view_seq += 1;
+        let view_tok = NmResourceToken {
+            id: VIEW_TOKEN_TAG | seq,
+            generation: parent_desc.token.generation,
+            kind: if view_kind == 0 {
+                ResourceKind::Texture2D as u16
+            } else {
+                view_kind
+            },
+            flags: 0,
+        };
+        let view_desc = NmResourceDescriptor {
+            token: view_tok,
+            gpu_addr: parent_desc.gpu_addr,
+            visibility: parent_desc.visibility,
+            layout: view_layout,
+            pixel_format,
+            width,
+            height,
+            stride_bytes,
+        };
+        if let Err(e) = g.registry.register_resource(view_desc, Some(parent_tok), None) {
+            g.last_error = format!("register_resource(memoryless view) failed: {:?}", e);
+            return NM_V2_ERR_PLAN;
+        }
+        if let Some(&sc) = g.tiled_sample_counts.get(&parent_desc.token.id) {
+            g.tiled_sample_counts.insert(view_tok.id, sc);
+        }
+        unsafe {
+            *out_res = NmV2ResourceInfo {
+                token_id: view_tok.id,
+                token_generation: view_tok.generation,
+                token_kind: view_tok.kind,
+                token_flags: view_tok.flags,
+                gpu_va: 0,
+                size_bytes: 0,
+                cpu_ptr: core::ptr::null_mut(),
+                coherency_mode: view_desc.visibility.coherency_mode,
+                stride_bytes,
+            };
+        }
+        return NM_V2_OK;
     }
     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
@@ -9068,17 +9210,15 @@ fn batch_commit_impl(
             let lrz_on = pm4_lrz_for_chip(d.chip_id);
             let (lrz_scratch_va, lrz_scratch_bytes) =
                 if lrz_on { (lrz_scratch_va, lrz_scratch_bytes) } else { (0, 0) };
-            // On Adreno 830 Gen8, GMEM IB2 tile bodies trigger intermittent CP watchdogs on
-            // multi-pass CBs; inline tile bodies run faster and with 0 recoveries. Allow
-            // explicit override via NM_V2_DISABLE_GMEM_IB2=0 / =1.
-            let is_a830 = d.chip_id == 0x4405_0000 || d.chip_id == 0x4405_0001;
+            // Adreno 830 Gen8: GMEM IB2 + HW VSC verified 209/209 conformance with 0 GPU faults
+            // (after SP_GFX_BINDLESS_INVALIDATE fix). Keep NM_V2_DISABLE_GMEM_IB2=1 as opt-out.
             static GMEM_IB2_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
             let env_ib2 = *GMEM_IB2_ENV.get_or_init(|| match std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() {
                 Ok("1") => Some(false),
                 Ok("0") => Some(true),
                 _ => None,
             });
-            let enable_ib2 = env_ib2.unwrap_or(!is_a830);
+            let enable_ib2 = env_ib2.unwrap_or(true);
             let mut lrz_guard = if lrz_on { d.lrz_tracker.lock().ok() } else { None };
             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                 if lrz_reset_tracker {

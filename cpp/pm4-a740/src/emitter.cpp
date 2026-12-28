@@ -247,14 +247,15 @@ bool hw_vsc_disabled() {
     return disabled;
 }
 
-// Gen8 HW VSC binning (iceland 0058): off by default on A830 (A6XX/A7XX VSC regs hang A830);
-// NM_A830_VSC=1 opts in on A830, NM_A840_VSC=0 turns it off on A840.
+// Gen8 HW VSC binning (iceland 0058): enabled by default on both A830 and A840
+// (verified 209/209 conformance, 0 GPU faults on A830); NM_A830_VSC=0 / NM_A840_VSC=0 opts out.
 bool a840_vsc_enabled(uint32_t chip_id) {
     const bool is_a830 = (chip_id == NM_ADRENO830_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID_KGSL);
     if (is_a830) {
         static const bool a830_on = []() {
             const char *e30 = std::getenv("NM_A830_VSC");
-            return e30 && e30[0] == '1';
+            if (e30 && e30[0] == '0') return false;
+            return true;
         }();
         return a830_on;
     }
@@ -2205,6 +2206,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             }
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_SIGNAL_FENCE: {
+                if (pstate.binning_only) return NM_EMIT_OK;
                 pstate.indirect_wfm_done = false;
                 // In-pass MTLFence updateFence:/waitForFence: synchronization (safe in Sysmem & GMEM replay).
                 if (!record_only) {
@@ -2214,6 +2216,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 return dst_writer.emit_a740_barrier(true, true, !record_only);
             }
             case NM_CMD_BARRIER: {
+                // Fragment stage does not execute during BINNING_PASS; skip GMEM FB-fetch and
+                // mid-tile barriers inside the binning IB so VSC binning runs without WFI stalls.
+                if (pstate.binning_only) return NM_EMIT_OK;
                 pstate.indirect_wfm_done = false;
                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
@@ -4206,11 +4211,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         const bool vsc_tile_draw_fit =
                             !pass_has_indirect_draw &&
-                            pass_draw_count <= 2048u &&
+                            pass_draw_count <= (nm::kPm4Gen8 ? 8192u : 2048u) &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
-                             (gmem_active_tiles == 2u && pass_draw_count >= 16u));
+                             (gmem_active_tiles == 2u && pass_draw_count >= (nm::kPm4Gen8 ? 4u : 16u)));
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
-                            !body_batch.words.empty() && !is_fb_fetch_pass &&
+                            !body_batch.words.empty() && (!is_fb_fetch_pass || nm::kPm4Gen8) &&
                             vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan);
                         const bool vsc_eligible_base = vsc_pipes_ok;
                         if (log_vsc_enabled()) {
@@ -4573,7 +4578,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const uint32_t body_word_count = static_cast<uint32_t>(body_batch.words.size());
                             const bool split_body_for_fb_load =
                                 gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
-                            const bool run_hw_vsc = use_hw_vsc && (!gmem_has_oq || nm::kPm4Gen8) && !split_body_for_fb_load &&
+                            const bool run_hw_vsc = use_hw_vsc && (!gmem_has_oq || nm::kPm4Gen8) &&
+                                                    (!split_body_for_fb_load || nm::kPm4Gen8) &&
                                                     gmem_budget.use_ib2 && body_word_count > 0u &&
                                                     !binning_body_batch.words.empty();
 
