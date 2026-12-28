@@ -37,7 +37,7 @@ const MAX_CACHE_LINKED_HASHES: u32 = 4096;
 
 /// Desktop macOS IB emission limits matching Adreno 740/750 CP_INDIRECT_BUFFER (20-bit dword count)
 /// and XNU NativeAdrenoUserClient (SubmitMaxIbBytes = 0xfffff * 4 = ~4 MiB per IB segment).
-const DESKTOP_MAX_DWORDS_PER_IB: u32 = 2_000_000; // ~7.6 MiB per IB segment (multi-chunk IB2 <= 0xFFFFF each)
+const DESKTOP_MAX_DWORDS_PER_IB: u32 = 3_000_000; // ~11.4 MiB IB1+IB2 BO (IB1 <= 0xFFFFF, IB2 chunked <= 0xD0000)
 const DESKTOP_MAX_BO_REFS_PER_IB: u32 = 65_536;
 const DESKTOP_MAX_RELOCS_PER_IB: u32 = 1_048_576;
 #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]

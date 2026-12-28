@@ -11535,6 +11535,25 @@ struct NMV2SingleSampleResolveCopy {
             }
             return false;
         }
+        static inline uint64_t sparseKey(const void *data, const uint64_t mask[4]) {
+            // Hash the first 16 bytes (VA + header) of every active slot in L1 stack scratch.
+            // Avoids nm_slice_prefix() returning 0 whenever slot 0 is unbound (which forced 4
+            // GPU-arena memcmps on every single draw!).
+            uint64_t h = 0x9E3779B97F4A7C15ULL ^ mask[0] ^ (mask[1] * 0xBF58476D1CE4E5B9ULL) ^
+                         (mask[2] * 0x94D049BB133111EBULL) ^ (mask[3] * 0x517CC1B727220A95ULL);
+            const uint8_t *base = (const uint8_t *)data;
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                uint64_t bits = mask[w];
+                while (bits != 0ULL) {
+                    const uint32_t b = (uint32_t)__builtin_ctzll(bits);
+                    bits &= (bits - 1ULL);
+                    const uint64_t *p = (const uint64_t *)(base + (size_t)((w << 6u) | b) * (size_t)NM_A740_BINDLESS_DESC_BYTES);
+                    h ^= p[0] + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+                    h ^= p[1] + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+                }
+            }
+            return h;
+        }
         bool lookupMaskedWithKey(const void *data, size_t length, const uint64_t mask[4],
                                  uint64_t key,
                                  __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
@@ -11569,7 +11588,7 @@ struct NMV2SingleSampleResolveCopy {
         }
         bool lookupMasked(const void *data, size_t length, const uint64_t mask[4],
                           __unsafe_unretained NMV2TransientBO **bo, uint64_t *offset) const {
-            return lookupMaskedWithKey(data, length, mask, nm_slice_prefix(data, length, mask), bo, offset);
+            return lookupMaskedWithKey(data, length, mask, sparseKey(data, mask), bo, offset);
         }
         void remember(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length) {
             entries[next] = {bo, offset, length, {}, false, nm_slice_prefix(data, length)};
@@ -11581,7 +11600,7 @@ struct NMV2SingleSampleResolveCopy {
             next = (next + 1u) & 3u;
         }
         void rememberMasked(const void *data, NMV2TransientBO *bo, uint64_t offset, size_t length, const uint64_t mask[4]) {
-            rememberMaskedWithKey(bo, offset, length, mask, nm_slice_prefix(data, length, mask));
+            rememberMaskedWithKey(bo, offset, length, mask, sparseKey(data, mask));
         }
     } _fragmentDataCache, _tableCache[2];
     uint32_t _fsDirtyBufMask;
@@ -32131,7 +32150,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                         va = chosenTbuf->_res.gpu_va + chosenOff;
                     }
                     slotVAs[slot] = va;
-                    const NmEmitStatus pst = (isUbo && chosenBuf)
+                    // Fast path: 16B-aligned UBO skips __weak _cmdBuf->_device load + ARC retains/releases.
+                    const NmEmitStatus pst = (isUbo && chosenBuf && (va & 15ULL) != 0ULL)
                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
                                                   nullptr, YES)
@@ -32295,7 +32315,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                     }
                     effMask[w] = m;
                 }
-                const uint64_t cacheKey = nm_slice_prefix(scratch, poolBytes, effMask);
+                const uint64_t cacheKey = SliceCache::sparseKey(scratch, effMask);
                 if (!_tableCache[bindlessSlot].lookupMaskedWithKey(scratch, poolBytes, effMask, cacheKey, &descPool, &descPoolOff)) {
                     // sparseCache guarantees every reflected & written slot in effMask was zeroed
                     // or written in `scratch` and is copied below; skip redundant full-slice memset.

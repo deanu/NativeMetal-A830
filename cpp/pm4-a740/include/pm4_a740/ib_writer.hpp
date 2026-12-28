@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "native_metal/command_batch.h"
@@ -358,7 +359,9 @@ public:
 
     // Finalize current segment and move out completed SegmentedBatch.
     NmEmitStatus finish(SegmentedBatch &out);
-    [[nodiscard]] uint32_t current_word_count() const { return static_cast<uint32_t>(batch_.words.size()); }
+    [[nodiscard]] uint32_t current_word_count() const {
+        return static_cast<uint32_t>(batch_.words.size()) + stage_n_;
+    }
 
 private:
     static constexpr uint32_t kPostBarrierReserveDwords = 24;
@@ -414,8 +417,61 @@ private:
     uint32_t current_segment_bo_refs() const;
     uint32_t current_segment_relocs() const;
 
+    static constexpr uint32_t kStageCap = 1024u;
+    void flush_stage() {
+        if (stage_n_ != 0u) {
+            batch_.words.insert(batch_.words.end(), stage_, stage_ + stage_n_);
+            stage_n_ = 0u;
+        }
+    }
+    inline void stage_write2(uint32_t w0, uint32_t w1) {
+        if (stage_n_ + 2u > kStageCap) flush_stage();
+        uint32_t *p = stage_ + stage_n_;
+        p[0] = w0;
+        p[1] = w1;
+        stage_n_ += 2u;
+    }
+    inline void stage_write3(uint32_t w0, uint32_t w1, uint32_t w2) {
+        if (stage_n_ + 3u > kStageCap) flush_stage();
+        uint32_t *p = stage_ + stage_n_;
+        p[0] = w0;
+        p[1] = w1;
+        p[2] = w2;
+        stage_n_ += 3u;
+    }
+    inline void stage_write_hdr_payload(uint32_t hdr, const uint32_t *payload, uint32_t count) {
+        const uint32_t total = 1u + count;
+        if (total <= kStageCap) {
+            if (stage_n_ + total > kStageCap) flush_stage();
+            uint32_t *p = stage_ + stage_n_;
+            p[0] = hdr;
+            if (count != 0u) {
+                std::memcpy(p + 1, payload, static_cast<size_t>(count) * sizeof(uint32_t));
+            }
+            stage_n_ += total;
+        } else {
+            flush_stage();
+            batch_.words.push_back(hdr);
+            if (count != 0u) {
+                batch_.words.insert(batch_.words.end(), payload, payload + count);
+            }
+        }
+    }
+    inline void stage_write_raw(const uint32_t *words, uint32_t count) {
+        if (count <= kStageCap) {
+            if (stage_n_ + count > kStageCap) flush_stage();
+            std::memcpy(stage_ + stage_n_, words, static_cast<size_t>(count) * sizeof(uint32_t));
+            stage_n_ += count;
+        } else {
+            flush_stage();
+            batch_.words.insert(batch_.words.end(), words, words + count);
+        }
+    }
+
     IbLimits limits_;
     SegmentedBatch batch_;
+    uint32_t stage_[kStageCap]{};
+    uint32_t stage_n_ = 0u;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool in_barrier_emit_ = false;

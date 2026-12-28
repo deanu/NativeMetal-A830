@@ -2722,52 +2722,33 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2 / vsc_r6: 4-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
-        let mut last_res: [((u64, u32), u32); 4] = [((0, 0), 0); 4];
+        // vsc_r9: 16-slot direct-mapped cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens
+        // (4 slots thrashed on draws touching 7+ unique tokens).
+        let mut last_res: [((u64, u32), u32); 16] = [((0, 0), 0); 16];
         let mut ensure_res = |tok: NmResourceToken,
                               resources: &mut Vec<NmResourceDescriptor>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             let key = (tok.id, tok.generation);
             if key.0 != 0 {
-                if last_res[0].0 == key {
-                    return Ok(last_res[0].1);
-                }
-                if last_res[1].0 == key {
-                    last_res.swap(0, 1);
-                    return Ok(last_res[0].1);
-                }
-                if last_res[2].0 == key {
-                    let hit = last_res[2];
-                    last_res[2] = last_res[1];
-                    last_res[1] = last_res[0];
-                    last_res[0] = hit;
-                    return Ok(hit.1);
-                }
-                if last_res[3].0 == key {
-                    let hit = last_res[3];
-                    last_res[3] = last_res[2];
-                    last_res[2] = last_res[1];
-                    last_res[1] = last_res[0];
-                    last_res[0] = hit;
-                    return Ok(hit.1);
+                let slot = last_res[(key.0 as usize) & 15];
+                if slot.0 == key {
+                    return Ok(slot.1);
                 }
             }
             if let Some(&idx) = map.get(&key) {
-                last_res[3] = last_res[2];
-                last_res[2] = last_res[1];
-                last_res[1] = last_res[0];
-                last_res[0] = (key, idx);
+                if key.0 != 0 {
+                    last_res[(key.0 as usize) & 15] = (key, idx);
+                }
                 return Ok(idx);
             }
             let managed = registry.get_live(tok)?;
             let idx = resources.len() as u32;
             resources.push(managed.descriptor);
             map.insert(key, idx);
-            last_res[3] = last_res[2];
-            last_res[2] = last_res[1];
-            last_res[1] = last_res[0];
-            last_res[0] = (key, idx);
+            if key.0 != 0 {
+                last_res[(key.0 as usize) & 15] = (key, idx);
+            }
             Ok(idx)
         };
 
@@ -2965,7 +2946,7 @@ impl CommandPlan {
         // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
         let pass_flags = &mut scratch.pass_flags;
-        {
+        let pre_used_colors: Vec<u8> = {
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
             let mut scan_uav_w = false;
@@ -2981,54 +2962,38 @@ impl CommandPlan {
                     })
                     .unwrap_or((0, 0))
             };
-            let mut va_cache: [(u64, u64, u64); 8] = [(0, 0, 0); 8];
-            let mut va_cache_len: usize = 0;
-            let mut va_cache_next: usize = 0;
+            let mut va_cache: [(u64, u64, u64); 16] = [(0, 0, 0); 16];
             let mut safe_tok_pass: u32 = 0;
-            let mut safe_toks: [u64; 4] = [0; 4];
-            let mut safe_tok_next: usize = 0;
+            let mut safe_toks: [u64; 32] = [0; 32];
             let mut matches_target = |pid: u32, tok: NmResourceToken, targets: &[(u64, u64, u64)]| -> bool {
                 if targets.is_empty() {
                     return false;
                 }
+                let sidx = (tok.id as usize) & 31;
                 if safe_tok_pass == pid {
-                    if tok.id == safe_toks[0]
-                        || tok.id == safe_toks[1]
-                        || tok.id == safe_toks[2]
-                        || tok.id == safe_toks[3]
-                    {
+                    if tok.id != 0 && safe_toks[sidx] == tok.id {
                         return false;
                     }
                 } else {
                     safe_tok_pass = pid;
-                    safe_toks = [0; 4];
-                    safe_tok_next = 0;
+                    safe_toks = [0; 32];
                 }
                 if targets.iter().any(|&(tid, _, _)| tok.id == tid) {
                     return true;
                 }
-                let (va, end) = 'va_lookup: {
-                    for entry in &va_cache[..va_cache_len] {
-                        if entry.0 == tok.id {
-                            break 'va_lookup (entry.1, entry.2);
-                        }
-                    }
+                let vidx = (tok.id as usize) & 15;
+                let (va, end) = if tok.id != 0 && va_cache[vidx].0 == tok.id {
+                    (va_cache[vidx].1, va_cache[vidx].2)
+                } else {
                     let res = token_va_range(tok);
                     if tok.id != 0 {
-                        if va_cache_len < va_cache.len() {
-                            va_cache[va_cache_len] = (tok.id, res.0, res.1);
-                            va_cache_len += 1;
-                        } else {
-                            va_cache[va_cache_next] = (tok.id, res.0, res.1);
-                            va_cache_next = (va_cache_next + 1) & 7;
-                        }
+                        va_cache[vidx] = (tok.id, res.0, res.1);
                     }
                     res
                 };
                 if va == 0 || end <= va {
                     if tok.id != 0 {
-                        safe_toks[safe_tok_next] = tok.id;
-                        safe_tok_next = (safe_tok_next + 1) & 3;
+                        safe_toks[sidx] = tok.id;
                     }
                     return false;
                 }
@@ -3036,13 +3001,30 @@ impl CommandPlan {
                     .iter()
                     .any(|&(_, tva, tend)| tva != 0 && tend > tva && va < tend && tva < end);
                 if !hit && tok.id != 0 {
-                    safe_toks[safe_tok_next] = tok.id;
-                    safe_tok_next = (safe_tok_next + 1) & 3;
+                    safe_toks[sidx] = tok.id;
                 }
                 hit
             };
             let arenas = &self.arenas;
+            let pass_draw_counts = &mut scratch.pass_draw_counts;
+            let fuse_single_scan = arenas.pass_descs.len() < 2;
+            let mut single_scan_used_colors: Vec<u8> = Vec::new();
             for op in &self.ops {
+                if fuse_single_scan && scan_pid != 0 {
+                    let draws = match op {
+                        PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
+                        | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => *draw_count,
+                        op if is_draw_op(op) => 1,
+                        _ => 0,
+                    };
+                    if draws != 0 {
+                        let idx = scan_pid as usize;
+                        if idx >= pass_draw_counts.len() {
+                            pass_draw_counts.resize(idx + 1, 0);
+                        }
+                        pass_draw_counts[idx] = pass_draw_counts[idx].saturating_add(draws);
+                    }
+                }
                 match op {
                     PlannedOp::BeginPass { pass_id, desc, .. } => {
                         scan_pid = *pass_id;
@@ -3182,9 +3164,38 @@ impl CommandPlan {
                         }
                     }
                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
-                        let pso = &arenas.render_pipelines[*pipeline as usize].pso;
+                        let rp_entry = &arenas.render_pipelines[*pipeline as usize];
+                        let pso = &rp_entry.pso;
                         if ((pso.fs_flags >> 8) & 0xFF) != 0 {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
+                        }
+                        if fuse_single_scan {
+                            let mut used = ((pso.fs_flags >> 8) & 0xFF) as u8;
+                            let const_out = rp_entry.ext2.map_or(0u32, |e| e.reserved0);
+                            if let Some(ref ext) = rp_entry.mrt_ext {
+                                for i in 0..(ext.mrt_count.min(8) as usize) {
+                                    let m = &ext.mrts[i];
+                                    let has_const = ((const_out >> (i * 4)) & 0xF) != 0;
+                                    if m.pixel_format != PixelFormat::None as u16
+                                        && (m.color_write_mask & 0xF) != 0
+                                        && (m.ps_output_regid < 0xFC || has_const)
+                                    {
+                                        used |= 1u8 << i;
+                                    }
+                                }
+                            } else if pso.mrt0_format != PixelFormat::None as u16
+                                && (pso.color_write_mask & 0xF) != 0
+                                && (pso.ps_output_regid < 0xFC || (const_out & 0xF) != 0)
+                            {
+                                used |= 1u8;
+                            }
+                            if used != 0 {
+                                let idx = scan_pid as usize;
+                                if idx >= single_scan_used_colors.len() {
+                                    single_scan_used_colors.resize(idx + 1, 0);
+                                }
+                                single_scan_used_colors[idx] |= used;
+                            }
                         }
                     }
                     PlannedOp::ExplicitBarrier { fb_fetch_only, .. } if scan_pid != 0 => {
@@ -3193,6 +3204,13 @@ impl CommandPlan {
                         // ([[color(0..7)]]) can remain in GMEM + IB2 on 1x color passes!
                         if *fb_fetch_only {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
+                            if fuse_single_scan {
+                                let idx = scan_pid as usize;
+                                if idx >= single_scan_used_colors.len() {
+                                    single_scan_used_colors.resize(idx + 1, 0);
+                                }
+                                single_scan_used_colors[idx] |= 1u8;
+                            }
                         } else {
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_MIDPASS_BARRIER);
                         }
@@ -3200,7 +3218,8 @@ impl CommandPlan {
                     _ => {}
                 }
             }
-        }
+            single_scan_used_colors
+        };
         let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
         let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
 
@@ -3209,7 +3228,8 @@ impl CommandPlan {
         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
-        if allow_gmem_batch && self.arenas.pass_descs.len() >= 2 {
+        let ran_second_scan = self.arenas.pass_descs.len() >= 2;
+        if allow_gmem_batch && ran_second_scan {
             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
                 &mut self.ops,
                 &mut self.arenas,
@@ -3227,12 +3247,11 @@ impl CommandPlan {
                 self.max_ib_relocs,
             );
         }
-        // Draws & touched color attachments per pass after fusion (an indirect draw counts its
-        // maximum draw count), for single-draw Load+Store SYSMEM routing and RenderPass::leaveOutUnused
-        // (dropping Core Animation's untouched memoryless secondary color attachments).
+        // Draws & touched color attachments per pass after fusion (already collected during Scan #1
+        // when pass_descs.len() < 2 so single-pass batches avoid a redundant 100K-op pass!).
         let pass_draw_counts = &mut scratch.pass_draw_counts;
-        let mut pass_used_colors: Vec<u8> = Vec::new();
-        {
+        let mut pass_used_colors: Vec<u8> = pre_used_colors;
+        if ran_second_scan {
             let mut scan_pid: u32 = 0;
             for op in &self.ops {
                 match op {
@@ -3571,16 +3590,18 @@ impl CommandPlan {
                             let mut coalesced_dst = 0u32;
                             let mut coalesced_flush = false;
                             let mut coalesced_inv = false;
-                            visit_hoist_targets(&mut |tok, stg, acc| {
-                                if let Some(req) =
-                                    hazards.peek_prior_access(registry, tok, stg, acc)
-                                {
-                                    coalesced_src |= req.src_stages;
-                                    coalesced_dst |= req.dst_stages;
-                                    coalesced_flush |= req.flush_gpu_writes;
-                                    coalesced_inv |= req.invalidate_gpu_reads;
-                                }
-                            });
+                            if !hazards.is_empty() {
+                                visit_hoist_targets(&mut |tok, stg, acc| {
+                                    if let Some(req) =
+                                        hazards.peek_prior_access(registry, tok, stg, acc)
+                                    {
+                                        coalesced_src |= req.src_stages;
+                                        coalesced_dst |= req.dst_stages;
+                                        coalesced_flush |= req.flush_gpu_writes;
+                                        coalesced_inv |= req.invalidate_gpu_reads;
+                                    }
+                                });
+                            }
                             if coalesced_src != 0 {
                                 visit_hoist_targets(&mut |tok, stg, acc| {
                                     let _ = hazards.sync_prior_access(registry, tok, stg, acc);

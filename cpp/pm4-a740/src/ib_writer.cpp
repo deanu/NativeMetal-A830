@@ -196,8 +196,12 @@ NmEmitStatus IbWriter::claim_ib1_words(uint32_t count) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     auto &seg = batch_.segments.back();
-    const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + count,
-                                               current_segment_ib2_dwords_);
+    const uint64_t next_ib1 = static_cast<uint64_t>(seg.word_count) + count;
+    // Kernel NativeAdrenoSubmit enforces SubmitMaxIbBytes = 0xFFFFF * 4 on real IB1 submissions.
+    if (limits_.emit_ib1_preamble && next_ib1 > 0xFFFFFULL) {
+        return NM_EMIT_ERR_OUT_OF_CAPACITY;
+    }
+    const uint64_t next_bo = segment_bo_dwords(next_ib1, current_segment_ib2_dwords_);
     if (next_bo > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
@@ -216,13 +220,14 @@ bool IbWriter::last_pkt_was_wfi() const {
 
 void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
     if (count == 0u) return;
-    batch_.words.insert(batch_.words.end(), words, words + count);
+    stage_write_raw(words, count);
 }
 
 NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     if (batch_.segments.size() >= limits_.max_segments) {
         return NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED;
     }
+    flush_stage();
     NmIbSegmentDesc seg{};
     seg.ib_index = static_cast<uint32_t>(batch_.segments.size());
     seg.word_offset = static_cast<uint32_t>(batch_.words.size());
@@ -387,10 +392,11 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         (compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u)) +
         (has_gfx_bl ? 26u : 0u);
     const uint32_t post_ovh = post_barrier_reserve_dwords();
-    const uint64_t min_fresh_bo = segment_bo_dwords(
-        static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh,
-        extra_ib2_pad);
-    if (min_fresh_bo > limits_.max_dwords_per_ib ||
+    const uint64_t ib1_cap = limits_.emit_ib1_preamble ? 0xFFFFFULL : limits_.max_dwords_per_ib;
+    const uint64_t min_fresh_ib1 = static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh;
+    const uint64_t min_fresh_bo = segment_bo_dwords(min_fresh_ib1, extra_ib2_pad);
+    if (min_fresh_ib1 > ib1_cap ||
+        min_fresh_bo > limits_.max_dwords_per_ib ||
         new_bo_refs > limits_.max_bo_refs_per_ib ||
         new_relocs > limits_.max_relocs_per_ib) {
         return in_pass() ? NM_EMIT_ERR_UNSPLITTABLE_PASS : NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -401,13 +407,15 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (st != NM_EMIT_OK) return st;
     }
 
+    const uint64_t next_ib1 = static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_ovh;
     const uint64_t next_bo_dw = segment_bo_dwords(
-        static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_ovh,
+        next_ib1,
         static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
     const uint64_t next_bo = static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs;
     const uint64_t next_rel = static_cast<uint64_t>(current_segment_relocs()) + new_relocs;
 
-    const bool exceeds = (next_bo_dw > limits_.max_dwords_per_ib) ||
+    const bool exceeds = (next_ib1 > ib1_cap) ||
+                         (next_bo_dw > limits_.max_dwords_per_ib) ||
                          (next_bo > limits_.max_bo_refs_per_ib) ||
                          (next_rel > limits_.max_relocs_per_ib);
 
@@ -416,10 +424,9 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (in_pass()) {
             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
         }
-        const uint64_t fresh_bo_dw = segment_bo_dwords(
-            static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + post_ovh,
-            extra_ib2_pad);
-        if (fresh_bo_dw > limits_.max_dwords_per_ib) {
+        const uint64_t fresh_ib1 = static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + post_ovh;
+        const uint64_t fresh_bo_dw = segment_bo_dwords(fresh_ib1, extra_ib2_pad);
+        if (fresh_ib1 > ib1_cap || fresh_bo_dw > limits_.max_dwords_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
         }
         NmEmitStatus st = close_current_segment(true);
@@ -427,10 +434,12 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         st = open_segment(true);
         if (st != NM_EMIT_OK) return st;
         // Re-check after state restore overhead on the fresh segment.
+        const uint64_t after_ib1 = static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_ovh;
         const uint64_t after_bo_dw = segment_bo_dwords(
-            static_cast<uint64_t>(current_segment_dwords()) + worst_case_dwords + post_ovh,
+            after_ib1,
             static_cast<uint64_t>(current_segment_ib2_dwords()) + extra_ib2_pad);
-        if (after_bo_dw > limits_.max_dwords_per_ib ||
+        if (after_ib1 > ib1_cap ||
+            after_bo_dw > limits_.max_dwords_per_ib ||
             static_cast<uint64_t>(current_segment_bo_refs()) + new_bo_refs > limits_.max_bo_refs_per_ib ||
             static_cast<uint64_t>(current_segment_relocs()) + new_relocs > limits_.max_relocs_per_ib) {
             return NM_EMIT_ERR_OUT_OF_CAPACITY;
@@ -761,8 +770,8 @@ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t 
     }
     const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
-    batch_.words.insert(batch_.words.end(), values, values + count);
+    stage_write_hdr_payload(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)),
+                            values, count);
     return NM_EMIT_OK;
 }
 
@@ -776,11 +785,8 @@ NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
     }
     const NmEmitStatus st = claim_ib1_words(2u);
     if (st != NM_EMIT_OK) return st;
-    const uint32_t w[2] = {
-        pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u),
-        static_cast<uint32_t>(reg.value & 0xFFFFFFFFu),
-    };
-    batch_.words.insert(batch_.words.end(), w, w + 2);
+    stage_write2(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u),
+                 static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
     return NM_EMIT_OK;
 }
 
@@ -791,12 +797,9 @@ NmEmitStatus IbWriter::emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
     const uint64_t combined = value | reg_lo.value;
     const NmEmitStatus st = claim_ib1_words(3u);
     if (st != NM_EMIT_OK) return st;
-    const uint32_t w[3] = {
-        pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u),
-        static_cast<uint32_t>(combined & 0xFFFFFFFFu),
-        static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu),
-    };
-    batch_.words.insert(batch_.words.end(), w, w + 3);
+    stage_write3(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u),
+                 static_cast<uint32_t>(combined & 0xFFFFFFFFu),
+                 static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
     return NM_EMIT_OK;
 }
 
@@ -898,10 +901,8 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
     }
     const NmEmitStatus st = claim_ib1_words(1u + count);
     if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
-    if (count > 0u) {
-        batch_.words.insert(batch_.words.end(), payload, payload + count);
-    }
+    stage_write_hdr_payload(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)),
+                            payload, count);
     last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);  // W12 G11
     return NM_EMIT_OK;
 }
@@ -929,8 +930,9 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     const uint32_t total_dwords = 1u + static_cast<uint32_t>(count * 2u);
     auto &seg = batch_.segments.back();
-    if (segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + total_dwords,
-                          current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
+    const uint64_t next_ib1 = static_cast<uint64_t>(seg.word_count) + total_dwords;
+    if ((limits_.emit_ib1_preamble && next_ib1 > 0xFFFFFULL) ||
+        segment_bo_dwords(next_ib1, current_segment_ib2_dwords_) > limits_.max_dwords_per_ib) {
         return NM_EMIT_ERR_OUT_OF_CAPACITY;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -943,15 +945,17 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
     }
     const uint32_t hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_CONTEXT_REG_BUNCH),
                                       static_cast<uint16_t>(count * 2u));
-    if (count <= 32u) {
-        uint32_t tmp[1u + 64u];
-        tmp[0] = hdr;
+    if (total_dwords <= kStageCap) {
+        if (stage_n_ + total_dwords > kStageCap) flush_stage();
+        uint32_t *dst = stage_ + stage_n_;
+        *dst++ = hdr;
         for (size_t i = 0; i < count; ++i) {
-            tmp[1u + i * 2u] = reg_vals[i].first;
-            tmp[2u + i * 2u] = reg_vals[i].second;
+            *dst++ = reg_vals[i].first;
+            *dst++ = reg_vals[i].second;
         }
-        batch_.words.insert(batch_.words.end(), tmp, tmp + total_dwords);
+        stage_n_ += total_dwords;
     } else {
+        flush_stage();
         batch_.words.reserve(batch_.words.size() + total_dwords);
         batch_.words.push_back(hdr);
         for (size_t i = 0; i < count; ++i) {
@@ -2327,6 +2331,7 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
         NmEmitStatus st = close_current_segment(true);
         if (st != NM_EMIT_OK) return st;
     }
+    flush_stage();
     out = std::move(batch_);
     return NM_EMIT_OK;
 }

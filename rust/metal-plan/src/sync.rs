@@ -1260,6 +1260,11 @@ impl HazardTracker {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.root_states.is_empty() && self.heap_states.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.root_states.clear();
         self.domain_cache = [None; 16];
