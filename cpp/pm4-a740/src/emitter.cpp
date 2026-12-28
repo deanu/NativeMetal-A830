@@ -2755,6 +2755,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                     NmA740GmemTilePlan plan{};
                     uint32_t gmem_end_ci = hdr.command_count;
                     bool layer_stack = false;
+                    uint32_t pre_fb_fetch_mask = 0u;
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
@@ -2824,12 +2825,13 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             const char *e = getenv("NATIVE_METAL_PREFER_SYSMEM_1X");
                             return e && e[0] != '\0' && e[0] != '0';
                         }();
+                        pre_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, gmem_end_ci);
                         if (!sPreferGmemTiled1xEarly &&
                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
                             !raster_order_feedback &&
                             can_fallback_to_sysmem(rp)) {
                             const bool is_a750_chip = (limits.chip_id == NM_ADRENO750_CHIP_ID);
-                            bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
+                            bool has_fb_fetch = (pre_fb_fetch_mask != 0u);
                             bool has_scissor_cmd = false;
                             uint32_t early_draw_count = 0u;
 #if NM_PM4_GEN8
@@ -3132,7 +3134,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         limits.chip_id != NM_ADRENO840_CHIP_ID &&
                         (raster_order_feedback || (rp.sample_count ? rp.sample_count : 1u) != 1u) &&
                         can_fallback_to_sysmem(rp)) {
-                        bool a830_fbf = scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u;
+                        bool a830_fbf = (pre_fb_fetch_mask != 0u);
                         uint32_t fbf_draws = 0u;
                         for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
                             const uint16_t op = commands[j].opcode;
@@ -3208,7 +3210,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                         bool use_vsc_fb_desc_va = false;
                         uint32_t pre_fb_tex_count = 0u;
                         if (fb_desc_vsc_va != 0ULL) {
-                            const uint32_t pre_fb_mask = scan_pass_fb_fetch_mask(ci, end_ci);
+                            const uint32_t pre_fb_mask = pre_fb_fetch_mask;
                             if (pre_fb_mask != 0u) {
                                 std::vector<uint32_t> tmp_fb_desc;
                                 if (pack_fb_fetch_descriptors(rp, &plan, pre_fb_mask, tmp_fb_desc, pre_fb_tex_count) &&
@@ -3256,7 +3258,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             rp.has_depth_stencil &&
                             rp.depth_stencil.va != 0ULL &&
                             rp.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
-                            scan_pass_fb_fetch_mask(ci, end_ci) == 0u) {
+                            pre_fb_fetch_mask == 0u) {
                             const auto &ds = rp.depth_stencil;
                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
                                 gmem_lrz_eligible = true;
@@ -4144,7 +4146,6 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             uint32_t ux0 = rp.render_width, uy0 = rp.render_height, ux1 = 0u, uy1 = 0u;
                             uint32_t draws = 0u;
                             for (const auto &sp : fused_spans) {
-                                if (pass_body_unsafe_for_multitile_gmem(sp.first, sp.second)) return out;
                                 bool sc_valid = false;
                                 bool skipped_preload_draw = false;
                                 uint32_t sx0 = 0u, sy0 = 0u, sx1 = 0u, sy1 = 0u;
@@ -4196,6 +4197,14 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                                 uy0 = std::min(uy0, sy0);
                                                 ux1 = std::max(ux1, sx1);
                                                 uy1 = std::max(uy1, sy1);
+                                                // Once the union already covers the entire render
+                                                // target, scissor clipping cannot drop any tiles;
+                                                // exit early instead of scanning tens of thousands
+                                                // of remaining commands.
+                                                if (ux0 == 0u && uy0 == 0u &&
+                                                    ux1 >= rp.render_width && uy1 >= rp.render_height) {
+                                                    return out;
+                                                }
                                             }
                                             break;
                                         case NM_CMD_NOP:
@@ -4218,16 +4227,25 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                 }
                             }
                             if (draws == 0u || ux0 >= ux1 || uy0 >= uy1) return out;
-                            out.active = true;
-                            out.rect.x0 = ux0 & ~(align_w - 1u);
-                            out.rect.y0 = uy0 & ~(align_h - 1u);
-                            out.rect.x1 = std::min((ux1 + align_w - 1u) & ~(align_w - 1u), plan.resolve_w_aligned);
-                            out.rect.y1 = std::min((uy1 + align_h - 1u) & ~(align_h - 1u), plan.resolve_h_aligned);
+                            const NmA740GmemClipRect cand_rect{
+                                ux0 & ~(align_w - 1u),
+                                uy0 & ~(align_h - 1u),
+                                std::min((ux1 + align_w - 1u) & ~(align_w - 1u), plan.resolve_w_aligned),
+                                std::min((uy1 + align_h - 1u) & ~(align_h - 1u), plan.resolve_h_aligned),
+                            };
+                            uint32_t cand_tiles = 0u;
                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
                                 for (uint32_t tx = 0; tx < plan.tile_count_x; ++tx) {
-                                    if (gmem_tile_hits_clip(plan, out.rect, tx, ty)) out.tiles += 1u;
+                                    if (gmem_tile_hits_clip(plan, cand_rect, tx, ty)) cand_tiles += 1u;
                                 }
                             }
+                            if (cand_tiles >= plan.total_tiles) return out;
+                            for (const auto &sp : fused_spans) {
+                                if (pass_body_unsafe_for_multitile_gmem(sp.first, sp.second)) return out;
+                            }
+                            out.active = true;
+                            out.rect = cand_rect;
+                            out.tiles = cand_tiles;
                             return out;
                         };
                         const GmemScissorClip scissor_clip = compute_gmem_scissor_clip();
@@ -4268,7 +4286,10 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                 pass_draw_count += 1u;
                             }
                         }
-                        const uint32_t gmem_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, cur_end_ci);
+                        const uint32_t gmem_fb_fetch_mask =
+                            (cur_end_ci == end_ci)
+                                ? pre_fb_fetch_mask
+                                : (pre_fb_fetch_mask | scan_pass_fb_fetch_mask(end_ci, cur_end_ci));
                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
                         // culling (`nm04b`), high-tile (>4 tiles) multi-draw / multi-barrier FB-fetch

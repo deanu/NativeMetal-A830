@@ -10396,6 +10396,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
+    uint64_t _psoUid;                    // vsc_r7: monotonic per-PSO ID for fast-key pipeline binds
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;
     NmV2RenderPipelineDesc _descTemplate;
@@ -11472,6 +11473,9 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _cullMode;
     uint32_t _frontFacingCw;
     uint32_t _fillMode;
+    uint64_t _encPipeFastKeys[8];
+    uint32_t _encPipeFastKeyCount;
+    void *_encPipeFastBatch;
     uint8_t _stencilFrontRef;
     uint8_t _stencilBackRef;
     float _blendColor[4];
@@ -31671,39 +31675,70 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
+    uint64_t pendingFastPipeKeyToCache = 0ULL;
     if (_pipelineStateDirty) {
-        pipeDesc = _pipeline->_descTemplate;
-        pipeDesc.cull_mode = _cullMode;
-        pipeDesc.front_facing_cw = _frontFacingCw;
-        if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
-        if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
-        const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
-        const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
-        bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
-        bnd.fill_mode = _fillMode;
-        bnd.pipe_desc = &pipeDesc;
-        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
-        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
-        bnd.vs_pvt_id = vsPvt.token_id;
-        bnd.vs_pvt_gen = vsPvt.token_generation;
-        bnd.vs_pvt_kind = vsPvt.token_kind;
-        bnd.vs_pvt_flags = vsPvt.token_flags;
-        bnd.fs_pvt_id = fsPvt.token_id;
-        bnd.fs_pvt_gen = fsPvt.token_generation;
-        bnd.fs_pvt_kind = fsPvt.token_kind;
-        bnd.fs_pvt_flags = fsPvt.token_flags;
-        bnd.sds_va = 0ULL;
-        bnd.sds_dwords = 0u;
-        bnd.sds_bo_id = 0ULL;
-        bnd.sds_bo_gen = 0u;
-        bnd.sds_bo_kind = 0u;
-        bnd.sds_bo_flags = 0u;
+        if (_encPipeFastBatch != _cmdBuf->_batch) {
+            _encPipeFastBatch = _cmdBuf->_batch;
+            _encPipeFastKeyCount = 0u;
+        }
+        uint64_t fastKey = 0ULL;
+        BOOL sdsValid = NO;
         if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
             __unsafe_unretained NMV2DeviceState *sdsDevSt =
                 _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
             if (sdsDevSt != nil &&
                 _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                sdsValid = YES;
+                if (_pipeline->_psoUid != 0ULL) {
+                    fastKey = (_pipeline->_psoUid << 8)
+                        | ((uint64_t)(_cullMode & 3u))
+                        | ((uint64_t)(_frontFacingCw & 1u) << 2)
+                        | ((uint64_t)(_fillMode & 3u) << 3);
+                }
+            }
+        }
+        BOOL fastHit = NO;
+        if (fastKey != 0ULL) {
+            for (uint32_t ki = 0u; ki < _encPipeFastKeyCount; ++ki) {
+                if (_encPipeFastKeys[ki] == fastKey) {
+                    fastHit = YES;
+                    break;
+                }
+            }
+        }
+        if (fastHit) {
+            bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE_FAST;
+            bnd.pipe_fast_key = fastKey;
+        } else {
+            pipeDesc = _pipeline->_descTemplate;
+            pipeDesc.cull_mode = _cullMode;
+            pipeDesc.front_facing_cw = _frontFacingCw;
+            if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+            if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
+            const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+            const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
+            bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+            bnd.fill_mode = _fillMode;
+            bnd.pipe_desc = &pipeDesc;
+            bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+            bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+            bnd.vs_pvt_id = vsPvt.token_id;
+            bnd.vs_pvt_gen = vsPvt.token_generation;
+            bnd.vs_pvt_kind = vsPvt.token_kind;
+            bnd.vs_pvt_flags = vsPvt.token_flags;
+            bnd.fs_pvt_id = fsPvt.token_id;
+            bnd.fs_pvt_gen = fsPvt.token_generation;
+            bnd.fs_pvt_kind = fsPvt.token_kind;
+            bnd.fs_pvt_flags = fsPvt.token_flags;
+            bnd.sds_va = 0ULL;
+            bnd.sds_dwords = 0u;
+            bnd.sds_bo_id = 0ULL;
+            bnd.sds_bo_gen = 0u;
+            bnd.sds_bo_kind = 0u;
+            bnd.sds_bo_flags = 0u;
+            bnd.pipe_fast_key = fastKey;
+            if (sdsValid) {
                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
                 bnd.sds_va = _pipeline->_sdsVa;
                 bnd.sds_dwords = _pipeline->_sdsDwords;
@@ -31711,6 +31746,9 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
                 bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
                 bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+                if (fastKey != 0ULL && _encPipeFastKeyCount < 8u) {
+                    pendingFastPipeKeyToCache = fastKey;
+                }
             }
         }
         if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
@@ -32522,6 +32560,9 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             return NO;
         }
         _cmdBuf->_hasGpuCommands = YES;
+        if (pendingFastPipeKeyToCache != 0ULL && _encPipeFastKeyCount < 8u) {
+            _encPipeFastKeys[_encPipeFastKeyCount++] = pendingFastPipeKeyToCache;
+        }
     }
     if (pipelineJustChanged) _pipelineStateDirty = NO;
     if (_viewportScissorDirty) _viewportScissorDirty = NO;
@@ -33521,6 +33562,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     _cullMode = NM_CULL_NONE;
     _frontFacingCw = 1u;
     _fillMode = 0u;
+    _encPipeFastKeyCount = 0u;
+    _encPipeFastBatch = nullptr;
     _stencilFrontRef = 0;
     _stencilBackRef = 0;
     _depthBias = 0.0f;
@@ -41501,6 +41544,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_vertexAttrs[i] = parsedAttrs[i];
     }
     pso->_label = [descriptor.label copy];
+    static std::atomic<uint64_t> sNextPsoUid{1ULL};
+    pso->_psoUid = sNextPsoUid.fetch_add(1ULL, std::memory_order_relaxed);
 
     // nm04a Pillar 2: Pre-compile immutable A740 PSO state into a deduplicated `CP_SET_DRAW_STATE`
     // group 0 segment (kill switch: NM_DISABLE_SDS=1). Falls back cleanly to inline emit if skipped.
