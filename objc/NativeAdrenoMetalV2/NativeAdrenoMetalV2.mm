@@ -47,6 +47,8 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "NMV2Config.h"
+#import "NMV2Reflection.h"
 #include "RenderByteRange.h"
 
 #include "NativeMetalV2FFI.h"
@@ -252,14 +254,7 @@ public:
         ThreadRtPolicy callerPolicy{};
         if (adoptRtPolicy_ &&
             offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
-            static const bool sUsePolicyCache = []() {
-                const char *e30 = getenv("NM_A830_RT_POLICY_CACHE");
-                if (e30 && e30[0] == '0') return false;
-                const char *e40 = getenv("NM_A840_RT_POLICY_CACHE");
-                if (e40 && e40[0] == '0') return false;
-                return true;
-            }();
-            if (sUsePolicyCache) {
+            if (nm_v2_config()->rt_policy_cache) {
                 thread_local uint8_t sPolicyProbes = 0;
                 thread_local ThreadRtPolicy sCachedPolicy{};
                 if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
@@ -585,27 +580,11 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
 // whole-word match, as nm_v2_bo_trim_enabled); a process that may not read it keeps the built-in answer (cache on).
 // The in-memory caches are not touched.
 static bool nm_v2_disk_cache_off_by_boot_word(void) {
-    static const bool off = []() -> bool {
-        char args[2048];
-        size_t len = sizeof(args) - 1;
-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
-        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
-        static const char kOffWord[] = "nm-disk-cache=0";
-        const size_t wordLen = sizeof(kOffWord) - 1;
-        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
-            const bool startsWord = (w == args) || (w[-1] == ' ');
-            const char after = w[wordLen];
-            if (startsWord && (after == '\0' || after == ' ')) return true;
-        }
-        return false;
-    }();
-    return off;
+    return nm_v2_config()->disk_cache_off_by_boot;
 }
 
 static bool nm_v2_disk_cache_disabled(void) {
-    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
-    if (disableEnv && disableEnv[0] == '1') return true;
-    return nm_v2_disk_cache_off_by_boot_word();
+    return nm_v2_config()->disable_disk_cache;
 }
 #endif  // the AIR caches and upstream's MSL library cache (nm_v2_msl_cache_dir) ask both helpers
 
@@ -1153,27 +1132,15 @@ static inline BOOL nm_v2_a840_format_allowed(uint32_t chip_id, uint16_t fmt) {
 }
 
 static inline BOOL nm_v2_desc_page_align_enabled(void) {
-    static const BOOL sEnabled = []() {
-        const char *e = getenv("NATIVE_METAL_DESC_PAGE_ALIGN");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    return sEnabled;
+    return nm_v2_config()->desc_page_align ? YES : NO;
 }
 
 static inline BOOL nm_v2_disable_bindless_skip(void) {
-    static const BOOL sDisabled = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_BINDLESS_SKIP");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    return sDisabled;
+    return nm_v2_config()->disable_bindless_skip ? YES : NO;
 }
 
 static inline BOOL nm_v2_disable_multi_draw(void) {
-    static const BOOL sDisabled = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_MULTI_DRAW");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    return sDisabled;
+    return nm_v2_config()->disable_multi_draw ? YES : NO;
 }
 
 // R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
@@ -1319,11 +1286,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
 // NATIVE_METAL_DIAG_TRACE=1 enables the structured per-frame trace (`TRC ...` lines) on the same
 // NATIVE_METAL_DIAG_LOG file channel for black-block capture. Off by default.
 static inline BOOL nm_v2_diag_trace_enabled(void) {
-    static const BOOL sEnabled = []() {
-        const char *e = getenv("NATIVE_METAL_DIAG_TRACE");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    return sEnabled;
+    return nm_v2_config()->diag_trace ? YES : NO;
 }
 
 // Bounded (<= 64 KiB) lock-safe runtime diagnostic log (#354) persisted to
@@ -1331,14 +1294,7 @@ static inline BOOL nm_v2_diag_trace_enabled(void) {
 static void nm_v2_diag_logv_impl(BOOL writeStderr, const char *fmt, va_list ap) {
     static std::atomic<uint32_t> sBytesWritten{0};
     static std::atomic<bool> sFileDenied{false};
-    static const uint32_t kMaxDiagBytes = []() -> uint32_t {
-        const char *e = getenv("NATIVE_METAL_DIAG_MAX_KB");
-        if (e && e[0] != '\0') {
-            const unsigned long kb = strtoul(e, nullptr, 10);
-            if (kb >= 64ul && kb <= 16384ul) return (uint32_t)(kb * 1024ul);
-        }
-        return 65536u;
-    }();
+    const uint32_t kMaxDiagBytes = nm_v2_config()->diag_max_bytes;
     if (!fmt || sBytesWritten.load(std::memory_order_relaxed) >= kMaxDiagBytes) return;
 
     char msg[1024];
@@ -1363,7 +1319,7 @@ static void nm_v2_diag_logv_impl(BOOL writeStderr, const char *fmt, va_list ap) 
     const uint32_t prev = sBytesWritten.fetch_add((uint32_t)len, std::memory_order_relaxed);
     if (prev >= kMaxDiagBytes || sFileDenied.load(std::memory_order_relaxed)) return;
 
-    const char *logPath = getenv("NATIVE_METAL_DIAG_LOG");
+    const char *logPath = nm_v2_config()->diag_log_path;
     if (!logPath || logPath[0] == '\0') {
         // Never write /private/var/tmp/NMAdrenoMetal.cache/runtime-stderr.log unconditionally:
         // sandboxed processes (Safari, Siri AI, mediaanalysisd, WallpaperAerialsExtension, iconservicesagent)
@@ -3017,23 +2973,7 @@ struct NMV2AirInFlightCompile {
 // NATIVE_METAL_DISABLE_BO_TRIM=1 in its environment, off for every process with the word nm-bo-trim=0 on the boot
 // line (read once from kern.bootargs, a named sysctl; a process that may not read it keeps the built-in answer).
 static bool nm_v2_bo_trim_enabled(void) {
-    static const bool enabled = []() -> bool {
-        const char *e = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
-        if (e && e[0] == '1') return false;
-        char args[2048];
-        size_t len = sizeof(args) - 1;
-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
-        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
-        static const char kOffWord[] = "nm-bo-trim=0";
-        const size_t wordLen = sizeof(kOffWord) - 1;
-        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
-            const bool startsWord = (w == args) || (w[-1] == ' ');
-            const char after = w[wordLen];
-            if (startsWord && (after == '\0' || after == ' ')) return false;
-        }
-        return true;
-    }();
-    return enabled;
+    return nm_v2_config()->bo_trim_enabled;
 }
 // iceland PRST (patch 0037): a texture BO taken back out of the owned BO pool is re-initialised like a fresh kernel
 // BO, Private / Memoryless render targets included: TILE6_3 and linear BOs are zeroed (upstream's "R7 Fix 2" skipped
@@ -3044,23 +2984,7 @@ static bool nm_v2_bo_trim_enabled(void) {
 // NATIVE_METAL_DISABLE_POOL_REINIT=1 in its environment, off for every process with the word nm-pool-reinit=0 on the
 // boot line (read once, as nm-bo-trim=0); off is upstream's behaviour exactly.
 static bool nm_v2_pool_reinit_enabled(void) {
-    static const bool enabled = []() -> bool {
-        const char *e = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
-        if (e && e[0] == '1') return false;
-        char args[2048];
-        size_t len = sizeof(args) - 1;
-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
-        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
-        static const char kOffWord[] = "nm-pool-reinit=0";
-        const size_t wordLen = sizeof(kOffWord) - 1;
-        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
-            const bool startsWord = (w == args) || (w[-1] == ' ');
-            const char after = w[wordLen];
-            if (startsWord && (after == '\0' || after == ' ')) return false;
-        }
-        return true;
-    }();
-    return enabled;
+    return nm_v2_config()->pool_reinit_enabled;
 }
 // iceland PRST (0037): write the CPU's cache lines of [ptr, ptr + len) back to memory and drop them (dc civac on a
 // 64-byte stride, then dsb sy), the clean + invalidate backend-xnu-adreno's arm64_clean_invalidate_dcache_range does.
@@ -3082,19 +3006,7 @@ static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len) 
 // process with `env`=1 in its environment, off for every process with the whole word `offWord` on the boot line
 // (kern.bootargs, a named sysctl; each caller reads it once). A process that may not read the boot line keeps it on.
 static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
-    const char *e = getenv(env);
-    if (e && e[0] == '1') return false;
-    char args[2048];
-    size_t len = sizeof(args) - 1;
-    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
-    args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
-    const size_t wordLen = strlen(offWord);
-    for (const char *w = strstr(args, offWord); w; w = strstr(w + 1, offWord)) {
-        const bool startsWord = (w == args) || (w[-1] == ' ');
-        const char after = w[wordLen];
-        if (startsWord && (after == '\0' || after == ' ')) return false;
-    }
-    return true;
+    return nm_v2_config_nmx_switch_on(env, offWord);
 }
 // iceland NMX (patch 0039): on the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
 // sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
@@ -3107,8 +3019,7 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
 // kept in panel-sized IOSurface passes, natively all sysmem). Built in and on; off for one process with
 // NATIVE_METAL_DISABLE_RB_DRAIN=1, off for every process with the boot word nm-rb-drain=0 (upstream's behaviour).
 static bool nm_v2_rb_drain_enabled(void) {
-    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
-    return enabled;
+    return nm_v2_config()->rb_drain_enabled;
 }
 // iceland I76S (patch 0045): every render pass WindowServer begins on the Adreno 840 is asked for in sysmem, as
 // upstream's own diagnostic switch NATIVE_METAL_FORCE_SYSMEM=1 asks it (renderCommandEncoderWithDescriptor: below;
@@ -3153,8 +3064,7 @@ static BOOL nm_v2_force_sysmem(void) {
 // (routed: sent through -_dispatchCompletion:, direct: to _completionQueue with the switch off, rt=1 once a routed
 // signal went to the realtime executor).
 static bool nm_v2_signal_fifo_enabled(void) {
-    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SIGNAL_FIFO", "nm-signal-fifo=0");
-    return enabled;
+    return nm_v2_config()->signal_fifo_enabled;
 }
 // Mid-CB signal blocks sent through -_dispatchCompletion: (on) or straight to _completionQueue (off), per process.
 static std::atomic<uint64_t> g_nmv2SignalFifoRouted{0ULL};
@@ -3177,8 +3087,7 @@ static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
 // one process with NATIVE_METAL_DISABLE_SEAL_WRITES=1, off for every process with the boot word nm-seal-writes=0
 // (upstream's behaviour: leases applied when declared, no seal, no wait).
 static bool nm_v2_seal_writes_enabled(void) {
-    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SEAL_WRITES", "nm-seal-writes=0");
-    return enabled;
+    return nm_v2_config()->seal_writes_enabled;
 }
 // 0040: whether a segment's submit waits for its fence because the segment after it (or the command buffer's tail)
 // copies UBO slices on the CPU at submit time (they may read what this segment's GPU work writes).
@@ -9782,250 +9691,7 @@ struct NMV2InlineSamplerSlot {
     uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
 };
 
-struct NMV2FlatStitchArg {
-    uint32_t isInput;
-    uint32_t index;
-};
-
-struct NMV2FlatStitchNode {
-    std::string calleeName;
-    std::vector<NMV2FlatStitchArg> args;
-};
-
-@class NMV2Function;
-
-@interface NMV2StitchGraphData : NSObject {
-@public
-    NSString *_symbolName;
-    std::vector<NMV2FlatStitchNode> _nodes;
-    uint32_t _outputNodeIndex;
-    NSArray<NMV2Function *> *_functions;
-}
-@end
-@implementation NMV2StitchGraphData
-@end
-
-@interface NMV2FunctionConstant : MTLFunctionConstant {
-@public
-    NSString *_name;
-    MTLDataType _type;
-    NSUInteger _index;
-    BOOL _required;
-}
-@end
-
-@class NMV2Library;
-
-// Pipeline / function reflection objects (MTLRenderPipelineReflection, MTLComputePipelineReflection,
-// -[MTLFunction reflectionWithOptions:]). They are filled from the function's AIR argument metadata
-// (nm_air_metallib_inspect_reflection), which every vertex / fragment / kernel function carries.
-// -[NMV2Function arguments] / -returnType keep using the metallib's AIRR reflection (stitchable and
-// CoreImage CIKernel functions, see nm_v2_parse_airr_function_reflection), which CoreImage reads.
-@class NMV2StructType, NMV2ArrayType, NMV2PointerType, NMV2TextureReferenceType;
-
-@interface NMV2TextureReferenceType : MTLTextureReferenceType {
-@public
-    MTLDataType _textureDataType;
-    MTLTextureType _textureType;
-    MTLBindingAccess _access;
-    BOOL _isDepthTexture;
-}
-@end
-@implementation NMV2TextureReferenceType
-- (MTLDataType)dataType { return MTLDataTypeTexture; }
-- (MTLDataType)textureDataType { return _textureDataType; }
-- (MTLTextureType)textureType { return _textureType; }
-- (MTLBindingAccess)access { return _access; }
-- (BOOL)isDepthTexture { return _isDepthTexture; }
-@end
-
-@interface NMV2PointerType : MTLPointerType {
-@public
-    MTLDataType _elementType;
-    MTLBindingAccess _access;
-    NSUInteger _alignment;
-    NSUInteger _dataSize;
-    BOOL _elementIsArgumentBuffer;
-    NMV2StructType *_elementStructType;
-    NMV2ArrayType *_elementArrayType;
-}
-@end
-@implementation NMV2PointerType
-- (MTLDataType)dataType { return MTLDataTypePointer; }
-- (MTLDataType)elementType { return _elementType; }
-- (MTLBindingAccess)access { return _access; }
-- (NSUInteger)alignment { return _alignment; }
-- (NSUInteger)dataSize { return _dataSize; }
-- (BOOL)elementIsArgumentBuffer { return _elementIsArgumentBuffer; }
-- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
-- (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
-@end
-
-@interface NMV2ArrayType : MTLArrayType {
-@public
-    MTLDataType _elementType;
-    NSUInteger _arrayLength;
-    NSUInteger _stride;
-    NSUInteger _argumentIndexStride;
-    NMV2StructType *_elementStructType;
-    NMV2ArrayType *_elementArrayType;
-    NMV2PointerType *_elementPointerType;
-    NMV2TextureReferenceType *_elementTextureReferenceType;
-}
-@end
-@implementation NMV2ArrayType
-- (MTLDataType)dataType { return MTLDataTypeArray; }
-- (MTLDataType)elementType { return _elementType; }
-- (NSUInteger)arrayLength { return _arrayLength; }
-- (NSUInteger)stride { return _stride; }
-- (NSUInteger)argumentIndexStride { return _argumentIndexStride; }
-- (MTLStructType *)elementStructType { return (MTLStructType *)_elementStructType; }
-- (MTLArrayType *)elementArrayType { return (MTLArrayType *)_elementArrayType; }
-- (MTLPointerType *)elementPointerType { return (MTLPointerType *)_elementPointerType; }
-- (MTLTextureReferenceType *)elementTextureReferenceType {
-    return (MTLTextureReferenceType *)_elementTextureReferenceType;
-}
-@end
-
-@interface NMV2StructMember : MTLStructMember {
-@public
-    NSString *_name;
-    NSUInteger _offset;
-    MTLDataType _dataType;
-    NSUInteger _argumentIndex;
-    BOOL _hasArgumentIndex;
-    NMV2StructType *_structType;
-    NMV2ArrayType *_arrayType;
-    NMV2PointerType *_pointerType;
-    NMV2TextureReferenceType *_textureReferenceType;
-}
-@end
-@implementation NMV2StructMember
-- (NSString *)name { return _name ?: @""; }
-- (NSUInteger)offset { return _offset; }
-- (MTLDataType)dataType { return _dataType; }
-- (NSUInteger)argumentIndex { return _argumentIndex; }
-- (MTLStructType *)structType { return (MTLStructType *)_structType; }
-- (MTLArrayType *)arrayType { return (MTLArrayType *)_arrayType; }
-- (MTLPointerType *)pointerType { return (MTLPointerType *)_pointerType; }
-- (MTLTextureReferenceType *)textureReferenceType { return (MTLTextureReferenceType *)_textureReferenceType; }
-@end
-
-@interface NMV2StructType : MTLStructType {
-@public
-    NSArray<NMV2StructMember *> *_members;
-}
-@end
-@implementation NMV2StructType
-- (MTLDataType)dataType { return MTLDataTypeStruct; }
-- (NSArray<MTLStructMember *> *)members { return _members ?: @[]; }
-- (MTLStructMember *)memberByName:(NSString *)name {
-    if (!name) return nil;
-    for (NMV2StructMember *m in _members) {
-        if ([m->_name isEqualToString:name]) return m;
-    }
-    return nil;
-}
-@end
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-// MTLArgument.type is MTLArgumentType, MTLBinding.type is MTLBindingType; both are NSUInteger enums with
-// the same values for the binding kinds reported here.
-#pragma clang diagnostic ignored "-Wmismatched-return-types"
-@interface NMV2Argument : MTLArgument <MTLBinding, MTLBufferBinding, MTLTextureBinding, MTLThreadgroupBinding> {
-@public
-    NSString *_name;
-    MTLArgumentType _type;
-    MTLBindingAccess _access;
-    NSUInteger _index;
-    BOOL _active;
-    NSUInteger _arrayLength;
-    NSUInteger _bufferAlignment;
-    NSUInteger _bufferDataSize;
-    MTLDataType _bufferDataType;
-    NMV2StructType *_bufferStructType;
-    NMV2PointerType *_bufferPointerType;
-    NSUInteger _threadgroupMemoryAlignment;
-    NSUInteger _threadgroupMemoryDataSize;
-    MTLTextureType _textureType;
-    MTLDataType _textureDataType;
-    BOOL _isDepthTexture;
-}
-@end
-@implementation NMV2Argument
-- (NSString *)name { return _name ?: @""; }
-- (MTLArgumentType)type { return _type; }
-- (MTLBindingAccess)access { return _access; }
-- (NSUInteger)index { return _index; }
-- (BOOL)isActive { return _active; }
-- (BOOL)isUsed { return _active; }
-- (BOOL)isArgument { return YES; }
-- (NSUInteger)bufferAlignment { return _bufferAlignment; }
-- (NSUInteger)bufferDataSize { return _bufferDataSize; }
-- (MTLDataType)bufferDataType { return _bufferDataType; }
-- (MTLStructType *)bufferStructType { return (MTLStructType *)_bufferStructType; }
-- (MTLPointerType *)bufferPointerType { return (MTLPointerType *)_bufferPointerType; }
-- (NSUInteger)threadgroupMemoryAlignment { return _threadgroupMemoryAlignment; }
-- (NSUInteger)threadgroupMemoryDataSize { return _threadgroupMemoryDataSize; }
-- (MTLTextureType)textureType { return _textureType; }
-- (MTLDataType)textureDataType { return _textureDataType; }
-- (BOOL)isDepthTexture { return _isDepthTexture; }
-- (NSUInteger)arrayLength { return _arrayLength; }
-- (NSString *)description {
-    return [NSString stringWithFormat:@"<NMV2Argument %@ type=%lu index=%lu active=%u>", self.name,
-                                      (unsigned long)_type, (unsigned long)_index, (unsigned)_active];
-}
-@end
-#pragma clang diagnostic pop
-
-@interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
-@public
-    NSArray<NMV2Argument *> *_vertexArguments;
-    NSArray<NMV2Argument *> *_fragmentArguments;
-    NSData *_vertexPluginReturnData;
-    NSData *_fragmentPluginReturnData;
-}
-@end
-@implementation NMV2RenderPipelineReflection
-- (NSArray *)vertexArguments { return _vertexArguments ?: @[]; }
-- (NSArray *)fragmentArguments { return _fragmentArguments ?: @[]; }
-- (NSArray *)tileArguments { return @[]; }
-- (NSArray *)vertexBindings { return _vertexArguments ?: @[]; }
-- (NSArray *)fragmentBindings { return _fragmentArguments ?: @[]; }
-- (NSArray *)tileBindings { return @[]; }
-- (NSArray *)objectBindings { return @[]; }
-- (NSArray *)meshBindings { return @[]; }
-- (NSDictionary *)performanceStatistics { return @{}; }
-- (NSData *)fragmentPluginReturnData { return _fragmentPluginReturnData; }
-- (NSData *)vertexPluginReturnData { return _vertexPluginReturnData; }
-- (uint64_t)usageFlags { return 0ULL; }
-@end
-
-@interface NMV2ComputePipelineReflection : MTLComputePipelineReflection {
-@public
-    NSArray<NMV2Argument *> *_arguments;
-    NSData *_pluginReturnData;
-}
-@end
-@implementation NMV2ComputePipelineReflection
-- (NSArray *)arguments { return _arguments ?: @[]; }
-- (NSArray *)bindings { return _arguments ?: @[]; }
-- (NSData *)pluginReturnData { return _pluginReturnData; }
-@end
-
-@interface NMV2FunctionReflection : MTLFunctionReflection {
-@public
-    NSArray<NMV2Argument *> *_bindings;
-}
-@end
-@implementation NMV2FunctionReflection
-- (NSArray *)bindings { return _bindings ?: @[]; }
-- (NSArray *)arguments { return _bindings ?: @[]; }
-- (NSArray *)builtInArguments { return @[]; }
-- (id)returnType { return nil; }
-- (NSString *)userAnnotation { return nil; }
-@end
+// Reflection & stitch graph metadata types live in NMV2Reflection.{h,mm}.
 
 static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
 
@@ -11750,6 +11416,7 @@ struct NmV2AirSpecOpts {
 @end
 
 // Principal discovery shell (`MetalPluginClassName` in Info.plist).
+NMV2_EXPORT
 @interface NMAdrenoMetalDevice : IOGPUMetalDevice
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
@@ -11910,35 +11577,11 @@ static inline void nm_v2_sync_buffer_shadow_tex(NMV2Texture *tex) {
 // retirement before it reports scheduled. Swapchain '&BGA'/'&w4a' and UBWC are skipped. Off: nm-capsync=0 /
 // NATIVE_METAL_DISABLE_CAPSYNC=1 (upstream NATIVE_METAL_DISABLE_CAPTURE_SYNC=1 also honoured).
 static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
-    static uint32_t sSkip = 0;
-    static dispatch_once_t sOnce;
-    dispatch_once(&sOnce, ^{
-        const char *e = getenv("NM_V2_CAPSYNC_SKIP_FOURCC");
-        char args[2048];
-        size_t len = sizeof(args) - 1;
-        if (e && e[0]) {
-            sSkip = (uint32_t)strtoul(e, nullptr, 16);
-        } else if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
-            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
-            static const char kKey[] = "nm-capsync-skip=";
-            for (const char *w = strstr(args, kKey); w; w = strstr(w + 1, kKey)) {
-                if (w == args || w[-1] == ' ') {
-                    sSkip = (uint32_t)strtoul(w + sizeof(kKey) - 1, nullptr, 16);
-                    break;
-                }
-            }
-        }
-    });
-    return sSkip;
+    return nm_v2_config()->capsync_skip_fourcc;
 }
 static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
-    static const bool sCapSyncOn = []() {
-        const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
-        if (old && old[0] != '\0' && old[0] != '0') return false;
-        return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSYNC", "nm-capsync=0");
-    }();
-    if (!sCapSyncOn || !tex) return NO;
+    if (!nm_v2_config()->capsync_enabled || !tex) return NO;
     NMV2Texture *base = tex;
     while (base->_parentTexture) base = base->_parentTexture;
     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
@@ -18407,225 +18050,7 @@ static BOOL nm_v2_compile_air_function(NMV2DeviceState *st, NMV2Function *fn,
 }
 @end
 
-@implementation NMV2FunctionConstant
-- (NSString *)name { return _name; }
-- (MTLDataType)type { return _type; }
-- (NSUInteger)index { return _index; }
-- (BOOL)required { return _required; }
-- (BOOL)isRequired { return _required; }
-- (NSString *)description {
-    return [NSString stringWithFormat:@"<NMV2FunctionConstant: name=%@ index=%lu type=%lu required=%d>",
-                                      _name ?: @"", (unsigned long)_index, (unsigned long)_type, (int)_required];
-}
-@end
-
-@interface NSObject (NMV2MetalReflectionSPI)
-- (instancetype)initWithDataType:(NSUInteger)dataType;
-- (instancetype)initWithMembers:(const void *)members count:(NSUInteger)count typeName:(NSString *)typeName;
-- (instancetype)initWithName:(NSString *)name type:(NSUInteger)type access:(NSUInteger)access index:(NSUInteger)index active:(BOOL)active arrayLength:(NSUInteger)arrayLength typeDescription:(id)typeDescription;
-@end
-
-// Parse AIRR FlatBuffer reflection for stitchable/visible/CIKernel functions (CoreImage CIKernel SPI).
-static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *funcName, NSArray **outArgs, id *outRet) {
-    if (!metallib || !funcName || metallib.length < 88) return;
-    const uint8_t *file = (const uint8_t *)metallib.bytes;
-    const size_t length = metallib.length;
-    const char *wanted = funcName.UTF8String;
-    if (!file || !wanted || memcmp(file, "MTLB", 4) != 0) return;
-    uint64_t listAt = 0, listSz = 0;
-    memcpy(&listAt, file + 24, 8);
-    memcpy(&listSz, file + 32, 8);
-    if (listAt > length - 4 || listSz > length - listAt) return;
-    size_t ext = (size_t)(listAt + listSz);
-    if (ext + 4 <= length && memcmp(file + ext, "ENDT", 4) == 0) ext += 4;
-    uint64_t rlstAt = 0, rlstSz = 0;
-    bool haveRlst = false;
-    while (ext + 4 <= length && memcmp(file + ext, "ENDT", 4) != 0) {
-        if (ext + 6 > length) break;
-        uint16_t n = 0;
-        memcpy(&n, file + ext + 4, 2);
-        if (n > length - (ext + 6)) break;
-        if (memcmp(file + ext, "RLST", 4) == 0 && n >= 16) {
-            memcpy(&rlstAt, file + ext + 6, 8);
-            memcpy(&rlstSz, file + ext + 14, 8);
-            haveRlst = true;
-            break;
-        }
-        ext += 6 + n;
-    }
-    if (!haveRlst || rlstAt > length || rlstSz > length - rlstAt) return;
-    uint32_t fnCount = 0;
-    memcpy(&fnCount, file + listAt, 4);
-    size_t pos = (size_t)listAt + 4;
-    uint64_t rfltOff = 0;
-    bool haveRflt = false;
-    for (uint32_t i = 0; i < fnCount && pos + 4 <= length; i++) {
-        uint32_t sz = 0;
-        memcpy(&sz, file + pos, 4);
-        if (sz < 8 || sz > length - pos) break;
-        const size_t end = pos + sz;
-        std::string nm;
-        uint64_t r = 0;
-        bool gotR = false;
-        for (size_t t = pos + 4; t + 4 <= end && memcmp(file + t, "ENDT", 4) != 0;) {
-            if (t + 6 > end) break;
-            uint16_t n = 0;
-            memcpy(&n, file + t + 4, 2);
-            const uint8_t *v = file + t + 6;
-            if (n > end - (t + 6)) break;
-            if (memcmp(file + t, "NAME", 4) == 0) nm.assign((const char *)v, strnlen((const char *)v, n));
-            else if (memcmp(file + t, "RFLT", 4) == 0 && n >= 8) { memcpy(&r, v, 8); gotR = true; }
-            t += 6 + n;
-        }
-        if (nm == wanted && gotR) { rfltOff = r; haveRflt = true; break; }
-        pos = end;
-    }
-    if (!haveRflt || rfltOff > rlstSz || rlstSz - rfltOff < 8) return;
-    const size_t entAt = (size_t)(rlstAt + rfltOff);
-    uint32_t entSz = 0;
-    memcpy(&entSz, file + entAt, 4);
-    if (entSz < 12 || entSz > length - entAt) return;
-    const uint8_t *fb = nullptr;
-    size_t fbLen = 0;
-    for (size_t t = entAt + 4; t + 4 <= entAt + entSz && memcmp(file + t, "ENDT", 4) != 0;) {
-        if (t + 8 > entAt + entSz) break;
-        uint32_t n32 = 0;
-        memcpy(&n32, file + t + 4, 4);
-        if (n32 > entAt + entSz - (t + 8)) break;
-        if (memcmp(file + t, "RBUF", 4) == 0 && n32 >= 16) {
-            const uint8_t *p = file + t + 8;
-            for (size_t a = 4; a + 4 <= n32 && a <= 24; a++) {
-                if (memcmp(p + a, "AIRR", 4) == 0) { fb = p + (a - 4); fbLen = n32 - (a - 4); break; }
-            }
-            break;
-        }
-        t += 8 + n32;
-    }
-    if (!fb || fbLen < 32) return;
-    auto rdU16 = [&](size_t o, uint16_t &v) -> bool { if (o + 2 > fbLen) return false; memcpy(&v, fb + o, 2); return true; };
-    auto rdU32 = [&](size_t o, uint32_t &v) -> bool { if (o + 4 > fbLen) return false; memcpy(&v, fb + o, 4); return true; };
-    auto rdI32 = [&](size_t o, int32_t &v) -> bool { if (o + 4 > fbLen) return false; memcpy(&v, fb + o, 4); return true; };
-    auto fieldOff = [&](size_t tbl, size_t idx, size_t &out) -> bool {
-        int32_t soff = 0;
-        if (!rdI32(tbl, soff)) return false;
-        if (soff < 0 && (size_t)(-soff) > fbLen - tbl) return false;
-        if (soff > 0 && (size_t)soff > tbl) return false;
-        const size_t vt = (size_t)((int64_t)tbl - (int64_t)soff);
-        uint16_t vsz = 0;
-        if (!rdU16(vt, vsz) || vt + vsz > fbLen) return false;
-        const size_t slot = 4 + idx * 2;
-        if (slot + 2 > vsz) return false;
-        uint16_t fo = 0;
-        if (!rdU16(vt + slot, fo) || !fo || tbl + fo > fbLen) return false;
-        out = tbl + fo;
-        return true;
-    };
-    auto rdStr = [&](size_t f) -> NSString * {
-        uint32_t rel = 0;
-        if (!rdU32(f, rel) || rel > fbLen - f) return nil;
-        const size_t s = f + rel;
-        uint32_t n = 0;
-        if (!rdU32(s, n) || n > fbLen - (s + 4)) return nil;
-        return [[NSString alloc] initWithBytes:fb + s + 4 length:n encoding:NSUTF8StringEncoding];
-    };
-    uint32_t root = 0;
-    if (!rdU32(0, root) || root >= fbLen) return;
-    size_t f1 = 0;
-    if (!fieldOff(root, 1, f1)) return;
-    uint32_t vecRel = 0;
-    if (!rdU32(f1, vecRel) || vecRel > fbLen - f1) return;
-    const size_t vecAt = f1 + vecRel;
-    uint32_t nNodes = 0;
-    if (!rdU32(vecAt, nNodes) || nNodes == 0 || nNodes > 4096 || (size_t)nNodes * 4 > fbLen - (vecAt + 4)) return;
-    struct AirrNode { uint16_t utype; size_t sub; bool hasSub; };
-    std::vector<AirrNode> nodes(nNodes);
-    for (uint32_t i = 0; i < nNodes; i++) {
-        const size_t e = vecAt + 4 + i * 4;
-        uint32_t rel = 0;
-        if (!rdU32(e, rel) || rel > fbLen - e) return;
-        const size_t tbl = e + rel;
-        size_t nf0 = 0, nf1 = 0;
-        if (fieldOff(tbl, 0, nf0)) { uint16_t ut = 0; if (rdU16(nf0, ut)) nodes[i].utype = ut; }
-        if (fieldOff(tbl, 1, nf1)) { uint32_t sr = 0; if (rdU32(nf1, sr) && sr <= fbLen - nf1) { nodes[i].sub = nf1 + sr; nodes[i].hasSub = true; } }
-    }
-    if (!nodes[0].hasSub) return;
-    size_t sigField = 0;
-    if (!fieldOff(nodes[0].sub, 1, sigField)) return;
-    uint32_t sigRel = 0;
-    if (!rdU32(sigField, sigRel) || sigRel > fbLen - sigField) return;
-    const size_t sigTbl = sigField + sigRel;
-    Class typeCls = NSClassFromString(@"MTLTypeInternal");
-    Class structCls = NSClassFromString(@"MTLStructTypeInternal");
-    Class bindCls = NSClassFromString(@"MTLBindingInternal");
-    if (!typeCls || !structCls || !bindCls) return;
-    auto scalarBase = [](uint16_t ut) -> NSUInteger {
-        switch (ut) {
-            case 0x1002: return MTLDataTypeBool;   case 0x1003: return MTLDataTypeChar;
-            case 0x1004: return MTLDataTypeUChar;  case 0x1005: return MTLDataTypeShort;
-            case 0x1006: return MTLDataTypeUShort; case 0x1007: return MTLDataTypeInt;
-            case 0x1008: return MTLDataTypeUInt;   case 0x1009: return MTLDataTypeLong;
-            case 0x100a: return MTLDataTypeULong;  case 0x100d: return MTLDataTypeHalf;
-            case 0x100e: return MTLDataTypeFloat;  default: return MTLDataTypeNone;
-        }
-    };
-    auto makeMtlType = [&](uint32_t tidx) -> id {
-        if (tidx >= nNodes) return nil;
-        const AirrNode &nd = nodes[tidx];
-        if (nd.utype == 0x101c && nd.hasSub) {
-            size_t nf = 0;
-            NSString *sname = fieldOff(nd.sub, 3, nf) ? rdStr(nf) : nil;
-            return [[structCls alloc] initWithMembers:nullptr count:0 typeName:sname ?: @""];
-        }
-        if (nd.utype == 0x1011 && nd.hasSub) {
-            size_t ef = 0, cf = 0;
-            uint32_t eidx = 0, cnt = 0;
-            if (fieldOff(nd.sub, 3, ef) && fieldOff(nd.sub, 4, cf) && rdU32(ef, eidx) && rdU32(cf, cnt) && eidx < nNodes && cnt >= 1 && cnt <= 4) {
-                const NSUInteger base = scalarBase(nodes[eidx].utype);
-                if (base != MTLDataTypeNone) return [[typeCls alloc] initWithDataType:base + (cnt - 1)];
-            }
-        }
-        if (nd.utype == 0x1013 && nd.hasSub) {
-            size_t ef = 0, cf = 0, rf = 0;
-            uint32_t eidx = 0, cols = 0, rows = 0;
-            if (fieldOff(nd.sub, 3, ef) && fieldOff(nd.sub, 4, cf) && fieldOff(nd.sub, 5, rf) &&
-                rdU32(ef, eidx) && rdU32(cf, cols) && rdU32(rf, rows) && eidx < nNodes && cols >= 2 && cols <= 4 && rows >= 2 && rows <= 4) {
-                const uint16_t eu = nodes[eidx].utype;
-                if (eu == 0x100e) return [[typeCls alloc] initWithDataType:MTLDataTypeFloat2x2 + (cols - 2) * 3 + (rows - 2)];
-                if (eu == 0x100d) return [[typeCls alloc] initWithDataType:MTLDataTypeHalf2x2 + (cols - 2) * 3 + (rows - 2)];
-            }
-        }
-        const NSUInteger base = scalarBase(nd.utype);
-        return base != MTLDataTypeNone ? [[typeCls alloc] initWithDataType:base] : nil;
-    };
-    size_t retField = 0;
-    uint32_t retIdx = 0;
-    if (fieldOff(sigTbl, 0, retField) && rdU32(retField, retIdx)) *outRet = makeMtlType(retIdx);
-    size_t paramsField = 0;
-    uint32_t paramsRel = 0;
-    if (fieldOff(sigTbl, 1, paramsField) && rdU32(paramsField, paramsRel) && paramsRel <= fbLen - paramsField) {
-        const size_t pvec = paramsField + paramsRel;
-        uint32_t pcnt = 0;
-        if (rdU32(pvec, pcnt) && pcnt <= 256 && (size_t)pcnt * 4 <= fbLen - (pvec + 4)) {
-            NSMutableArray *arr = [NSMutableArray arrayWithCapacity:pcnt];
-            for (uint32_t i = 0; i < pcnt; i++) {
-                uint32_t pidx = 0;
-                if (!rdU32(pvec + 4 + i * 4, pidx) || pidx >= nNodes || !nodes[pidx].hasSub) continue;
-                size_t tf = 0, nf = 0;
-                uint32_t tidx = 0;
-                NSString *pname = fieldOff(nodes[pidx].sub, 1, nf) ? rdStr(nf) : @"";
-                id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx) : nil;
-                if (!mtype) mtype = [[typeCls alloc] initWithDataType:MTLDataTypeNone];
-                // CoreImage CIKernelReflection::reflect checks arg.type == 28 (or 18) for non-struct
-                // value parameters (float/float2/float4/etc.) and drops type == 0 (MTLBindingTypeBuffer),
-                // causing CIKernelReflection::consolidate to overflow when consolidating multi-param CIKernels.
-                const NSUInteger btype = [mtype isKindOfClass:structCls] ? 0u : 28u;
-                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:i active:YES arrayLength:1 typeDescription:mtype];
-                if (binding) [arr addObject:binding];
-            }
-            *outArgs = arr;
-        }
-    }
-}
+// NMV2FunctionConstant and nm_v2_parse_airr_function_reflection live in NMV2Reflection.mm.
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
 static NSString *nm_v2_refl_cstr(const char *s, size_t cap) {
@@ -19467,7 +18892,7 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
     if (encodedLen > (uint64_t)UINT32_MAX - mask) return nil;
     const uint32_t enc = (uint32_t)((encodedLen + mask) & ~mask);
     table->layouts.push_back(NMV2ArgBufLayoutEntry{enc, (uint32_t)align, 0u, (uint32_t)table->slots.size()});
-    if (getenv("NM_V2_LOG_ARGENC")) {
+    if (nm_v2_config()->log_argenc) {
         const char *nm = [binding.name UTF8String];
         nm_v2_oslog_err("dbg-argenc binding=%s dt=%lu ds=%llu align=%llu struct=%lu slots=%zu enc=%u align=%llu res=%d",
                         nm ? nm : "?", (unsigned long)[binding bufferDataType],
@@ -19498,7 +18923,7 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
     NMV2Buffer *buf = (NMV2Buffer *)argumentBuffer;
     uint8_t *base = (uint8_t *)[buf contents];
     if (!base || offset > buf->_length || _encodedLength > buf->_length - offset) {
-        if (getenv("NM_V2_LOG_ARGENC")) nm_v2_oslog_err("dbg-argenc setArgumentBuffer invalid len=%llu off=%llu enc=%llu base=%p",
+        if (nm_v2_config()->log_argenc) nm_v2_oslog_err("dbg-argenc setArgumentBuffer invalid len=%llu off=%llu enc=%llu base=%p",
             (unsigned long long)buf->_length, (unsigned long long)offset, (unsigned long long)_encodedLength, base);
         _argBuffer = nil;
         _argOffset = 0;
@@ -19528,13 +18953,13 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
     if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return;
     auto it = _slotMap.find((uint32_t)index);
     if (it == _slotMap.end()) {
-        if (getenv("NM_V2_LOG_ARGENC")) nm_v2_oslog_err("dbg-argenc writeHandle missing index=%lu kind=%u enc=%llu slots=%zu",
+        if (nm_v2_config()->log_argenc) nm_v2_oslog_err("dbg-argenc writeHandle missing index=%lu kind=%u enc=%llu slots=%zu",
             (unsigned long)index, kind, (unsigned long long)_encodedLength, _slotMap.size());
         return;
     }
     const NMV2ArgBufSlotEntry &s = it->second;
     if (s.kind != kind || s.byte_size != 8u) {
-        if (getenv("NM_V2_LOG_ARGENC")) nm_v2_oslog_err("dbg-argenc writeHandle mismatch index=%lu kind=%u slotkind=%u size=%u",
+        if (nm_v2_config()->log_argenc) nm_v2_oslog_err("dbg-argenc writeHandle mismatch index=%lu kind=%u slotkind=%u size=%u",
             (unsigned long)index, kind, s.kind, s.byte_size);
         return;
     }
@@ -19600,13 +19025,13 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
     if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return nullptr;
     auto it = _slotMap.find((uint32_t)index);
     if (it == _slotMap.end()) {
-        if (getenv("NM_V2_LOG_ARGENC")) nm_v2_oslog_err("dbg-argenc constantData missing index=%lu enc=%llu slots=%zu",
+        if (nm_v2_config()->log_argenc) nm_v2_oslog_err("dbg-argenc constantData missing index=%lu enc=%llu slots=%zu",
             (unsigned long)index, (unsigned long long)_encodedLength, _slotMap.size());
         return nullptr;
     }
     const NMV2ArgBufSlotEntry &s = it->second;
     if (s.kind != kNMV2ArgBufConstant) {
-        if (getenv("NM_V2_LOG_ARGENC")) nm_v2_oslog_err("dbg-argenc constantData kind mismatch index=%lu slotkind=%u", (unsigned long)index, s.kind);
+        if (nm_v2_config()->log_argenc) nm_v2_oslog_err("dbg-argenc constantData kind mismatch index=%lu slotkind=%u", (unsigned long)index, s.kind);
         return nullptr;
     }
     if ((NSUInteger)s.byte_offset > _encodedLength ||
@@ -32555,17 +31980,10 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         preparedVertexBuffers = YES;
     }
 
-    static const bool sGen8FbSkipFirst = []() {
-        const char *e30 = getenv("NM_A830_FB_SKIP_FIRST");
-        if (e30 && e30[0] == '0') return false;
-        const char *e40 = getenv("NM_A840_FB_SKIP_FIRST");
-        if (e40 && e40[0] == '0') return false;
-        return true;
-    }();
     // On Gen8, the first draw of a pass needs no framebuffer-fetch drain because nothing
     // in this pass has written the attachments yet (load/clear is synced by pass-begin).
     if (_pipeline->_fsFbFetchMask != 0u &&
-        (!(sGen8FbSkipFirst && cachedDevSt && nm_chip_is_gen8(cachedDevSt->_devInfo.chip_id) != 0) ||
+        (!(nm_v2_config()->gen8_fb_skip_first && cachedDevSt && nm_chip_is_gen8(cachedDevSt->_devInfo.chip_id) != 0) ||
          _hasDrawnInPass)) {
         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
     }
@@ -36312,11 +35730,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
         NmV2ResourceInfo info{};
         uint64_t poolEpoch = 0ULL;
-        static const BOOL sZeroDdrMemless = []() {
-            const char *e = getenv("NM_A830_ZERO_DDR_MEMLESS");
-            return !(e && e[0] == '0' && e[1] == '\0');
-        }();
-        const BOOL useZeroDdrMemoryless = sZeroDdrMemless && memorylessTiled;
+        const BOOL useZeroDdrMemoryless = (nm_v2_config()->zero_ddr_memless ? YES : NO) && memorylessTiled;
         const BOOL poolEligible = (!useZeroDdrMemoryless && layers == 1 &&
             tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
         BOOL gotBo = NO;
@@ -42386,6 +41800,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
     if (!port || !nm_check_publish_marker()) {
         return nil;
     }
+    nm_v2_config_log_overrides();
     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
     if (!state) {
         return nil;
@@ -42395,6 +41810,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
 @end
 
 #ifdef NM_V2_HOST_TEST
+#pragma GCC visibility push(default)
 // iceland NMUP7: the host-test hooks of upstream f884d7e that bd92010 dropped while the runtime test still calls
 // them; verbatim (huanmeng, Jelly10086; MIT).
 // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
@@ -42887,6 +42303,7 @@ extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t 
     if (outDirect) *outDirect = g_nmv2SignalFifoDirect.load(std::memory_order_relaxed);
     if (outOn) *outOn = nm_v2_signal_fifo_enabled() ? YES : NO;
 }
+#pragma GCC visibility pop
 #endif
 
 #pragma clang diagnostic pop

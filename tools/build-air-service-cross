@@ -35,6 +35,7 @@ docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/out \
     --mount "type=bind,src=$out,dst=/out" "$5" bash -s <<'INNER'
 set -euo pipefail
 source tools/a830-build-config
+source tools/nmv2-objc-sources
 source tools/a830-pac
 source tools/air-plugin
 SDK=/sdk
@@ -63,10 +64,22 @@ for src in "${PM4_SOURCES[@]}" "${AIR_SOURCES[@]}"; do
     if (( ${#pids[@]} >= 5 )); then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
-"${CXX_CMD[@]}" "${CF[@]}" -Wall -Wextra "${flags[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" \
-    -fobjc-arc -c objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o /out/objs/nmv2.o 2>/out/objc.log || {
-    tail -60 /out/objc.log; exit 1;
-}
+: >/out/objc.log
+objc_pids=()
+objc_logs=()
+for src in "${NMV2_OBJC_SOURCES[@]}"; do
+    base=$(basename "$src" .mm)
+    log="/out/objc_${base}.log"
+    objc_logs+=("$log")
+    "${CXX_CMD[@]}" "${CF[@]}" -Wall -Wextra -fvisibility=hidden "${flags[@]}" "${PM4_FLAGS[@]}" "${AIR_FLAGS[@]}" \
+        -Iobjc/NativeAdrenoMetalV2 -fobjc-arc -c "$src" -o "/out/objs/nmv2_${base}.o" 2>"$log" &
+    objc_pids+=("$!")
+    if (( ${#objc_pids[@]} >= 5 )); then wait "${objc_pids[0]}"; objc_pids=("${objc_pids[@]:1}"); fi
+done
+objc_rc=0
+for pid in "${objc_pids[@]}"; do wait "$pid" || objc_rc=1; done
+cat "${objc_logs[@]}" >/out/objc.log
+if (( objc_rc != 0 )); then tail -60 /out/objc.log; exit 1; fi
 build_air_plugin /out/objs "$bundle/Contents/Resources"
 "$NM_DARWIN_LD" -arch arm64e -platform_version macos 27.0 26.1 -syslibroot /sdk -bundle -dead_strip \
     -map /out/link.map -F/sdk/System/Library/PrivateFrameworks -framework IOGPU -framework Metal \

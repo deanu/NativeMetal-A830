@@ -131,7 +131,8 @@ def main() -> int:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
             objs.append(str(obj))
-        for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
+        nmv2_sources = sorted(objc_dir.glob("*.mm"))
+        for src in (*nmv2_sources, objc_dir / "tests/nmv2_objc_runtime_test.mm"):
             obj = td_path / (src.stem + ".o")
             run(clang + objc_flags + ["-c", str(src), "-o", str(obj)])
             objs.append(str(obj))
