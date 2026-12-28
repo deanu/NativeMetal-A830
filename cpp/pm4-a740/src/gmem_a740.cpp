@@ -1795,7 +1795,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     );
     const auto gras_sc = GRAS_SC_CNTL(
         NM_PM4_CHIP,
-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
+        .single_prim_mode = raster_order_feedback
+            ? (nm::kPm4Gen8 ? FLUSH_PER_OVERLAP : FLUSH_PER_OVERLAP_AND_OVERWRITE)
+            : NO_FLUSH,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
         .sequenced_thread_distribution = DIST_SCREEN_COORD,

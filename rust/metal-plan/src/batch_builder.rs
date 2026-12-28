@@ -3073,13 +3073,15 @@ impl CommandPlan {
                 self.max_ib_relocs,
             );
         }
-        // Draws per pass after fusion (an indirect draw counts its maximum draw count), for the
-        // single-draw Load+Store SYSMEM routing below.
+        // Draws & touched color attachments per pass after fusion (an indirect draw counts its
+        // maximum draw count), for single-draw Load+Store SYSMEM routing and RenderPass::leaveOutUnused
+        // (dropping Core Animation's untouched memoryless secondary color attachments).
         let pass_draw_counts = &mut scratch.pass_draw_counts;
+        let mut pass_used_colors: Vec<u8> = Vec::new();
         {
             let mut scan_pid: u32 = 0;
             for op in &self.ops {
-                let draws = match op {
+                match op {
                     PlannedOp::BeginPass { pass_id, .. } => {
                         scan_pid = *pass_id;
                         continue;
@@ -3088,6 +3090,51 @@ impl CommandPlan {
                         scan_pid = 0;
                         continue;
                     }
+                    PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
+                        let rp_entry = &self.arenas.render_pipelines[*pipeline as usize];
+                        let pso = &rp_entry.pso;
+                        let mut used = ((pso.fs_flags >> 8) & 0xFF) as u8;
+                        let const_out = rp_entry.ext2.map_or(0u32, |e| e.reserved0);
+                        if let Some(ref ext) = rp_entry.mrt_ext {
+                            for i in 0..(ext.mrt_count.min(8) as usize) {
+                                let m = &ext.mrts[i];
+                                let has_const = ((const_out >> (i * 4)) & 0xF) != 0;
+                                if m.pixel_format != PixelFormat::None as u16
+                                    && (m.color_write_mask & 0xF) != 0
+                                    && (m.ps_output_regid < 0xFC || has_const)
+                                {
+                                    used |= 1u8 << i;
+                                }
+                            }
+                        } else if pso.mrt0_format != PixelFormat::None as u16
+                            && (pso.color_write_mask & 0xF) != 0
+                            && (pso.ps_output_regid < 0xFC || (const_out & 0xF) != 0)
+                        {
+                            used |= 1u8;
+                        }
+                        if used != 0 {
+                            let idx = scan_pid as usize;
+                            if idx >= pass_used_colors.len() {
+                                pass_used_colors.resize(idx + 1, 0);
+                            }
+                            pass_used_colors[idx] |= used;
+                        }
+                        continue;
+                    }
+                    PlannedOp::ExplicitBarrier {
+                        fb_fetch_only: true,
+                        ..
+                    } if scan_pid != 0 => {
+                        let idx = scan_pid as usize;
+                        if idx >= pass_used_colors.len() {
+                            pass_used_colors.resize(idx + 1, 0);
+                        }
+                        pass_used_colors[idx] |= 1u8;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let draws = match op {
                     PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
                     | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => *draw_count,
                     op if is_draw_op(op) => 1,
@@ -3418,11 +3465,39 @@ impl CommandPlan {
                                 );
                             }
                         }
+                        static DROP_UNUSED_RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        let drop_unused_rt = *DROP_UNUSED_RT.get_or_init(|| {
+                            !matches!(
+                                std::env::var("NM_DISABLE_DROP_UNUSED_RT").as_deref(),
+                                Ok(v) if !v.is_empty() && v != "0"
+                            )
+                        });
+                        let used_color_mask = pass_used_colors
+                            .get(pass_id as usize)
+                            .copied()
+                            .unwrap_or(0);
                         for (i, att) in rp.color_attachments.iter().enumerate() {
                             if att.texture.id == 0 {
                                 // Sparse unused MRT slot (e.g. MRT0 unused, MRT1 active).
                                 pl.colors[i] = NmRenderPassAttachmentDesc::default();
                                 continue;
+                            }
+                            if drop_unused_rt
+                                && ((used_color_mask >> i) & 1) == 0
+                                && att.store_action == StoreAction::DontCare
+                                && att.resolve_texture.is_none()
+                            {
+                                let is_memless = registry
+                                    .get_live(att.texture)
+                                    .is_ok_and(|m| m.descriptor.gpu_addr.va == 0);
+                                if i > 0 || is_memless || rp.depth_stencil_attachment.is_some() {
+                                    // Mirrors TurnipMetal RenderPass::leaveOutUnused: Core Animation
+                                    // attaches unused memoryless color[1..2] to nearly every pass.
+                                    // Dropping untouched DontCare slots cuts GMEM tiles 3x and removes
+                                    // unnecessary clears / va==0 SYSMEM rejections.
+                                    pl.colors[i] = NmRenderPassAttachmentDesc::default();
+                                    continue;
+                                }
                             }
                             let ridx = ensure_res(att.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
@@ -3570,6 +3645,15 @@ impl CommandPlan {
                                 flags: att_flags,
                             };
                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+                        }
+                        {
+                            let mut active_colors = 0u32;
+                            for k in 0..(pl.color_count.min(8) as usize) {
+                                if pl.colors[k].pixel_format != PixelFormat::None as u16 {
+                                    active_colors = (k as u32) + 1;
+                                }
+                            }
+                            pl.color_count = active_colors;
                         }
                         let mut ds_rdesc_opt: Option<NmResourceDescriptor> = None;
                         let mut sep_stencil_rdesc_opt: Option<NmResourceDescriptor> = None;
@@ -3912,7 +3996,8 @@ impl CommandPlan {
                                             samples,
                                             pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0),
                                         );
-                                    if layered_clear || (tiles > 1 && has_uav_write)
+                                    if layered_clear
+                                        || (tiles > 1 && has_uav_write && !sysmem_illegal_ds)
                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
                                             && !sysmem_illegal_ds)
                                         || single_draw_sysmem
@@ -4238,7 +4323,12 @@ impl CommandPlan {
                         begin_pass_flags::RASTER_ORDER_FEEDBACK
                     } else {
                         0
-                    } | vis_flag_bit;
+                    } | vis_flag_bit
+                        | if has_pass_flag(pass_flags, pass_id, PASS_FLAG_GMEM_PRELOAD) {
+                            1u64 << 2
+                        } else {
+                            0
+                        };
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BeginPass as u16,
                         flags: if unsplittable {
