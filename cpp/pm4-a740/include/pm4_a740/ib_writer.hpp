@@ -237,6 +237,7 @@ public:
     NmEmitStatus emit_set_amble(uint32_t ib2_word_offset, uint32_t ib2_word_count,
                                 enum amble_type type);
     NmEmitStatus emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, uint32_t num_tex);
+    NmEmitStatus emit_fs_tex_va_load(uint64_t desc_va, uint32_t num_tex);
     // Emit A740 CP_SET_DRAW_STATE for a precompiled immutable state segment (group_id 0..31)
     // enabled for BINNING|GMEM|SYSMEM with DIRTY=1 so CP always executes on bind.
     NmEmitStatus emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords);

@@ -614,6 +614,37 @@ NmEmitStatus IbWriter::emit_fs_tex_indirect_load(uint32_t ib2_desc_word_offset, 
     return emit_reg32(A6XX_SP_PS_TSIZE(.sp_ps_tsize = num_tex));
 }
 
+NmEmitStatus IbWriter::emit_fs_tex_va_load(uint64_t desc_va, uint32_t num_tex) {
+    if (!segment_open_ || batch_.segments.empty() || desc_va == 0ULL || (desc_va & 0x3FULL) != 0ULL ||
+        num_tex == 0u || num_tex > 8u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t state0 =
+        CP_LOAD_STATE6_0_DST_OFF(0u) |
+        CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+        CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+        CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
+        CP_LOAD_STATE6_0_NUM_UNIT(num_tex);
+    const uint32_t load_payload[3] = {
+        state0,
+        static_cast<uint32_t>(desc_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((desc_va >> 32u) & 0xFFFFFFFFu),
+    };
+    NmEmitStatus st = emit_pkt7(CP_LOAD_STATE6_FRAG, load_payload, 3u);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    const uint32_t base_qw[2] = {
+        static_cast<uint32_t>(desc_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((desc_va >> 32u) & 0xFFFFFFFFu),
+    };
+    st = emit_pkt4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, base_qw, 2u);
+    if (st != NM_EMIT_OK) {
+        return st;
+    }
+    return emit_reg32(A6XX_SP_PS_TSIZE(.sp_ps_tsize = num_tex));
+}
+
 NmEmitStatus IbWriter::emit_draw_state_group(uint32_t group_id, uint64_t va, uint32_t dwords) {
     if (group_id >= 32u || va == 0ULL || (va & 0x3ULL) != 0ULL ||
         dwords == 0u || dwords > 0xFFFFu) {
