@@ -3511,12 +3511,31 @@ impl CommandPlan {
                                 att_relocs.push((res_idx, res_desc.gpu_addr.va));
                             }
                             // C1-P0.2: Tiled6_3 and UBWC_4 color attachments must use hardware layer_size!
+                            // Zero-DDR memoryless tiled attachments (va == 0, size == 0, no DDR load/store)
+                            // compute layer_size from geometry alone without requiring a backing BO.
+                            let color_needs_io = matches!(att_eff.load_action, LoadAction::Load)
+                                || matches!(
+                                    att_eff.store_action,
+                                    StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+                                );
                             let color_array_pitch = if rdesc.layout
                                 == native_metal_schema::ImageLayout::Tiled6_3 as u16
                             {
-                                validate_tiled63_surface(&rdesc, samples)
+                                if !color_needs_io && rdesc.gpu_addr.va == 0 && rdesc.gpu_addr.size_bytes == 0 {
+                                    crate::layout::compute_tiled63_layout(
+                                        rdesc.width,
+                                        rdesc.height,
+                                        rdesc.pixel_format,
+                                        samples,
+                                        1,
+                                    )
                                     .map(|t| t.layer_size)
                                     .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                } else {
+                                    validate_tiled63_surface(&rdesc, samples)
+                                        .map(|t| t.layer_size)
+                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                }
                             } else if rdesc.layout
                                 == native_metal_schema::ImageLayout::Ubwc4 as u16
                             {
@@ -3815,7 +3834,10 @@ impl CommandPlan {
                             let fb_fetch_gmem_unsupported = has_fb_fetch_barrier
                                 && (samples > 1
                                     || !rp.color_attachments.iter().any(|a| a.texture.id != 0));
-                            let sysmem_illegal_ds = rp.depth_stencil_attachment.is_some_and(|ds| {
+                            let has_memoryless_color = pl.colors[..pl.color_count as usize].iter().any(|c| {
+                                c.pixel_format != PixelFormat::None as u16 && c.va == 0
+                            });
+                            let sysmem_illegal_ds = has_memoryless_color || rp.depth_stencil_attachment.is_some_and(|ds| {
                                 registry.get_live(ds.texture).map_or(true, |m| {
                                     let d = m.descriptor;
                                     let fmt = d.pixel_format;
@@ -3825,7 +3847,8 @@ impl CommandPlan {
                                     let fmt_ok = fmt == PixelFormat::Depth32Float as u16
                                         || fmt == PixelFormat::Depth16Unorm as u16
                                         || has_st;
-                                    !fmt_ok
+                                    d.gpu_addr.va == 0
+                                        || !fmt_ok
                                         || d.layout == ImageLayout::Linear as u16
                                         || (has_st && d.layout == ImageLayout::Ubwc4 as u16)
                                 })
