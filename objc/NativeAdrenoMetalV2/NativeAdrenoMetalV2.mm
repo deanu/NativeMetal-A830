@@ -31922,6 +31922,11 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
             uint32_t maxSlot = reflectedMaxSlot;
+            if (useAllBufferSlots) {
+                // A830 WindowServer reflection can omit buffer slots; keep all 31 buffer slots
+                // inside the zeroed slice so unbound/unreflected buffer reads never hit stale arena data.
+                maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + 30u);
+            }
             if (activeBufMask != 0u) {
                 const uint32_t hiBuf = 31u - (uint32_t)__builtin_clz(activeBufMask);
                 maxSlot = std::max(maxSlot, (uint32_t)NM_A740_SLOT_BUFFER_BASE + hiBuf);
@@ -31960,7 +31965,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             }
             const BOOL zeroInitFull =
                 (!hasRefl || !hasReflSlotMask || !reflSlotMask || usesArgbuf ||
-                 nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
+                 useAllBufferSlots || nm_v2_disable_bindless_skip() || nm_v2_zero_full_desc_slice());
             uint64_t descPoolOff = 0ULL;
             __unsafe_unretained NMV2TransientBO *descPool = nil;
             // Pack reflected tables locally (up to full 16 KiB table so textured shaders with
