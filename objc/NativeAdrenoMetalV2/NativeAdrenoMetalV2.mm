@@ -34917,14 +34917,17 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
 // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
 - (BOOL)supportsMemorylessRenderTargets {
-    // Keep NO by default (opt-in: NM_A830_MEMORYLESS_RT=1): returning YES causes SkyLight
-    // StartComposite to allocate 50 MiB RGBA16F MRT1 targets and causes QuartzCore to wrap all
-    // 2D Canvas / SVG layers in 4x MSAA (regressing Canvas Lines 4x and Suits 8.6x on Gen8).
-    // Explicit MTLStorageModeMemoryless textures remain fully supported when requested directly.
+    // Gen8: enable by default for non-WindowServer processes (backed by zero-DDR virtual memoryless
+    // tokens + A830 HW VSC binning) so QuartzCore CA::CG::fill_path takes GPU CA::OGL::PathFiller
+    // instead of CPU CA::OGL::Shape::fill_sc_path. Override: NM_A830_MEMORYLESS_RT=0/1.
     if (nm_v2_device_is_gen8(self)) {
         static const BOOL sEnableMemless = []() {
             const char *e = getenv("NM_A830_MEMORYLESS_RT");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+            if (e && e[0] != '\0') {
+                return (e[0] != '0') ? YES : NO;
+            }
+            const char *prog = getprogname();
+            return (prog && strcmp(prog, "WindowServer") == 0) ? NO : YES;
         }();
         return sEnableMemless;
     }
@@ -36054,19 +36057,36 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
         NmV2ResourceInfo info{};
         uint64_t poolEpoch = 0ULL;
-        const BOOL poolEligible = (layers == 1 &&
+        static const BOOL sZeroDdrMemless = []() {
+            const char *e = getenv("NM_A830_ZERO_DDR_MEMLESS");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const BOOL useZeroDdrMemoryless = sZeroDdrMemless && memorylessTiled;
+        const BOOL poolEligible = (!useZeroDdrMemoryless && layers == 1 &&
             tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
-        BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
-                                                 allocBytes:tiled.total_bo_bytes
-                                                     layout:NM_LAYOUT_TILED_6_3
-                                                pixelFormat:fmt
-                                                      width:(uint32_t)desc.width
-                                                     height:(uint32_t)desc.height
-                                                strideBytes:tiled.pixel_pitch
-                                                sampleCount:(uint32_t)sampleCount
-                                                    outInfo:&info
-                                                   outEpoch:&poolEpoch];
-        if (gotBo && !info.cpu_ptr) {
+        BOOL gotBo = NO;
+        if (useZeroDdrMemoryless) {
+            const int32_t arc = nm_v2_resource_alloc_memoryless(
+                st->_dev, NM_RES_TEXTURE_2D, fmt, NM_LAYOUT_TILED_6_3,
+                (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch, &info);
+            if (arc != NM_V2_OK) {
+                nm_v2_log_nil_tex("newTextureWithDescriptor:", "memoryless_alloc_err", desc, fmt, arc, st->_dev);
+                return nil;
+            }
+            gotBo = YES;
+        } else {
+            gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                allocBytes:tiled.total_bo_bytes
+                                                    layout:NM_LAYOUT_TILED_6_3
+                                               pixelFormat:fmt
+                                                     width:(uint32_t)desc.width
+                                                    height:(uint32_t)desc.height
+                                               strideBytes:tiled.pixel_pitch
+                                               sampleCount:(uint32_t)sampleCount
+                                                   outInfo:&info
+                                                  outEpoch:&poolEpoch];
+        }
+        if (!useZeroDdrMemoryless && gotBo && !info.cpu_ptr) {
             nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
                                    info.token_kind, info.token_flags);
             info = NmV2ResourceInfo{};
@@ -36597,15 +36617,28 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         (ycbcrFmt != NM_FMT_NONE) &&
         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
 
-    // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
-    // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
-    const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
-    if (lockRc != kIOReturnSuccess) {
-        nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
-        return nil;
+    // Query IOSurface geometry & base address locklessly first (matching TurnipMetal: avoids
+    // 50%+ CA::CG::Queue stalls inside IOSurfaceClientLock IOKit traps on WebKit.GPU). Only
+    // fall back to IOSurfaceLock(kIOSurfaceLockReadOnly) if base addresses are not yet mapped
+    // or NM_A830_LOCK_IOSURFACE=1 is set.
+    static const BOOL sForceLockIoSurface = []() {
+        const char *e = getenv("NM_A830_LOCK_IOSURFACE");
+        return (e && e[0] == '1') ? YES : NO;
+    }();
+    BOOL lockedIoSurface = NO;
+    void *surfBase = sForceLockIoSurface ? nullptr : IOSurfaceGetBaseAddress(iosurface);
+    void *planeBase = sForceLockIoSurface ? nullptr
+        : ((planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase);
+    if (!surfBase || !planeBase) {
+        const IOReturn lockRc = IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+        if (lockRc != kIOReturnSuccess) {
+            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_lock_err", desc, 0, (int32_t)lockRc);
+            return nil;
+        }
+        lockedIoSurface = YES;
+        surfBase = IOSurfaceGetBaseAddress(iosurface);
+        planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
     }
-    void *surfBase = IOSurfaceGetBaseAddress(iosurface);
-    void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
     size_t bpr = (planeCount > 0)
         ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
         : IOSurfaceGetBytesPerRow(iosurface);
@@ -36663,7 +36696,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             }
         }
     }
-    IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    if (lockedIoSurface) {
+        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+    }
 
     if (!surfBase || !planeBase || allocSize == 0 || planeHeight == 0) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
