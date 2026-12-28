@@ -4513,8 +4513,8 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
                     res.reflection.fs_primid_loc);
     }
 
-    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
-    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
+    // Part B: 32-bit FP atomic (AtomicRmw FAdd) lowers via integer CAS loop to legal Adreno IR3,
+    // while 16-bit FP16 atomic still fails closed with NM_AIR_ERR_UNSUPPORTED_INTRINSIC (R5).
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -4528,7 +4528,7 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         const auto &args = mb.mod.functions[fn_id].arg_value_ids;
         AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf32; gep.operands = {args[0], args[1]};
         const uint32_t ptr = mb.emit(fn_id, 0, gep);
-        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd -> nir_atomic_op_fadd */
+        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd -> CAS loop */
         armw.type_id = tf32; armw.operands = {ptr, c1f};
         (void)mb.emit(fn_id, 0, armw);
         AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
@@ -4542,13 +4542,53 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
         ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
 
         LoweringOptions opts{};
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            res.disasm_text.find("cmpxchg") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected CAS lowering OK, got st=%d err=%s\n%s\n",
+                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP32 atomic lowers via CAS loop (%zu ir3 bytes)\n",
+                    res.ir3_bytes.size());
+    }
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tp_dev = mb.t_ptr(tf16, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp16_atomic_reject_cs", fn_t, false);
+        const uint32_t c1h = mb.add_const_float(tf16, 1.0f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf16; gep.operands = {args[0], args[1]};
+        const uint32_t ptr = mb.emit(fn_id, 0, gep);
+        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd f16 -> fail closed */
+        armw.type_id = tf16; armw.operands = {ptr, c1h};
+        (void)mb.emit(fn_id, 0, armw);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp16_atomic_reject_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        opts.allow_fp16 = true;
         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
         if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
-            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+            std::fprintf(stderr, "[FAIL] r5_fp16_atomic_reject_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
-        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
+        std::printf("[PASS] r5_fp16_atomic_reject_cs: Adreno FP16 atomic fails closed (%s)\n",
+                    res.error_detail.c_str());
     }
 
     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
@@ -5018,6 +5058,84 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
         return false;
     }
     std::printf("[PASS] test_air_mad_intrinsics (%zu ir3 bytes)\n", res.ir3_bytes.size());
+    return true;
+}
+
+static bool test_metal3_atomic_float(ir3_compiler *ir3) {
+    // Metal 3 atomic_float: air.atomic.{global,local}.{add,sub,min,max,xchg}.f.f32
+    // Lowered via 32-bit integer cmpxchg CAS loop for add/sub/min/max and native xchg.
+    const char *ops[] = {"add", "sub", "min", "max", "xchg"};
+    for (int is_local = 0; is_local <= 1; ++is_local) {
+        for (const char *op : ops) {
+            ModBuilder mb;
+            const uint32_t tv = mb.t_void();
+            const uint32_t ti32 = mb.t_int(32);
+            const uint32_t tf32 = mb.t_float();
+            const uint32_t tp_atomic = mb.t_ptr(tf32, is_local ? 3u : 1u);
+            const uint32_t tp_out = mb.t_ptr(tf32, 1u);
+            const uint32_t afn_t = mb.t_fn(tf32, {tp_atomic, tf32, ti32, ti32, ti32});
+            const std::string intr_name = std::string(is_local ? "air.atomic.local." : "air.atomic.global.") +
+                                          op + ".f.f32";
+            const uint32_t fn_atom = mb.add_func(intr_name, afn_t, true);
+            const uint32_t main_t = mb.t_fn(tv, {tp_atomic, tp_out});
+            const std::string entry_name = std::string("m3_af_") + (is_local ? "local_" : "global_") + op;
+            const uint32_t fidx = mb.add_func(entry_name, main_t, false);
+
+            const uint32_t c0 = mb.add_const_int(ti32, 0);
+            const uint32_t cval = mb.add_const_float(tf32, 1.5f);
+
+            mb.begin_func_body(fidx, 1);
+            const auto &args = mb.mod.functions[fidx].arg_value_ids;
+            AirInst call{}; call.kind = InstKind::Call; call.type_id = tf32;
+            call.callee_val_id = mb.mod.functions[fn_atom].value_id;
+            call.operands = {args[0], cval, c0, c0, c0};
+            const uint32_t oldv = mb.emit(fidx, 0, call);
+            AirInst st_out{}; st_out.kind = InstKind::Store; st_out.type_id = tv;
+            st_out.operands = {args[1], oldv}; st_out.alignment = 4;
+            mb.emit(fidx, 0, st_out, false);
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+            mb.emit(fidx, 0, ret, false);
+
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Compute;
+            ep.func_val_id = mb.mod.functions[fidx].value_id;
+            ep.func_name = entry_name;
+            ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+            AirArgMeta b0 = make_buf_arg(0, 0, is_local ? 3u : 1u, is_local ? 64u : 0u, 4);
+            if (!is_local) b0.access = NM_AIR_ACCESS_READ; // Verify float atomic promotes binding to WRITE!
+            ep.inputs = {b0, make_buf_arg(1, 1, 1, 0, 4)};
+
+            LoweringOptions opts{};
+            opts.capture_disasm = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+            if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+                std::fprintf(stderr, "[FAIL] %s failed st=%d err=%s\n",
+                             entry_name.c_str(), res.status, res.error_detail.c_str());
+                return false;
+            }
+            const bool is_xchg = (std::string(op) == "xchg");
+            const char *expect_tok = is_xchg ? "xchg" : "cmpxchg";
+            if (res.disasm_text.find(expect_tok) == std::string::npos) {
+                std::fprintf(stderr, "[FAIL] %s missing '%s' in ir3 disasm:\n%s\n",
+                             entry_name.c_str(), expect_tok, res.disasm_text.c_str());
+                return false;
+            }
+            if (!is_local) {
+                bool slot0_write = false;
+                for (const auto &b : res.meta.bindings) {
+                    if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index == 0u &&
+                        (b.access & NM_AIR_ACCESS_WRITE)) {
+                        slot0_write = true;
+                    }
+                }
+                if (!slot0_write) {
+                    std::fprintf(stderr, "[FAIL] %s did not mark buffer(0) as WRITE\n", entry_name.c_str());
+                    return false;
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_metal3_atomic_float: global & local add/sub/min/max (CAS) + xchg\n");
     return true;
 }
 
@@ -6278,6 +6396,7 @@ int main() {
     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
     if (!test_air_mad_intrinsics(ir3)) ++failures;
+    if (!test_metal3_atomic_float(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
