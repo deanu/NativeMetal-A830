@@ -147,7 +147,8 @@ static bool check(uint32_t chip, const char *dir) {
         (cold.reflection.flags & NM_AIR_REFL_QCTDD10982019_PVTMEM2X) &&
         (imm_preamble
             ? (!cold.reflection.imm_words && cold.reflection.imm_word_count == 0 &&
-               cold.disasm_utf8 && std::strstr(cold.disasm_utf8, "stsc"))
+               cold.disasm_utf8 &&
+               (std::strstr(cold.disasm_utf8, "stc.") || std::strstr(cold.disasm_utf8, "stsc")))
             : (cold.reflection.imm_words && cold.reflection.imm_word_count == 4 &&
                cold.reflection.imm_const_offset_vec4 < cold.reflection.constlen_vec4s)) &&
         cold.disasm_utf8 && std::strstr(cold.disasm_utf8, "mad.f32") &&

@@ -1,0 +1,27 @@
+From: deanu <deanu@users.noreply.github.com>
+Subject: [PATCH] ir3: enable dual-wave reconvergence for all shader stages on A8xx
+
+Upstream Mesa only ran calc_reconvergence(so, true) for compute and
+fragment shaders when has_dual_wave_dispatch is set. On Adreno 830
+(a8xx_gen1), vertex shaders using subgroup vote operations (such as
+simd_broadcast_first + simd_all -> bany) also execute with dual-wave
+dispatch; omitting wave reconvergence leaves branch targets without
+(jp) markers and corrupts skinned vertex positions.
+
+Run the wave reconvergence pass for all shader stages when
+has_dual_wave_dispatch is enabled.
+---
+diff --git a/src/freedreno/ir3/ir3_reconvergence.c b/src/freedreno/ir3/ir3_reconvergence.c
+--- a/src/freedreno/ir3/ir3_reconvergence.c
++++ b/src/freedreno/ir3/ir3_reconvergence.c
+@@ -405,9 +405,7 @@ ir3_calc_reconvergence(struct ir3_shader_variant *so)
+ {
+    so->branchstack = 0;
+ 
+-   if (so->compiler->info->props.has_dual_wave_dispatch &&
+-       (ir3_shader_compute(so) ||
+-        so->type == MESA_SHADER_FRAGMENT)) {
++   if (so->compiler->info->props.has_dual_wave_dispatch) {
+       calc_reconvergence(so, true);
+ 
+       /* The calculated convergence points are wave convergence

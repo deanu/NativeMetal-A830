@@ -1,0 +1,29 @@
+From: deanu <deanu@users.noreply.github.com>
+Subject: [PATCH] ir3: default unspecified cov rounding mode to ROUND_EVEN
+
+When NIR shaders (such as those translated from Metal AIR) do not set
+SPIR-V float_controls_execution_mode, nir_get_rounding_mode_from_float_controls()
+returns nir_rounding_mode_undef. Previously create_cov() left cat1.round
+at 0 (ROUND_ZERO / truncate), diverging from NIR constant folding and
+IEEE-754 / Metal default round-to-nearest-even semantics.
+
+Default unspecified float destination conversions in create_cov() to
+ROUND_EVEN while preserving explicit ROUND_ZERO requests.
+---
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -405,10 +405,10 @@ create_cov(struct ir3_context *ctx, unsigned nrpt,
+          dst_type == TYPE_F16 ? nir_type_float16 : nir_type_float32;
+       nir_rounding_mode rounding_mode =
+          nir_get_rounding_mode_from_float_controls(execution_mode, type);
+-      if (rounding_mode == nir_rounding_mode_rtne)
+-         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+-      else if (rounding_mode == nir_rounding_mode_rtz)
++      if (rounding_mode == nir_rounding_mode_rtz)
+          set_cat1_round(cov.rpts, nrpt, ROUND_ZERO);
++      else
++         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+    }
+ 
+    return cov;

@@ -1,0 +1,142 @@
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Subject: [PATCH] ir3: fix issues caught by nir-optest (Mesa !47276)
+
+
+Cherry-pick of Mesa merge request !47276 (MIT, open at carry time),
+5 commits, tip 2c2d0241e389ab63792619a83afefdd19237466f:
+  1b9a9e73bab8 nir: Rename imadsh_mix16 to be a vendor-specific _ir3 opcode.
+  2123cf4dfe16 nir: Correct imadsh_mix16_ir3 constant evaluation.
+  89ce503cb8b9 nir: Add a lowering for find_lsb with ufind_msb_rev and bitfield_reverse.
+  7077652d8f1a ir3: Use NIR lowering for find_lsb instead of home-rolled.
+  2c2d0241e389 ir3: Add missing icsel_eqz to lower_bit_size.
+MR base 4a8bf17d0347 (the !47215 head already in pin 1b7dfc3d56f4).
+Applied with git apply, zero fuzz/conflicts, on top of patch 0006.
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+
+diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
+index 4d8a88d..172b193 100644
+--- a/src/compiler/nir/nir_opcodes.py
++++ b/src/compiler/nir/nir_opcodes.py
+@@ -1476,9 +1476,9 @@ binop("amul", tint, _2src_commutative + associative, "src0 * src1")
+ # ir3-specific instruction that maps directly to mul-add shift high mix,
+ # (IMADSH_MIX16 i.e. al * bh << 16 + c). It is used for lowering integer
+ # multiplication (imul) on Freedreno backend..
+-opcode("imadsh_mix16", 0, tint32,
++opcode("imadsh_mix16_ir3", 0, tint32,
+        [0, 0, 0], [tint32, tint32, tint32], False, "", """
+-dst = (((int32_t)(((uint32_t)src0 & 0x0000ffff) << 16) * (src1 & 0xffff0000)) >> 16) + src2;
++dst = (((uint32_t)src0 & 0xffff) * ((uint32_t)src1 >> 16) << 16) + src2;
+ """)
+ 
+ # ir3-specific instruction that maps directly to ir3 mad.s24.
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index aea3d5b..74bc93a 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -2840,6 +2840,12 @@ optimizations.extend([
+     ('ufind_msb', ('iand', 'value', ('ineg', 'value'))),
+     'options->lower_find_lsb'),
+ 
++   # Widen before reversing, so that the lowest bit lands in bit 31.  (64-bit
++   # values were handled above.)
++   (('find_lsb', 'value'),
++    ('ufind_msb_rev', ('bitfield_reverse', ('u2u32', 'value'))),
++    'options->lower_find_lsb && options->has_find_msb_rev && !options->lower_bitfield_reverse'),
++
+    (('find_lsb', 'value'),
+     ('ufind_msb', ('u2u32', ('iand', 'value', ('ineg', 'value')))),
+     'options->lower_find_lsb'),
+@@ -3617,8 +3623,8 @@ optimizations += [
+    # 'al * bl': If either 'al' or 'bl' is zero, return zero.
+    (('umul_16x16', '#a(is_lower_half_zero)', 'b'), (0)),
+    # '(al * bh) << 16 + c': If either 'al' or 'bh' is zero, return 'c'.
+-   (('imadsh_mix16', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
+-   (('imadsh_mix16', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
++   (('imadsh_mix16_ir3', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
++   (('imadsh_mix16_ir3', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
+ ]
+ 
+ # These kinds of sequences can occur after nir_opt_peephole_select.
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index 88cad27..e6198c5 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -126,6 +126,7 @@ static const nir_shader_compiler_options ir3_base_options = {
+    .lower_fmod = true,
+    .lower_fdiv = true,
+    .lower_isign = true,
++   .lower_find_lsb = true,
+    .lower_ifind_msb = true,
+    .lower_ufind_msb = true,
+    .lower_mul_high = true,
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 8323168..cc8c8d1 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -978,7 +978,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    case nir_op_umul_16x16:
+       dst = ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
+       break;
+-   case nir_op_imadsh_mix16:
++   case nir_op_imadsh_mix16_ir3:
+       if (use_shared) {
+          struct ir3_instruction_rpt sixteen =
+             create_immed_shared_rpt(b, dst_sz, 16, true);
+@@ -1220,10 +1220,6 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    case nir_op_ifind_msb_rev:
+       dst = ir3_CLZ_S_rpt(b, dst_sz, src[0], 0);
+       break;
+-   case nir_op_find_lsb:
+-      dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);
+-      dst = ir3_CLZ_B_rpt(b, dst_sz, dst, 0);
+-      break;
+    case nir_op_bitfield_reverse:
+       dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);
+       break;
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index ed05c8f..c60a917 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -234,6 +234,10 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
+    return true;
+ }
+ 
++/* 8-bit values in ir3 are treated as half-regs containing (undef, low 8 bits).
++ * So, we lower any operations whose results would be affected by the high 8
++ * bits (or ops with a bit count arg, which should be masked to & 7 not & 15).
++ */
+ static unsigned
+ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+ {
+@@ -271,6 +275,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       case nir_op_ushr:
+          return alu->def.bit_size == 8 ? 16 : 0;
+       case nir_op_bitfield_reverse:
++         /* BFREV.B always operates in 32 bits, even with half-reg src and dst */
+          return alu->def.bit_size < 32 ? 32 : 0;
+       case nir_op_ieq:
+       case nir_op_ige:
+@@ -278,6 +283,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       case nir_op_ine:
+       case nir_op_uge:
+       case nir_op_ult:
++      case nir_op_icsel_eqz:
+       case nir_op_bit_count:
+       case nir_op_bitz:
+       case nir_op_bitnz:
+diff --git a/src/freedreno/ir3/ir3_nir_imul.py b/src/freedreno/ir3/ir3_nir_imul.py
+index 802aa49..cdbdfda 100644
+--- a/src/freedreno/ir3/ir3_nir_imul.py
++++ b/src/freedreno/ir3/ir3_nir_imul.py
+@@ -7,8 +7,8 @@ import argparse
+ import sys
+ 
+ imul_lowering = [
+-        (('imul', 'a@32', 'b@32'), ('imadsh_mix16', 'b', 'a', ('imadsh_mix16', 'a', 'b', ('umul_16x16', 'a', 'b')))),
+-        (('umul_32x16', 'a', 'b'), ('imadsh_mix16', 'b', 'a', ('umul_16x16', 'a', 'b'))),
++        (('imul', 'a@32', 'b@32'), ('imadsh_mix16_ir3', 'b', 'a', ('imadsh_mix16_ir3', 'a', 'b', ('umul_16x16', 'a', 'b')))),
++        (('umul_32x16', 'a', 'b'), ('imadsh_mix16_ir3', 'b', 'a', ('umul_16x16', 'a', 'b'))),
+         # We want to run the imad24 rule late so that it doesn't fight
+         # with constant folding the (imul24, a, b).  Since this pass is
+         # run late, and this is kinda imul related, this seems like a
