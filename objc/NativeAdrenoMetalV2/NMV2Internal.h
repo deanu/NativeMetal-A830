@@ -772,8 +772,15 @@ static inline BOOL nm_v2_trace_sample_dims(uint32_t width, uint32_t height) {
     return (width == 1440u && height == 1120u) || (width == 1120u && height == 1440u);
 }
 NMV2_PRIVATE void nm_v2_trace_sample_surface(const char *tag, uint32_t iosurfaceId, IOSurfaceRef surf,
-                                             uint32_t width, uint32_t height, uint64_t bpr,
-                                             uint32_t pixelFormat, uint32_t fourcc);
+                                             uint32_t width, uint32_t height, uint32_t bpr,
+                                             uint32_t fmt, const char *ctx);
+static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+    static const bool sDisabled = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SS6_INDIRECT_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
 NMV2_PRIVATE os_log_t nm_v2_os_log(void);
 NMV2_PRIVATE void nm_v2_oslog_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 NMV2_PRIVATE void nm_v2_note_device_status(NmV2Device *dev, int32_t waitRc);
@@ -4106,6 +4113,10 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
                                           size_t depth,
                                           BOOL forceSnapshotBounce = NO);
 NMV2_PRIVATE Class nm_v2_device_superclass(void);
+NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device,
+                                                          MTLTextureDescriptor *desc,
+                                                          IOSurfaceRef surface,
+                                                          NSUInteger plane);
 #if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
 NMV2_PRIVATE bool nm_v2_air_service_is_enabled(void);
 NMV2_PRIVATE Class nm_v2_air_device_callbacks_class(void);
