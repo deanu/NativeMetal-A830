@@ -38,7 +38,7 @@ static float nm_xr_decode(unsigned code, bool srgb) {
     return copysignf(m <= 0.04045f ? m / 12.92f : powf((m + 0.055f) / 1.055f, 2.4f), v);
 }
 
-static void nm_v2_transfer_xr10(const NMV2XR10Planes &p, uint8_t *surface, uint8_t *shadow,
+static inline void nm_v2_transfer_xr10(const NMV2XR10Planes &p, uint8_t *surface, uint8_t *shadow,
                                size_t pitch, size_t height, bool write) {
     for (size_t y = 0; y < height; ++y) {
         uint8_t *rgb = surface + p.rgbOffset + y * p.rgbPitch;

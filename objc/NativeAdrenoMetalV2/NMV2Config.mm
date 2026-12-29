@@ -14,7 +14,6 @@ namespace {
 
 static char g_bootargs[2048] = {0};
 static bool g_bootargs_ok = false;
-static NMV2RuntimeConfig g_cfg{};
 static char g_override_summary[1024] = {0};
 
 static void nm_v2_load_bootargs_once(void) {
@@ -57,6 +56,12 @@ static void nm_v2_append_override(size_t &pos, uint32_t &count, const char *tag)
 }
 
 }  // namespace
+
+NMV2_PRIVATE NMV2RuntimeConfig g_nmv2Config{};
+
+__attribute__((constructor)) static void nm_v2_config_ctor(void) {
+    nm_v2_config_init();
+}
 
 NMV2_PRIVATE bool nm_v2_bootargs_has_word(const char *word) {
     if (!word || word[0] == '\0') return false;
@@ -203,13 +208,13 @@ NMV2_PRIVATE void nm_v2_config_init(void) {
         if (c.air_cache_only) nm_v2_append_override(pos, overrides, "air_cache_only=1");
 
         c.override_count = overrides;
-        g_cfg = c;
+        g_nmv2Config = c;
     });
 }
 
 NMV2_PRIVATE const NMV2RuntimeConfig *nm_v2_config(void) {
     nm_v2_config_init();
-    return &g_cfg;
+    return &g_nmv2Config;
 }
 
 NMV2_PRIVATE void nm_v2_config_log_overrides(void) {

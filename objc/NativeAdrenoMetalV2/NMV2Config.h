@@ -48,9 +48,17 @@ typedef struct NMV2RuntimeConfig {
     uint32_t override_count;     // Number of non-default env/bootargs overrides active
 } NMV2RuntimeConfig;
 
+// Process-wide read-only configuration global (populated at library load / nm_v2_config_init).
+// Hot-path callers use nm_v2_cfg() for a single adrp+ldrb with zero dispatch_once overhead.
+NMV2_PRIVATE extern NMV2RuntimeConfig g_nmv2Config;
+
 // Initialize and return the process-wide read-only configuration singleton (thread-safe via dispatch_once).
 NMV2_PRIVATE void nm_v2_config_init(void);
 NMV2_PRIVATE const NMV2RuntimeConfig *nm_v2_config(void);
+
+static inline const NMV2RuntimeConfig *nm_v2_cfg(void) {
+    return &g_nmv2Config;
+}
 
 // Cached kern.bootargs helpers (issues sysctlbyname("kern.bootargs") at most once per process).
 NMV2_PRIVATE bool nm_v2_bootargs_has_word(const char *word);

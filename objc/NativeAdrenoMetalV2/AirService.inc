@@ -41,7 +41,6 @@ static bool nm_air_service_enabled() {
 static char nmAirKey;
 static char nmAirContext;
 static constexpr NSUInteger nmAirFlags = (1u << 3) | (1u << 4) | (1u << 8);
-static inline Class nm_v2_device_superclass(void);
 
 @interface NMAirService : NSObject {
 @public
