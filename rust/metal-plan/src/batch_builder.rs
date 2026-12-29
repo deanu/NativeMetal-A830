@@ -2994,6 +2994,11 @@ impl CommandPlan {
 
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
+        // Track GMEM passes that reference zero-DDR memoryless attachment(s) (`va == 0 && size == 0`).
+        // If the pass body emits a mid-pass barrier or multi-tile-unsafe op that forces SYSMEM
+        // fallback in `pm4-a740`/`pm4-a8xx`, reject `prepare_inprocess` before mutating
+        // `cache_tracker` so `native-metal-v2-ffi` lazily materializes DDR backing and retries.
+        let mut zero_ddr_gmem_passes: Vec<(u32, u32)> = Vec::new();
 
         // vsc_r9: 16-slot direct-mapped cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens
         // (4 slots thrashed on draws touching 7+ unique tokens).
@@ -4436,6 +4441,7 @@ impl CommandPlan {
                                         || a.layout == ImageLayout::Linear as u16
                                         || a.layout == ImageLayout::Tiled6_3 as u16
                                 });
+                            let mut gmem_tiles: u32 = 1;
                             pl.render_mode = match decision {
                                 RenderModeDecision::Gmem {
                                     bin_width,
@@ -4444,6 +4450,7 @@ impl CommandPlan {
                                 } => {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
+                                    gmem_tiles = tiles;
                                     // Avoid replaying a single draw in every GMEM tile for a
                                     // disposable input. Keep load/store and synchronization intact.
                                     let stream_color = tiles > 1
@@ -4494,6 +4501,28 @@ impl CommandPlan {
                                     RenderMode::Sysmem as u32
                                 }
                             };
+                            if pl.render_mode == RenderMode::Gmem as u32 {
+                                let has_zero_ddr_att = has_memoryless_color
+                                    || rp.depth_stencil_attachment.is_some_and(|ds| {
+                                        registry.get_live(ds.texture).is_ok_and(|m| {
+                                            m.descriptor.gpu_addr.va == 0
+                                                && m.descriptor.gpu_addr.size_bytes == 0
+                                        })
+                                    })
+                                    || sep_stencil_rdesc_opt.is_some_and(|st_d| {
+                                        st_d.gpu_addr.va == 0 && st_d.gpu_addr.size_bytes == 0
+                                    });
+                                if has_zero_ddr_att {
+                                    if gmem_tiles > 1 && has_uav_write {
+                                        note_reject_detail(format!(
+                                            "pass {}: multi-tile ({} tiles) zero-DDR memoryless GMEM pass with UAV write requires SYSMEM materialization",
+                                            pass_id, gmem_tiles
+                                        ));
+                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                    }
+                                    zero_ddr_gmem_passes.push((pass_id, gmem_tiles));
+                                }
+                            }
                             if pl.render_mode == RenderMode::Sysmem as u32 {
                                 static LOG_VSC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                                 static SYSMEM_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7343,6 +7372,41 @@ impl CommandPlan {
             }
         }
 
+        if !zero_ddr_gmem_passes.is_empty() {
+            for &(z_pass_id, z_tiles) in &zero_ddr_gmem_passes {
+                for cmd in &commands {
+                    if cmd.pass_id != z_pass_id {
+                        continue;
+                    }
+                    if cmd.opcode == CommandOpcode::Barrier as u16 {
+                        let a0 = cmd.inline_args[0];
+                        let a1 = cmd.inline_args[1];
+                        let a2 = cmd.inline_args[2];
+                        let is_fb_fetch = a0 == 1 && a1 == 0;
+                        let is_single_tile_buf = z_tiles == 1 && a0 != 0 && a1 != 0 && a2 == 4;
+                        if !is_fb_fetch && !is_single_tile_buf {
+                            note_reject_detail(format!(
+                                "pass {}: zero-DDR memoryless GMEM pass ({} tiles) has mid-pass barrier ({},{},{}); materialization required for SYSMEM fallback",
+                                z_pass_id, z_tiles, a0, a1, a2
+                            ));
+                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                        }
+                    } else if z_tiles > 1
+                        && (cmd.opcode == CommandOpcode::WriteTimestamp as u16
+                            || ((cmd.opcode == CommandOpcode::WaitFence as u16
+                                || cmd.opcode == CommandOpcode::SignalFence as u16)
+                                && cmd.inline_args[0] != 0))
+                    {
+                        note_reject_detail(format!(
+                            "pass {}: multi-tile ({} tiles) zero-DDR memoryless GMEM pass has op {}; materialization required for SYSMEM fallback",
+                            z_pass_id, z_tiles, cmd.opcode
+                        ));
+                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                }
+            }
+        }
+
         if commit_cache_now {
             // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
             // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
@@ -9789,6 +9853,410 @@ mod deferred_store_action_tests {
         let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
         let pl = extract_begin_pass_payload(&frozen.batch_bytes);
         assert_eq!(pl.render_mode, RenderMode::Sysmem as u32);
+    }
+
+    #[test]
+    fn multi_tile_zero_ddr_gmem_midpass_barrier_requires_materialization_and_single_tile_stays_zero_ddr() {
+        use native_metal_schema::{BlendFactor, BlendOp, CullMode};
+        let make_memless_desc = |id: u64, w: u32, h: u32| -> NmResourceDescriptor {
+            let tiled = crate::layout::compute_tiled63_layout(
+                w,
+                h,
+                PixelFormat::Bgra8Unorm as u16,
+                1,
+                1,
+            )
+            .unwrap();
+            let mut d = make_tex_desc(
+                id,
+                0,
+                0,
+                PixelFormat::Bgra8Unorm,
+                ImageLayout::Tiled6_3,
+                w,
+                h,
+                tiled.pixel_pitch,
+            );
+            d.gpu_addr.align_bytes = 4096;
+            d
+        };
+        let make_buf_desc = |id: u64, va: u64, sz: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Buffer as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                size_bytes: sz,
+                align_bytes: 4096,
+                address_space_generation: 1,
+                flags: 0,
+            },
+            visibility: native_metal_schema::NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: sz as u32,
+            height: 1,
+            stride_bytes: sz as u32,
+        };
+
+        // 1. Multi-tile (2650x1024, c=3 MRT: linear c[0] + zero-DDR memoryless Tiled6_3 c[1..2])
+        //    reproducing Safari/WebKit.GPU so.com `gmem_mid_bar bar=(6,6,4)` failure:
+        //    must reject before materialization so FFI lazily allocates DDR backing, then succeed on retry.
+        {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let mut cache = CacheOwnershipTracker::default();
+            let c0_stride = 10624u32; // align_up(2650 * 4, 64)
+            let c0_tok = reg
+                .register_resource(
+                    make_tex_desc(
+                        101,
+                        ADRENO740_VA_START + 0x100_0000,
+                        u64::from(c0_stride) * 1024,
+                        PixelFormat::Bgra8Unorm,
+                        ImageLayout::Linear,
+                        2650,
+                        1024,
+                        c0_stride,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let c1_tok = reg
+                .register_resource(make_memless_desc(102, 2650, 1024), None, None)
+                .unwrap();
+            let c2_tok = reg
+                .register_resource(make_memless_desc(103, 2650, 1024), None, None)
+                .unwrap();
+            let pool_tok = reg
+                .register_resource(
+                    make_buf_desc(104, ADRENO740_VA_START + 0x400_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let buf_tok = reg
+                .register_resource(
+                    make_buf_desc(105, ADRENO740_VA_START + 0x410_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let vs_tok = reg
+                .register_resource(
+                    make_buf_desc(106, ADRENO740_VA_START + 0x420_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let fs_tok = reg
+                .register_resource(
+                    make_buf_desc(107, ADRENO740_VA_START + 0x430_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let pso_3mrt = RenderPipelineState {
+                vs_shader: vs_tok,
+                vs_offset: 0,
+                vs_constlen_vec4s: 4,
+                vs_instrlen: 1,
+                vs_full_regs: 4,
+                vs_half_regs: 0,
+                vs_branchstack: 0,
+                vs_flags: 0,
+                fs_shader: fs_tok,
+                fs_offset: 0,
+                fs_constlen_vec4s: 4,
+                fs_instrlen: 1,
+                fs_full_regs: 4,
+                fs_half_regs: 0,
+                fs_branchstack: 0,
+                fs_flags: 0x7u32 << 8, // marks c[0..2] active so drop_unused_rt keeps all 3 MRTs
+                vpc_stride: 4,
+                pos_loc: 0,
+                psize_loc: 0xFC,
+                num_nonpos_var: 0,
+                vs_out_count: 1,
+                vfd_vertex_regid: 0xFC,
+                vfd_instance_regid: 0xFC,
+                ps_ij_persp_pixel_regid: 0xFC,
+                vs_out_reg: [0; 4],
+                vs_vpc_dst: [0; 4],
+                cull_mode: CullMode::None,
+                front_facing_cw: false,
+                sample_count: 1,
+                color_write_mask: 0xF,
+                blend_enable: false,
+                src_rgb_factor: BlendFactor::One,
+                dst_rgb_factor: BlendFactor::Zero,
+                rgb_blend_op: BlendOp::Add,
+                src_alpha_factor: BlendFactor::One,
+                dst_alpha_factor: BlendFactor::Zero,
+                alpha_blend_op: BlendOp::Add,
+                mrt0_format: PixelFormat::Bgra8Unorm as u16,
+                ps_output_regid: 0,
+                ps_sysval_regs: 0,
+            };
+
+            let mut plan = CommandPlan::new(
+                100,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            plan.set_chip_id(0x4305_0a01); // Adreno 830
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![
+                    RenderPassAttachment {
+                        texture: c0_tok,
+                        resolve_texture: None,
+                        load_action: LoadAction::DontCare,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    },
+                    RenderPassAttachment {
+                        texture: c1_tok,
+                        resolve_texture: None,
+                        load_action: LoadAction::DontCare,
+                        store_action: StoreAction::DontCare,
+                        clear_value: [0; 4],
+                    },
+                    RenderPassAttachment {
+                        texture: c2_tok,
+                        resolve_texture: None,
+                        load_action: LoadAction::DontCare,
+                        store_action: StoreAction::DontCare,
+                        clear_value: [0; 4],
+                    },
+                ],
+                depth_stencil_attachment: None,
+                render_width: 2650,
+                render_height: 1024,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.bind_render_pipeline(pso_3mrt).unwrap();
+            plan.set_graphics_bindless_with_refs(0, pool_tok, vec![(buf_tok, ACCESS_WRITE)])
+                .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.set_graphics_bindless_with_refs(0, pool_tok, vec![(buf_tok, ACCESS_READ)])
+                .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.end_render_pass().unwrap();
+
+            let mut scratch = PrepareScratch::default();
+            let first = plan.prepare_inprocess_in_place_with_scratch(
+                &reg,
+                &mut cache,
+                1,
+                &mut scratch,
+                PreparedVecs::default(),
+            );
+            assert!(
+                matches!(first, Err(PlanError::Emit(EmitStatus::UnsupportedFeature))),
+                "expected UnsupportedFeature to trigger lazy DDR materialization, got {:?}",
+                first.err()
+            );
+
+            let zero_ddr = plan.collect_zero_ddr_memoryless_attachments(&reg);
+            assert_eq!(zero_ddr.len(), 2);
+            let tiled = crate::layout::compute_tiled63_layout(
+                2650,
+                1024,
+                PixelFormat::Bgra8Unorm as u16,
+                1,
+                1,
+            )
+            .unwrap();
+            reg.materialize_memoryless(
+                c1_tok,
+                ADRENO740_VA_START + 0x500_0000,
+                tiled.total_bo_bytes,
+                4096,
+                1,
+            )
+            .unwrap();
+            reg.materialize_memoryless(
+                c2_tok,
+                ADRENO740_VA_START + 0x700_0000,
+                tiled.total_bo_bytes,
+                4096,
+                1,
+            )
+            .unwrap();
+
+            let frozen = plan
+                .freeze_to_batch(&reg, &mut cache, 1)
+                .expect("retry after lazy DDR materialization must succeed");
+            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+            assert_eq!(pl.color_count, 3);
+            assert_ne!(pl.colors[1].va, 0);
+            assert_ne!(pl.colors[2].va, 0);
+        }
+
+        // 2. Guardrail #5: single-tile (352x352) zero-DDR memoryless pass with standalone
+        //    buffer-only barrier (bar=(*,*,4)) must stay 0-DDR GMEM without materialization.
+        {
+            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+            let mut cache = CacheOwnershipTracker::default();
+            let c0_stride = 1408u32; // align_up(352 * 4, 64)
+            let c0_tok = reg
+                .register_resource(
+                    make_tex_desc(
+                        201,
+                        ADRENO740_VA_START + 0x100_0000,
+                        u64::from(c0_stride) * 352,
+                        PixelFormat::Bgra8Unorm,
+                        ImageLayout::Linear,
+                        352,
+                        352,
+                        c0_stride,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let c1_tok = reg
+                .register_resource(make_memless_desc(202, 352, 352), None, None)
+                .unwrap();
+            let pool_tok = reg
+                .register_resource(
+                    make_buf_desc(203, ADRENO740_VA_START + 0x200_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let buf_tok = reg
+                .register_resource(
+                    make_buf_desc(204, ADRENO740_VA_START + 0x210_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let vs_tok = reg
+                .register_resource(
+                    make_buf_desc(205, ADRENO740_VA_START + 0x220_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let fs_tok = reg
+                .register_resource(
+                    make_buf_desc(206, ADRENO740_VA_START + 0x230_0000, 4096),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let pso_2mrt = RenderPipelineState {
+                vs_shader: vs_tok,
+                vs_offset: 0,
+                vs_constlen_vec4s: 4,
+                vs_instrlen: 1,
+                vs_full_regs: 4,
+                vs_half_regs: 0,
+                vs_branchstack: 0,
+                vs_flags: 0,
+                fs_shader: fs_tok,
+                fs_offset: 0,
+                fs_constlen_vec4s: 4,
+                fs_instrlen: 1,
+                fs_full_regs: 4,
+                fs_half_regs: 0,
+                fs_branchstack: 0,
+                fs_flags: 0x3u32 << 8, // marks c[0..1] active
+                vpc_stride: 4,
+                pos_loc: 0,
+                psize_loc: 0xFC,
+                num_nonpos_var: 0,
+                vs_out_count: 1,
+                vfd_vertex_regid: 0xFC,
+                vfd_instance_regid: 0xFC,
+                ps_ij_persp_pixel_regid: 0xFC,
+                vs_out_reg: [0; 4],
+                vs_vpc_dst: [0; 4],
+                cull_mode: CullMode::None,
+                front_facing_cw: false,
+                sample_count: 1,
+                color_write_mask: 0xF,
+                blend_enable: false,
+                src_rgb_factor: BlendFactor::One,
+                dst_rgb_factor: BlendFactor::Zero,
+                rgb_blend_op: BlendOp::Add,
+                src_alpha_factor: BlendFactor::One,
+                dst_alpha_factor: BlendFactor::Zero,
+                alpha_blend_op: BlendOp::Add,
+                mrt0_format: PixelFormat::Bgra8Unorm as u16,
+                ps_output_regid: 0,
+                ps_sysval_regs: 0,
+            };
+
+            let mut plan = CommandPlan::new(
+                200,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            plan.set_chip_id(0x4305_0a01); // Adreno 830
+            let rp = RenderPassDescriptor {
+                color_attachments: vec![
+                    RenderPassAttachment {
+                        texture: c0_tok,
+                        resolve_texture: None,
+                        load_action: LoadAction::Clear,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    },
+                    RenderPassAttachment {
+                        texture: c1_tok,
+                        resolve_texture: None,
+                        load_action: LoadAction::DontCare,
+                        store_action: StoreAction::DontCare,
+                        clear_value: [0; 4],
+                    },
+                ],
+                depth_stencil_attachment: None,
+                render_width: 352,
+                render_height: 352,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.bind_render_pipeline(pso_2mrt).unwrap();
+            plan.set_graphics_bindless_with_refs(0, pool_tok, vec![(buf_tok, ACCESS_WRITE)])
+                .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.set_graphics_bindless_with_refs(0, pool_tok, vec![(buf_tok, ACCESS_READ)])
+                .unwrap();
+            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
+                .unwrap();
+            plan.end_render_pass().unwrap();
+
+            let frozen = plan
+                .freeze_to_batch(&reg, &mut cache, 1)
+                .expect("1-tile zero-DDR pass with standalone buffer barrier must stay 0-DDR GMEM");
+            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+            assert_eq!(pl.color_count, 2);
+            assert_eq!(pl.render_mode, RenderMode::Gmem as u32);
+            assert_eq!(pl.colors[1].va, 0);
+        }
     }
 }
 
