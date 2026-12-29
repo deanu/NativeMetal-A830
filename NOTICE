@@ -72,3 +72,8 @@ credited below:
      Referenced for deduplicating 256-slot TPL1 custom border color entries in `NMV2DeviceState`
      and supporting Apple's `borderColor == 3` (`customBorderColorValue_0..3`) SPI, with host unit
      test `nm_border_color_test.cpp`.
+   - Commit 5b5e2af2 (`objc/NativeAdrenoMetalV2/nm_shcache_files.h`):
+     Referenced for zero-log Seatbelt ancestor probing (`nm_shcache_create_refused`), unified
+     no-`fsync` atomic publish (`nm_shcache_publish`), and `"NMM3"` SHA-256 payload-verified MSL
+     cache entries (`nm_msl_entry_head`/`nm_msl_entry_ok`), with host unit test
+     `nm_shcache_files_test.cpp`.

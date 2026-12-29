@@ -3,6 +3,7 @@
 
 #import "NMV2HotInline.h"
 #include "nm_logic_op.h"
+#include "nm_shcache_files.h"
 
 // Shared NMV2_PRIVATE globals (declared extern in NMV2Internal.h)
 NMV2_PRIVATE std::atomic<uint32_t> g_nmv2DescChipId{0u};
@@ -37,12 +38,26 @@ NMV2_PRIVATE BOOL nm_v2_log_cache_enabled(void) {
     return nm_v2_cfg()->log_cache ? YES : NO;
 }
 
+static bool nm_v2_sandbox_create_refused(const char *path) {
+    if (!path || path[0] == '\0' || !nm_v2_cfg()->shcache_atomic_enabled) return false;
+    using SandboxCheckFn = int (*)(pid_t, const char *, int, ...);
+    static SandboxCheckFn sFn = reinterpret_cast<SandboxCheckFn>(dlsym(RTLD_DEFAULT, "sandbox_check"));
+    if (!sFn) return false;
+    const pid_t pid = getpid();
+    // SANDBOX_FILTER_PATH (1) | SANDBOX_CHECK_NO_REPORT (0x40000000)
+    constexpr int kFilterNoReport = 1 | 0x40000000;
+    return nm_shcache_create_refused(path, [pid](const char *p) {
+        return sFn(pid, "file-write-create", kFilterNoReport, p) != 0;
+    });
+}
+
 NMV2_PRIVATE BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
     if (!dir || dir.length == 0) return NO;
     const char *utf8 = dir.fileSystemRepresentation;
     if (!utf8 || utf8[0] == '\0') return NO;
     const size_t len = strlen(utf8);
     if (len >= 960u) return NO;
+    if (nm_v2_sandbox_create_refused(utf8)) return NO;
 
     BOOL isDir = NO;
     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
@@ -11154,14 +11169,21 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
             if (cached) {
                 NSData *cachedMtlb = nil;
                 if (metalNaming) {
-                    // Envelope: "NMML" (4B) + full SHA-256 digest (32B) + raw MTLB payload.
-                    constexpr NSUInteger kHdr = 4u + CC_SHA256_DIGEST_LENGTH;
-                    const uint8_t *cb = (const uint8_t *)cached.bytes;
-                    if (cached.length >= kHdr + 4u &&
-                        memcmp(cb, "NMML", 4) == 0 &&
-                        memcmp(cb + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH) == 0 &&
-                        memcmp(cb + kHdr, "MTLB", 4) == 0) {
-                        cachedMtlb = [cached subdataWithRange:NSMakeRange(kHdr, cached.length - kHdr)];
+                    auto sha256Fn = [](const void *data, size_t len, uint8_t *out32) {
+                        CC_SHA256(data, (CC_LONG)len, out32);
+                    };
+                    if (nm_msl_entry_ok(cached.bytes, cached.length, cacheDigest, sha256Fn)) {
+                        cachedMtlb = [cached subdataWithRange:NSMakeRange(kNmMslEntryHead, cached.length - kNmMslEntryHead)];
+                    } else {
+                        // Legacy envelope: "NMML" (4B) + full SHA-256 key digest (32B) + raw MTLB payload.
+                        constexpr NSUInteger kHdr = 4u + CC_SHA256_DIGEST_LENGTH;
+                        const uint8_t *cb = (const uint8_t *)cached.bytes;
+                        if (cached.length >= kHdr + 4u &&
+                            memcmp(cb, "NMML", 4) == 0 &&
+                            memcmp(cb + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH) == 0 &&
+                            memcmp(cb + kHdr, "MTLB", 4) == 0) {
+                            cachedMtlb = [cached subdataWithRange:NSMakeRange(kHdr, cached.length - kHdr)];
+                        }
                     }
                 } else if (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0) {
                     cachedMtlb = cached;
@@ -11248,45 +11270,67 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     if (metalNaming) {
                         NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
                         const char *tmpFs = tmpPath.fileSystemRepresentation;
-                        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-                        if (fd < 0 && errno == EEXIST) {
-                            struct stat stTmp{};
-                            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
-                                (void)unlink(tmpFs);
-                                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-                            }
-                        }
-                        if (fd >= 0) {
-                            uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
-                            memcpy(hdr, "NMML", 4);
-                            memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
-                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
-                                size_t off = 0;
-                                while (off < n) {
-                                    ssize_t r = write(wfd, p + off, n - off);
-                                    if (r < 0) {
-                                        if (errno == EINTR) continue;
-                                        return false;
-                                    }
-                                    off += (size_t)r;
-                                }
-                                return true;
+                        if (nm_v2_cfg()->shcache_atomic_enabled) {
+                            uint8_t hdr[kNmMslEntryHead];
+                            auto sha256Fn = [](const void *data, size_t len, uint8_t *out32) {
+                                CC_SHA256(data, (CC_LONG)len, out32);
                             };
-                            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
-                                            writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
-                            const bool closed = (close(fd) == 0);
-                            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
-                                (void)unlink(tmpFs);
+                            nm_msl_entry_head(hdr, cacheDigest, metallib.bytes, metallib.length, sha256Fn);
+                            if (!nm_shcache_publish(tmpFs, finalFs, hdr, sizeof(hdr), metallib.bytes, metallib.length)) {
                                 if (nm_v2_log_cache_enabled()) {
                                     fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
                                             (int)getpid(), finalFs ?: "", errno);
+                                }
+                            }
+                        } else {
+                            int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+                            if (fd < 0 && errno == EEXIST) {
+                                struct stat stTmp{};
+                                if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
+                                    (void)unlink(tmpFs);
+                                    fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+                                }
+                            }
+                            if (fd >= 0) {
+                                uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
+                                memcpy(hdr, "NMML", 4);
+                                memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
+                                auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+                                    size_t off = 0;
+                                    while (off < n) {
+                                        ssize_t r = write(wfd, p + off, n - off);
+                                        if (r < 0) {
+                                            if (errno == EINTR) continue;
+                                            return false;
+                                        }
+                                        off += (size_t)r;
+                                    }
+                                    return true;
+                                };
+                                const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
+                                                writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
+                                const bool closed = (close(fd) == 0);
+                                if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
+                                    (void)unlink(tmpFs);
+                                    if (nm_v2_log_cache_enabled()) {
+                                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
+                                                (int)getpid(), finalFs ?: "", errno);
+                                    }
                                 }
                             }
                         }
                     } else {
                         NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
                                              cachePath, (int)getpid(), arc4random()];
-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
+                        if (nm_v2_cfg()->shcache_atomic_enabled) {
+                            if (!nm_shcache_publish(tmpFile.fileSystemRepresentation, finalFs,
+                                                    nullptr, 0u, metallib.bytes, metallib.length)) {
+                                if (nm_v2_log_cache_enabled()) {
+                                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s errno=%d\n",
+                                            (int)getpid(), finalFs ?: "", errno);
+                                }
+                            }
+                        } else if ([metallib writeToFile:tmpFile atomically:NO]) {
                             if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
                                 unlink(tmpFile.fileSystemRepresentation);
                             }

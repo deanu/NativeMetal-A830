@@ -16,10 +16,13 @@ dir=$(mktemp -d)
     objc/NativeAdrenoMetalV2/tests/nm_logic_op_test.cpp -o "$dir/nm_logic_op_test"
 "${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     objc/NativeAdrenoMetalV2/tests/nm_border_color_test.cpp -o "$dir/nm_border_color_test"
+"${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp -o "$dir/nm_shcache_files_test"
 cd "$dir"
 ./scanout
 echo "PASS: scanout view layout"
 ./vertex_offset_shift
 ./nm_logic_op_test
 ./nm_border_color_test
+./nm_shcache_files_test
 ./test

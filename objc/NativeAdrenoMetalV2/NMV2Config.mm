@@ -474,6 +474,8 @@ static void nm_v2_config_populate(void) {
         c.capsync_skip_fourcc = skip;
         if (skip != 0u) nm_v2_append_override(pos, overrides, "capsync_skip_fourcc!=0");
     }
+    c.shcache_atomic_enabled = !nm_v2_env_is_zero("NM_A830_SHCACHE_ATOMIC");
+    if (!c.shcache_atomic_enabled) nm_v2_append_override(pos, overrides, "shcache_atomic=0");
 
     // --- Diagnostic / Logging Flags ---
     c.diag_trace = nm_v2_env_is_nonzero("NATIVE_METAL_DIAG_TRACE");
