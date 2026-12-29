@@ -596,6 +596,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL sharedRtAllowed =
         nm_v2_a840_shared_ubwc_enabled(chip_id) &&
         desc.storageMode == MTLStorageModeShared &&
+        (desc.usage & MTLTextureUsagePixelFormatView) == 0 &&
         (desc.usage & MTLTextureUsageRenderTarget) != 0;
     if ((desc.textureType != MTLTextureType2D &&
          desc.textureType != MTLTextureType2DMultisample &&

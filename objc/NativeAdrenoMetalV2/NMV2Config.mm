@@ -199,6 +199,13 @@ static void nm_v2_config_populate(void) {
     c.stage_cache_enabled = nm_v2_env_is_exact_one("NM_A830_STAGE_CACHE");
     if (c.stage_cache_enabled) nm_v2_append_override(pos, overrides, "stage_cache=1");
 
+    {
+        const int8_t pool_env = nm_v2_env_tristate_first_char("NM_A830_STAGING_POOL");
+        const bool legacy_off = nm_v2_env_is_nonzero("NATIVE_METAL_DISABLE_STAGING_POOL");
+        c.staging_pool_enabled = (pool_env >= 0) ? (pool_env != 0) : !legacy_off;
+        if (!c.staging_pool_enabled) nm_v2_append_override(pos, overrides, "staging_pool=0");
+    }
+
     c.gpu_times_enabled = nm_v2_env_is_exact_one("NM_A830_GPU_TIMES");
     if (c.gpu_times_enabled) nm_v2_append_override(pos, overrides, "gpu_times=1");
 
@@ -302,6 +309,9 @@ static void nm_v2_config_populate(void) {
 
     c.a840_shared_ubwc_30_env = nm_v2_env_tristate_first_char("NM_A830_SHARED_UBWC");
     if (c.a840_shared_ubwc_30_env >= 0) nm_v2_append_override(pos, overrides, c.a840_shared_ubwc_30_env ? "a830_shared_ubwc=1" : "a830_shared_ubwc=0");
+
+    c.a830_shared_rt_ubwc_env = nm_v2_env_tristate_first_char("NM_A830_SHARED_RT_UBWC");
+    if (c.a830_shared_rt_ubwc_env >= 0) nm_v2_append_override(pos, overrides, c.a830_shared_rt_ubwc_env ? "a830_shared_rt_ubwc=1" : "a830_shared_rt_ubwc=0");
 
     c.a840_msaa8_env = nm_v2_env_tristate_strcmp0("NM_A840_MSAA8");
     if (c.a840_msaa8_env >= 0) nm_v2_append_override(pos, overrides, c.a840_msaa8_env ? "a840_msaa8=1" : "a840_msaa8=0");

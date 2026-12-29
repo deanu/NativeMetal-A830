@@ -40,6 +40,7 @@ typedef struct NMV2RuntimeConfig {
     bool disable_sds;                    // NM_DISABLE_SDS (default: false)
     bool disable_pass_cache;             // NATIVE_METAL_DISABLE_PASS_CACHE (default: false)
     bool stage_cache_enabled;            // NM_A830_STAGE_CACHE (default: false)
+    bool staging_pool_enabled;           // NM_A830_STAGING_POOL (default: true; =0 or NATIVE_METAL_DISABLE_STAGING_POOL=1 disables)
     bool gpu_times_enabled;              // NM_A830_GPU_TIMES (default: false)
     bool lock_iosurface;                 // NM_A830_LOCK_IOSURFACE (default: false)
     bool disable_cpu_tag;                // NM_V2_DISABLE_CPU_TAG (default: false)
@@ -73,6 +74,7 @@ typedef struct NMV2RuntimeConfig {
     int8_t a840_ubwc_tex_env;            // NM_A840_UBWC_TEX
     int8_t a840_shared_ubwc_40_env;      // NM_A840_SHARED_UBWC
     int8_t a840_shared_ubwc_30_env;      // NM_A830_SHARED_UBWC
+    int8_t a830_shared_rt_ubwc_env;      // NM_A830_SHARED_RT_UBWC (-1 unset, 0 off, 1 on)
     int8_t a840_msaa8_env;               // NM_A840_MSAA8
     int8_t a840_yuv_env;                 // NM_A840_YUV
     int8_t a840_workingset_env;          // NM_A840_WORKINGSET

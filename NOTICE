@@ -36,3 +36,9 @@ credited below:
      in `rust/metal-plan/src/batch_builder.rs` & `rust/native-metal-v2-ffi/src/lib.rs`, unified 64-draw direct/indexed
      batching (`_flushPendingDraws`), L1 64 B `set*Bytes:` inline shadow dedup, and PSO-time `_vsZeroBindlessFast` /
      `_fsZeroBindlessFast` precomputation (strictly gated off for WindowServer on A830 per Guardrail #3).
+   - Commit 80700082 ("objc/schema: add NMV2StagingPool and enable Shared-RT UBWC by default on Adreno 830"):
+     Referenced for `objc/NativeAdrenoMetalV2/NMV2StagingPool.{h,mm}` (4 KiB–32 MiB bucketed staging buffer pool
+     with 48 MiB / 4-buffer / 10 s TTL limits, lock-free alloc/release, contiguous 2D/3D slice memcpy coalescing,
+     and OOM/teardown drain) wired into `NMV2Resources.mm` `replaceRegion:`/`getBytes:`, and excluding
+     `MTLTextureUsagePixelFormatView` from A830 Shared-RT UBWC under `NMV2Config` (`NM_A830_SHARED_RT_UBWC` /
+     `NM_A830_STAGING_POOL`).

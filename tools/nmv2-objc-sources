@@ -5,6 +5,7 @@
 
 NMV2_OBJC_SOURCES=(
     objc/NativeAdrenoMetalV2/NMV2Config.mm
+    objc/NativeAdrenoMetalV2/NMV2StagingPool.mm
     objc/NativeAdrenoMetalV2/NMV2Reflection.mm
     objc/NativeAdrenoMetalV2/NMV2StateObjects.mm
     objc/NativeAdrenoMetalV2/NMV2Resources.mm

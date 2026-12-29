@@ -53,6 +53,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include <utility>
 #include <vector>
 #include "NMV2Config.h"
+#import "NMV2StagingPool.h"
 #import "NMV2Reflection.h"
 #include "RenderByteRange.h"
 
@@ -525,6 +526,11 @@ NM_V2_A840_FEATURE_CFG(ubwc_tex, a840_ubwc_tex_env)
 NM_V2_A840_FEATURE_CFG(shared_ubwc_40, a840_shared_ubwc_40_env)
 NM_V2_A840_FEATURE_CFG(shared_ubwc_30, a840_shared_ubwc_30_env)
 static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
+    if (nm_chip_is_gen8(chip_id) == 0) return NO;
+    if (chip_id == NM_ADRENO830_CHIP_ID) {
+        const int8_t rt_env = nm_v2_cfg()->a830_shared_rt_ubwc_env;
+        if (rt_env >= 0) return rt_env ? YES : NO;
+    }
     return nm_v2_a840_shared_ubwc_40_enabled(chip_id) && nm_v2_a840_shared_ubwc_30_enabled(chip_id);
 }
 // iceland NMF2 (Batch 2): on A830, default OFF because Adreno cannot do 8x MSAA on 64bpp

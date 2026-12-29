@@ -1903,18 +1903,27 @@ static id<MTLBuffer> nm_stage_buffer(NMV2DeviceState *st, id<MTLDevice> device,
                 return cached;
         }
     }
-    return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    const void *poolOwner = st ? (__bridge const void *)st : (__bridge const void *)device;
+    return nmv2_staging_pool_acquire(poolOwner, device, (uint64_t)bytes);
 }
 
-static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readback,
-                            uint64_t epoch, bool completed) {
-    if (epoch == UINT64_MAX || !st) return;
-    NMV2Buffer *buf = nm_v2_as_buffer(stage);
-    if (!buf || !buf->_smallSlab || !buf->_res.cpu_ptr) return;
-    NMV2_LOCK_RAW(st->_smallBufLock) {
-        if (!st->_smallBufClosing)
-            st->_transferSlots[readback].put(stage, buf->_length, kNMV2SmallBufMaxAllocBytes,
-                                             epoch, st->_transferEpoch, completed);
+static void nm_return_stage(NMV2DeviceState *st, id<MTLDevice> device, id<MTLBuffer> stage,
+                            bool readback, uint64_t epoch, bool completed) {
+    if (!stage) return;
+    if (epoch != UINT64_MAX && st) {
+        NMV2Buffer *buf = nm_v2_as_buffer(stage);
+        if (buf && buf->_smallSlab && buf->_res.cpu_ptr) {
+            NMV2_LOCK_RAW(st->_smallBufLock) {
+                if (!st->_smallBufClosing)
+                    st->_transferSlots[readback].put(stage, buf->_length, kNMV2SmallBufMaxAllocBytes,
+                                                     epoch, st->_transferEpoch, completed);
+            }
+            return;
+        }
+    }
+    if (completed) {
+        const void *poolOwner = st ? (__bridge const void *)st : (__bridge const void *)device;
+        nmv2_staging_pool_release_buffer(poolOwner, stage);
     }
 }
 
@@ -1972,12 +1981,15 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
             return;
         }
         const uint8_t *srcBytes = (const uint8_t *)pixelBytes;
-        nmCopyStageRows(dstBytes, stageBpr, srcBytes, srcBpr, (size_t)rowBytes, region.size.height);
+        nmv2_staging_copy_2d_slices(dstBytes, stageBpr, stageBytes,
+                                    srcBytes, (uint64_t)srcBpr, (uint64_t)bytesPerImage,
+                                    rowBytes, (uint64_t)region.size.height, (uint64_t)region.size.depth);
         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
         if (!q || !cb || !blit) {
+            nm_return_stage(st, devObj, stage, false, epoch, true);
             nm_v2_oslog_err("replaceRegion tiled upload: failed to create blit encoder (q=%d cb=%d blit=%d)",
                             q != nil, cb != nil, blit != nil);
             return;
@@ -2001,7 +2013,7 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
                             (unsigned long)cb.status,
                             cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
         }
-        nm_return_stage(st, stage, false, epoch, completed);
+        nm_return_stage(st, devObj, stage, false, epoch, completed);
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
@@ -2210,7 +2222,10 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
-        if (!q || !cb || !blit) return;
+        if (!q || !cb || !blit) {
+            nm_return_stage(st, devObj, stage, true, epoch, true);
+            return;
+        }
         [blit copyFromTexture:(id<MTLTexture>)self
                   sourceSlice:0
                   sourceLevel:0
@@ -2228,9 +2243,11 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
         if (completed) {
             const uint8_t *srcBytes = (const uint8_t *)stage.contents;
             uint8_t *dstBytes = (uint8_t *)pixelBytes;
-            nmCopyStageRows(dstBytes, dstBpr, srcBytes, stageBpr, (size_t)rowBytes, region.size.height);
+            nmv2_staging_copy_2d_slices(dstBytes, (uint64_t)dstBpr, (uint64_t)bytesPerImage,
+                                        srcBytes, stageBpr, stageBytes,
+                                        rowBytes, (uint64_t)region.size.height, (uint64_t)region.size.depth);
         }
-        nm_return_stage(st, stage, true, epoch, completed);
+        nm_return_stage(st, devObj, stage, true, epoch, completed);
         return;
     }
     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||

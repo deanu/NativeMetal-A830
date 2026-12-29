@@ -3528,6 +3528,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     [self _reapPendingOwnedBos];
     [self _purgeOwnedBoPoolForFault:NO];
     [self _purgeTransientBoPool];
+    nmv2_staging_pool_drain_owner((__bridge const void *)self);
     [self _purgeSmallBufferSlabsForFault:NO];
     [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
     if (_dev) {
@@ -6302,6 +6303,7 @@ nmv2_ios_root_unlocked:
     }
     [self _purgeTransientBoPool];
     _transientBoPool = nil;
+    nmv2_staging_pool_drain_owner((__bridge const void *)self);
 
     // nm03 P0-3: Drain small-buffer & shader-binary slabs strictly OUTSIDE `_smallBufLock`,
     // destroying any pending view tokens BEFORE releasing slab parent BOs.
@@ -8467,6 +8469,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isSharedRtUbwc =
         nm_v2_a840_shared_ubwc_enabled(st->_devInfo.chip_id) &&
         desc.storageMode == MTLStorageModeShared &&
+        (desc.usage & MTLTextureUsagePixelFormatView) == 0 &&
         // Honour CPU-oriented owned colour textures. Imported surfaces and
         // heap layouts have separate contracts and must keep their physical layout.
         (!isA830Chip || isDepthStencil || desc.allowGPUOptimizedContents) &&
