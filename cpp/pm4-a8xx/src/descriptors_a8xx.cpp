@@ -233,6 +233,7 @@ NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *para
     p.border_custom = params->border_custom;
     p.border_index = params->border_index;
     for (int i = 0; i < 4; ++i) p.border_rgba[i] = params->border_rgba[i];
+    p.reduction_mode = params->reduction_mode;
     return nm_a830_pack_sampler_descriptor(&p, out_dwords);
 }
 

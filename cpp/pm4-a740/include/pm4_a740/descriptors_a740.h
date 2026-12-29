@@ -147,6 +147,7 @@ typedef struct NmA740SamplerDescParams {
     uint32_t border_custom;        /* 0 or 1 */
     uint32_t border_index;         /* TPL1 table slot */
     float    border_rgba[4];
+    uint32_t reduction_mode;       /* 0=WeightedAverage, 1=Minimum, 2=Maximum (MTLSamplerReductionMode) */
 } NmA740SamplerDescParams;
 
 /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12

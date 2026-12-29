@@ -47,6 +47,10 @@ credited below:
      and OOM/teardown drain) wired into `NMV2Resources.mm` `replaceRegion:`/`getBytes:`, and excluding
      `MTLTextureUsagePixelFormatView` from A830 Shared-RT UBWC under `NMV2Config` (`NM_A830_SHARED_RT_UBWC` /
      `NM_A830_STAGING_POOL`).
+   - Commit 53715fa7 ("feat(v2,pm4): align Metal 4 capabilities and hardware sampler lodBias/reductionMode (M4-5)"):
+     Referenced for hardware sampler `lodBias` and `reductionMode` (WeightedAverage / Minimum / Maximum)
+     encoding in `cpp/pm4-a740/`, `cpp/pm4-a830/`, `cpp/pm4-a8xx/`, and `newSamplerStateWithDescriptor:` in
+     `NativeAdrenoMetalV2.mm`.
 
 3. gdsjzh/SnapMetal (https://github.com/gdsjzh/SnapMetal)
    - Commit 53445e2f ("SnapMetal v0.2.2-alpha (adreno750)"):

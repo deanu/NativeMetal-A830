@@ -148,6 +148,7 @@ typedef struct NmA830SamplerDescParams {
     uint32_t border_custom;        /* 0 or 1 */
     uint32_t border_index;         /* TPL1 table slot */
     float    border_rgba[4];
+    uint32_t reduction_mode;       /* 0=WeightedAverage, 1=Minimum, 2=Maximum (MTLSamplerReductionMode) */
 } NmA830SamplerDescParams;
 
 /* iceland NMF3 (NM_A840_BORDER): pack one 128-byte TPL1 border-colour table entry from a float

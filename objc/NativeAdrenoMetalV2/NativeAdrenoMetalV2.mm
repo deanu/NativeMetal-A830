@@ -14237,6 +14237,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         }
         sp.lod_min_clamp = descriptor.lodMinClamp;
         sp.lod_max_clamp = descriptor.lodMaxClamp;
+        const SEL lodBiasSel = sel_registerName("lodBias");
+        if ([descriptor respondsToSelector:lodBiasSel]) {
+            sp.lod_bias = ((float (*)(id, SEL))objc_msgSend)(descriptor, lodBiasSel);
+        }
+        const SEL redModeSel = sel_registerName("reductionMode");
+        if ([descriptor respondsToSelector:redModeSel]) {
+            const NSUInteger rm = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, redModeSel);
+            sp.reduction_mode = (rm <= 2u) ? (uint32_t)rm : 0u;
+        }
         s->_label = [descriptor.label copy];
     }
     if (nm_v2_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {

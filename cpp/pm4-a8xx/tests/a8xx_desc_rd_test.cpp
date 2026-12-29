@@ -11,8 +11,10 @@
 #include <vector>
 
 #include "native_metal/resource_contract.h"
+#include "pm4_a740/descriptors_a740.h"
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/mesa_a830_regs.hpp"
+#include "pm4_a8xx/descriptors_a8xx.h"
 
 namespace {
 
@@ -77,19 +79,60 @@ int main(int argc, char **argv) {
     CHECK(nm_a830_pack_buffer_descriptor(0x1'2300'0000ULL, 65536, d) == NM_EMIT_OK, "buffer pack");
     tex.insert(tex.end(), d, d + 16);
 
-    // Samplers: linear clamp + YCbCr chroma-linear; bindful SS6_DIRECT wants 4 dwords per unit.
+    // Samplers: linear clamp + YCbCr chroma-linear + lodBias + reductionMode (Average/Min/Max);
+    // bindful SS6_DIRECT wants 4 dwords per unit.
     std::vector<uint32_t> samp;
     NmA830SamplerDescParams sp{};
     sp.min_filter = 1; sp.mag_filter = 1; sp.mip_filter = NM_A830_MIP_LINEAR; sp.max_anisotropy = 1;
     sp.addr_s = sp.addr_t = sp.addr_r = NM_A830_ADDR_CLAMP_TO_EDGE; sp.lod_max_clamp = 15.0f;
     CHECK(nm_a830_pack_sampler_descriptor(&sp, d) == NM_EMIT_OK, "sampler pack");
-    samp.insert(samp.end(), d, d + 4);
-    sp.chroma_linear = 1;
-    CHECK(nm_a830_pack_sampler_descriptor(&sp, d) == NM_EMIT_OK, "ycbcr sampler pack");
+    CHECK((d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) ==
+              A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_AVERAGE),
+          "sampler default reduction_mode average");
     samp.insert(samp.end(), d, d + 4);
 
+    sp.chroma_linear = 1;
+    sp.lod_bias = -1.5f;
+    sp.reduction_mode = 1u; // Minimum
+    CHECK(nm_a830_pack_sampler_descriptor(&sp, d) == NM_EMIT_OK, "ycbcr/min sampler pack");
+    CHECK((d[0] & A8XX_TEX_SAMP_0_LOD_BIAS__MASK) == A8XX_TEX_SAMP_0_LOD_BIAS(-1.5f),
+          "a8xx sampler negative lod_bias bitfield");
+    CHECK((d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) ==
+              A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_MIN),
+          "a8xx sampler reduction_mode min bitfield");
+    samp.insert(samp.end(), d, d + 4);
+
+    sp.lod_bias = 2.25f;
+    sp.reduction_mode = 2u; // Maximum
+    CHECK(nm_a830_pack_sampler_descriptor(&sp, d) == NM_EMIT_OK, "max sampler pack");
+    CHECK((d[0] & A8XX_TEX_SAMP_0_LOD_BIAS__MASK) == A8XX_TEX_SAMP_0_LOD_BIAS(2.25f),
+          "a8xx sampler positive lod_bias bitfield");
+    CHECK((d[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) ==
+              A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_MAX),
+          "a8xx sampler reduction_mode max bitfield");
+    samp.insert(samp.end(), d, d + 4);
+
+    // Cross-check A8XX wrapper + A740 sampler lodBias/reductionMode encoding parity.
+    NmA740SamplerDescParams sp740{};
+    sp740.min_filter = 1; sp740.mag_filter = 1; sp740.mip_filter = NM_A740_MIP_LINEAR; sp740.max_anisotropy = 1;
+    sp740.addr_s = sp740.addr_t = sp740.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE; sp740.lod_max_clamp = 15.0f;
+    sp740.lod_bias = 2.25f;
+    sp740.reduction_mode = 2u; // Maximum
+    uint32_t d_a8xx[16]{}, d_a740[16]{};
+    CHECK(nm_a8xx_pack_sampler_descriptor(&sp740, d_a8xx) == NM_EMIT_OK, "a8xx wrapper sampler pack");
+    CHECK((d_a8xx[0] & A8XX_TEX_SAMP_0_LOD_BIAS__MASK) == A8XX_TEX_SAMP_0_LOD_BIAS(2.25f),
+          "a8xx wrapper lod_bias");
+    CHECK((d_a8xx[1] & A8XX_TEX_SAMP_1_REDUCTION_MODE__MASK) ==
+              A8XX_TEX_SAMP_1_REDUCTION_MODE(A6XX_REDUCTION_MODE_MAX),
+          "a8xx wrapper reduction_mode max");
+    CHECK(nm_a740_pack_sampler_descriptor(&sp740, d_a740) == NM_EMIT_OK, "a740 sampler pack");
+    CHECK((d_a740[2] & 0x3u) == 2u, "a740 sampler reduction_mode max");
+    sp740.reduction_mode = 1u; // Minimum
+    CHECK(nm_a740_pack_sampler_descriptor(&sp740, d_a740) == NM_EMIT_OK, "a740 sampler pack min");
+    CHECK((d_a740[2] & 0x3u) == 1u, "a740 sampler reduction_mode min");
+
     std::vector<uint32_t> ib;
-    load_state6(ib, ST6_SHADER, samp, 2);     // ST6_SHADER on a TEX block = samplers
+    load_state6(ib, ST6_SHADER, samp, 3);     // ST6_SHADER on a TEX block = samplers
     load_state6(ib, ST6_CONSTANTS, tex, 4);   // ST6_CONSTANTS on a TEX block = texture descriptors
     ib.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(CP_NOP), 0));
 
@@ -110,6 +153,6 @@ int main(int argc, char **argv) {
     CHECK(fp != nullptr, "open out");
     CHECK(std::fwrite(rd.data(), 1, rd.size(), fp) == rd.size(), "write");
     std::fclose(fp);
-    std::printf("PASS: 4 A8XX texture + 2 sampler descriptors (linear, UBWC, YCbCr 420v, SSBO) -> %s\n", argv[1]);
+    std::printf("PASS: 4 A8XX texture + 3 sampler descriptors (linear, UBWC, YCbCr 420v, SSBO, lodBias/reductionMode) -> %s\n", argv[1]);
     return 0;
 }
