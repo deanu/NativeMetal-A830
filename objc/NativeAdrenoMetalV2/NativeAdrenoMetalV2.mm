@@ -2,6 +2,7 @@
 // NativeAdrenoMetalV2.mm — Device, memory pools, sync/queue/encoders (Phase 2), and host test stubs.
 
 #import "NMV2HotInline.h"
+#include "nm_logic_op.h"
 
 // Shared NMV2_PRIVATE globals (declared extern in NMV2Internal.h)
 NMV2_PRIVATE std::atomic<uint32_t> g_nmv2DescChipId{0u};
@@ -13494,14 +13495,15 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     }
     const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
     BOOL logicOpEnabled = NO;
-    uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
+    uint32_t logicOpCode = kNmLogicOpCopy; // Default COPY if logicOperation getter is unavailable
     {
         SEL enSel = sel_registerName("isLogicOperationEnabled");
         SEL opSel = sel_registerName("logicOperation");
         if ([descriptor respondsToSelector:enSel] && ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, enSel)) {
             logicOpEnabled = YES;
             if ([descriptor respondsToSelector:opSel]) {
-                logicOpCode = (uint32_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel) & 0xFu);
+                const NSUInteger rawOp = ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, opSel);
+                logicOpCode = nm_logic_op_of_metal((uint64_t)rawOp);
             }
         }
     }

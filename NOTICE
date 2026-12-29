@@ -63,3 +63,8 @@ credited below:
      Referenced for `objc/NativeAdrenoMetalV2/NMV2VertexOffsetShift.h` and VFD binding base-offset
      shifting in `NativeAdrenoMetalV2.mm` & `NMV2RenderEncoder.mm` for vertex attributes exceeding
      Adreno's 12-bit (4095-byte) hardware VFD attribute offset limit.
+
+5. Songyt1110/NativeMetal (branch `opd2515`)
+   - Commit 5b5e2af2 (`objc/NativeAdrenoMetalV2/nm_logic_op.h`):
+     Referenced for translating Apple's private `MTLLogicOperation` enum order to OpenGL/Adreno
+     `ROP_CODE` (`GL_CLEAR + n`) in `NativeAdrenoMetalV2.mm`, with host unit test `nm_logic_op_test.cpp`.
