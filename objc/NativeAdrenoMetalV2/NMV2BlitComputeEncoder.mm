@@ -576,6 +576,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -1709,6 +1710,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
@@ -2653,6 +2655,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
@@ -2788,6 +2791,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
         if (t->_res.token_id == 0) return;
+        nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
     } else {
         return;

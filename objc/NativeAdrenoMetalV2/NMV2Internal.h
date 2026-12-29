@@ -3665,8 +3665,9 @@ struct NMV2YCbCrGpuParams {
     uint32_t _surfaceId;
     uint32_t _format;
     uint32_t _seed;
-    uint32_t _sum;
+    uint64_t _fingerprint;
     bool _sumValid;
+    bool _forceRefresh;
     unsigned _bits;
     IOSurfaceRef _source;
     NMV2YCbCrGpuParams _params;
@@ -4142,6 +4143,17 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device,
                                                           MTLTextureDescriptor *desc,
                                                           IOSurfaceRef surface,
                                                           NSUInteger plane);
+NMV2_PRIVATE void nm_v2_refresh_ycbcr_texture(NMV2Texture *tex, NMV2CommandBuffer *curCb);
+
+static inline void nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Texture *tex,
+                                                     __unsafe_unretained NMV2CommandBuffer *curCb) {
+    if (__builtin_expect(tex != nil && tex->_hasIosurfaceBacking, 0)) {
+        if (__builtin_expect(tex->_ycbcrConv != nil ||
+                             (tex->_parentTexture != nil && tex->_parentTexture->_ycbcrConv != nil), 0)) {
+            nm_v2_refresh_ycbcr_texture(tex, curCb);
+        }
+    }
+}
 #if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
 NMV2_PRIVATE bool nm_v2_air_service_is_enabled(void);
 NMV2_PRIVATE Class nm_v2_air_device_callbacks_class(void);

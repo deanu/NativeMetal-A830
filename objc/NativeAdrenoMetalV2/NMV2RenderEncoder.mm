@@ -109,26 +109,53 @@ static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
     return true;
 }
 
-static uint32_t nm_v2_ycbcr_luma_sum(IOSurfaceRef surface) {
+// 24-word (12 rows x 2 columns x 8 bytes) sparse Y-plane 64-bit FNV-1a content fingerprint.
+// Detects hardware video decoder (VtHost / CVPixelBuffer) in-place DMA frame updates that
+// recycle pooled IOSurfaces without incrementing IOSurfaceGetSeed().
+static uint64_t nm_v2_ycbcr_sparse_y_fingerprint(IOSurfaceRef surface) {
     if (!surface || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        return 0u;
+        return 0ULL;
     }
     const uint8_t *y = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 0);
-    const size_t row = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+    const size_t bpr = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+    const size_t w = IOSurfaceGetWidthOfPlane(surface, 0);
+    const size_t bpe = IOSurfaceGetBytesPerElementOfPlane(surface, 0);
     const size_t h = IOSurfaceGetHeightOfPlane(surface, 0);
-    uint32_t sum = 2166136261u;
-    if (y && row >= 16u && h >= 16u) {
-        const size_t stepR = h / 8u;
-        const size_t stepX = row / 8u;
-        for (size_t r = stepR / 2u; r < h; r += stepR) {
-            const uint8_t *yr = y + r * row;
-            for (size_t x = stepX / 2u; x < row; x += stepX) {
-                sum = (sum ^ yr[x]) * 16777619u;
+    uint64_t hash = 0ULL;
+    if (y && bpr > 0u && h > 0u) {
+        const size_t rowBytes = (w > 0u && bpe > 0u) ? (w * bpe) : bpr;
+        const size_t effRow = (rowBytes <= bpr) ? rowBytes : bpr;
+        hash = 14695981039346656037ULL;
+        if (effRow >= 16u) {
+            const size_t x0 = ((effRow / 3u) & ~(size_t)7u);
+            const size_t x1 = (((effRow * 2u) / 3u) & ~(size_t)7u);
+            const size_t safeX0 = (x0 + 8u <= effRow) ? x0 : 0u;
+            const size_t safeX1 = (x1 + 8u <= effRow) ? x1 : (effRow - 8u);
+            for (size_t r = 0u; r < 12u; ++r) {
+                const size_t rowIdx = (h * (r + 1u)) / 13u;
+                const uint8_t *yr = y + ((rowIdx < h) ? rowIdx : (h - 1u)) * bpr;
+                uint64_t w0 = 0ULL, w1 = 0ULL;
+                memcpy(&w0, yr + safeX0, sizeof(w0));
+                memcpy(&w1, yr + safeX1, sizeof(w1));
+                hash ^= w0;
+                hash *= 1099511628211ULL;
+                hash ^= w1;
+                hash *= 1099511628211ULL;
+            }
+        } else {
+            const size_t stepR = (h >= 8u) ? (h / 8u) : 1u;
+            for (size_t r = 0u; r < h; r += stepR) {
+                const uint8_t *yr = y + r * bpr;
+                for (size_t x = 0u; x < effRow; ++x) {
+                    hash ^= (uint64_t)yr[x];
+                    hash *= 1099511628211ULL;
+                }
             }
         }
+        if (hash == 0ULL) hash = 1ULL;
     }
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    return sum;
+    return hash;
 }
 
 static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
@@ -183,23 +210,28 @@ static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2Comman
         if (!conv->_source) return;
         const uintptr_t cbKey = (uintptr_t)(__bridge void *)curCb;
         const uint32_t seed = IOSurfaceGetSeed(conv->_source);
-        if (seed != conv->_seed) {
+        const bool forced = conv->_forceRefresh;
+        if (forced || seed != conv->_seed) {
             conv->_seed = seed;
-            conv->_sumValid = false;
+            conv->_forceRefresh = false;
+            const uint64_t fp = nm_v2_ycbcr_sparse_y_fingerprint(conv->_source);
+            conv->_fingerprint = fp;
+            conv->_sumValid = (fp != 0ULL);
             conv->_lastCheckedCb = cbKey;
             needRefresh = true;
-            fromSeed = true;
+            fromSeed = !forced;
         } else {
             if (cbKey != 0u && conv->_lastCheckedCb == cbKey) return;
             conv->_lastCheckedCb = cbKey;
-            const uint32_t sum = nm_v2_ycbcr_luma_sum(conv->_source);
+            const uint64_t fp = nm_v2_ycbcr_sparse_y_fingerprint(conv->_source);
+            if (fp == 0ULL) return;
             if (!conv->_sumValid) {
-                conv->_sum = sum;
+                conv->_fingerprint = fp;
                 conv->_sumValid = true;
                 return;
             }
-            if (sum == conv->_sum) return;
-            conv->_sum = sum;
+            if (fp == conv->_fingerprint) return;
+            conv->_fingerprint = fp;
             needRefresh = true;
         }
         dev = conv->_device;
@@ -228,6 +260,14 @@ static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2Comman
                              liveCnt, conv->_format);
             }
         }
+    }
+}
+
+NMV2_PRIVATE void nm_v2_refresh_ycbcr_texture(NMV2Texture *tex, NMV2CommandBuffer *curCb) {
+    if (!tex || !tex->_hasIosurfaceBacking) return;
+    NMV2YCbCrConvBox *conv = tex->_ycbcrConv ?: (tex->_parentTexture ? tex->_parentTexture->_ycbcrConv : nil);
+    if (conv) {
+        nm_v2_refresh_converted_ycbcr_box(conv, curCb);
     }
 }
 
@@ -294,6 +334,10 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         if (found) {
             gNmV2YCbCrStatReused.fetch_add(1ULL, std::memory_order_relaxed);
             if (found->_ycbcrConv) {
+                {
+                    std::lock_guard<std::mutex> lock(found->_ycbcrConv->_lock);
+                    found->_ycbcrConv->_forceRefresh = true;
+                }
                 nm_v2_refresh_converted_ycbcr_box(found->_ycbcrConv, nil);
             }
             return found;
@@ -374,8 +418,9 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         conv->_surfaceId = sid;
         conv->_format = (uint32_t)f;
         conv->_seed = seed;
-        conv->_sum = 0u;
-        conv->_sumValid = false;
+        conv->_fingerprint = nm_v2_ycbcr_sparse_y_fingerprint(surface);
+        conv->_sumValid = (conv->_fingerprint != 0ULL);
+        conv->_forceRefresh = false;
         conv->_bits = bits;
         conv->_source = (IOSurfaceRef)CFRetain(surface);
         conv->_params = params;
@@ -1261,6 +1306,7 @@ static inline void nm_v2_render_set_stage_bytes(
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
@@ -1396,12 +1442,7 @@ static inline void nm_v2_render_set_stage_bytes(
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
-        NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
-        if (__builtin_expect(ycbcrConv != nil, 0)) {
-            nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
-        }
-    }
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64) {
@@ -3012,6 +3053,7 @@ static inline void nm_v2_render_draw_indexed(
             }
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
+        nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
         if (t->_res.token_id != 0) {
             const BOOL memoSafe = !(__builtin_expect(t->_hasIosurfaceBacking, 0) ||
                                     t->_isBufferShadow || t->_parentBuffer || t->_parentTexture);

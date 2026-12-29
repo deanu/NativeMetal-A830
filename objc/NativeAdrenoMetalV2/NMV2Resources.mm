@@ -1285,6 +1285,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     return [self gpuResourceID]._impl;
 }
 - (MTLResourceID)gpuResourceID {
+    nm_v2_maybe_refresh_ycbcr_texture(self, nil);
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
     if (slot == 0u) {
         NMV2DeviceState *st = nm_v2_state(_device);
@@ -2653,7 +2654,8 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLDevice> device, id<MTLBuf
     pinTransferred = YES;
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
-    view->_hasIosurfaceBacking = _hasIosurfaceBacking;
+    view->_hasIosurfaceBacking = (_hasIosurfaceBacking || _ycbcrConv != nil);
+    view->_ycbcrConv = _ycbcrConv;
     view->_iosurfacePlane = _iosurfacePlane;
     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
     view->_plane1ShadowRoot = _plane1ShadowRoot;

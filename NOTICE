@@ -18,6 +18,11 @@ credited below:
      Referenced for tracking immutable `NMV2Texture._hasIosurfaceBacking` to fast-skip
      IOSurface checks on hot encoder/resource paths, and protecting externally-owned
      non-WindowServer UBWC/XR10 publisher roots from idle TTL, memory-pressure, and LRU eviction.
+   - Commits 80333c59 & 100be55d ("feat(v2,pm4,air,metal-plan): macOS YCbCr/XR10/UBWC fixes" / "pure-GPU Turnip YCbCr CSC"):
+     Referenced for 24-word sparse Y-plane 64-bit FNV-1a content fingerprinting on recycled
+     hardware video decoder `CVPixelBuffer` IOSurfaces without `IOSurfaceGetSeed` bumps,
+     `_forceRefresh` on cached surface re-import, `newTextureViewWithPixelFormat:` propagation,
+     and full direct/bindless/compute/blit refresh gating under `_hasIosurfaceBacking`.
 
 2. snwct/NativeMetal_SM8750 (https://github.com/snwct/NativeMetal_SM8750)
    - Commit 904dfa3c ("fix(air): evaluate GlobalAddr va==0 null flag across SpillSlot, LocalPtrSlot, and VFT"):
