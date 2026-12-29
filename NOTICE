@@ -47,3 +47,15 @@ credited below:
      and OOM/teardown drain) wired into `NMV2Resources.mm` `replaceRegion:`/`getBytes:`, and excluding
      `MTLTextureUsagePixelFormatView` from A830 Shared-RT UBWC under `NMV2Config` (`NM_A830_SHARED_RT_UBWC` /
      `NM_A830_STAGING_POOL`).
+
+3. gdsjzh/SnapMetal (https://github.com/gdsjzh/SnapMetal)
+   - Commit 53445e2f ("SnapMetal v0.2.2-alpha (adreno750)"):
+     Referenced for `ever_externally_signaled` tracking on `NMV2SharedEvent` in `NMV2SyncAndQueue.mm`
+     to prevent cross-process timeout circuit breakers from zeroing the wait budget once an external
+     producer has been observed advancing the event.
+
+4. yzddmr6/TurnipMetal (https://github.com/yzddmr6/TurnipMetal)
+   - Commit 3d8da0e6 ("driver: shift vertex attribute offsets beyond 4095 bytes onto bindings"):
+     Referenced for `objc/NativeAdrenoMetalV2/NMV2VertexOffsetShift.h` and VFD binding base-offset
+     shifting in `NativeAdrenoMetalV2.mm` & `NMV2RenderEncoder.mm` for vertex attributes exceeding
+     Adreno's 12-bit (4095-byte) hardware VFD attribute offset limit.

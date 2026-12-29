@@ -166,6 +166,9 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         [_ioSurfaceSharedEvent respondsToSelector:@selector(signaledValue)]) {
         _signaledValue = [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent signaledValue];
     }
+    _lastLocalSignaledValue = _signaledValue;
+    _consecutiveTimeouts = 0u;
+    _everExternallySignaled = (iosEv != nil && _signaledValue > 0ULL) ? YES : NO;
     return self;
 }
 - (instancetype)init {
@@ -200,6 +203,10 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         iosVal = [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent signaledValue];
     }
     [_cond lock];
+    if (iosVal > _lastLocalSignaledValue) {
+        _everExternallySignaled = YES;
+        _consecutiveTimeouts = 0u;
+    }
     if (iosVal > _signaledValue) _signaledValue = iosVal;
     const uint64_t v = _signaledValue;
     [_cond unlock];
@@ -212,6 +219,10 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     NSMutableArray<NMV2SharedEventListenerEntry *> *toFire = nil;
     uint64_t firedVal = 0;
     [_cond lock];
+    if (newValue > _lastLocalSignaledValue) {
+        _lastLocalSignaledValue = newValue;
+    }
+    _consecutiveTimeouts = 0u;
     if (newValue > _signaledValue) {
         _signaledValue = newValue;
         if (_eventRes.cpu_ptr) {
@@ -265,12 +276,36 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
         [_ioSurfaceSharedEvent respondsToSelector:@selector(waitUntilSignaledValue:timeoutMS:)]) {
         if ([self signaledValue] >= targetValue) return YES;
         if (timeoutSec == 0.0) return NO;
-        const uint64_t timeoutMs = (timeoutSec < 0.0)
-            ? UINT64_MAX
-            : (uint64_t)ceil(timeoutSec * 1000.0);
+        // Cross-process timeout circuit breaker: if an event has timed out repeatedly
+        // without EVER observing an external producer signal, avoid stalling subsequent
+        // waits. Once an external producer is proven (_everExternallySignaled == YES),
+        // NEVER zero out the wait budget so transient load spikes cannot cause tearing.
+        BOOL breakerTrip = NO;
+        if (timeoutSec > 0.0) {
+            [_cond lock];
+            breakerTrip = (!_everExternallySignaled && _consecutiveTimeouts >= 3u);
+            [_cond unlock];
+        }
+        const uint64_t timeoutMs = breakerTrip
+            ? 0ULL
+            : ((timeoutSec < 0.0) ? UINT64_MAX : (uint64_t)ceil(timeoutSec * 1000.0));
         const BOOL met = [(id<NMV2IOSurfaceSharedEventProtocol>)_ioSurfaceSharedEvent
             waitUntilSignaledValue:targetValue timeoutMS:timeoutMs];
-        if (met) (void)[self signaledValue];
+        if (met) {
+            const uint64_t cur = [self signaledValue];
+            [_cond lock];
+            if (cur > _lastLocalSignaledValue) {
+                _everExternallySignaled = YES;
+            }
+            _consecutiveTimeouts = 0u;
+            [_cond unlock];
+        } else if (timeoutSec > 0.0 && !breakerTrip) {
+            [_cond lock];
+            if (_consecutiveTimeouts < UINT32_MAX) {
+                ++_consecutiveTimeouts;
+            }
+            [_cond unlock];
+        }
         return met;
     }
     return [super _waitForValue:targetValue timeoutSeconds:timeoutSec];

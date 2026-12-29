@@ -10,7 +10,10 @@ dir=$(mktemp -d)
 "${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -Icpp/pm4-a740/include -Ischema/include -Icpp/pm4-a740/third_party/mesa-registers/generated \
     cpp/pm4-a740/src/ubwc_a740.cpp objc/NativeAdrenoMetalV2/tests/scanout.cpp -o "$dir/scanout"
+"${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    objc/NativeAdrenoMetalV2/tests/vertex_offset_shift_test.cpp -o "$dir/vertex_offset_shift"
 cd "$dir"
 ./scanout
 echo "PASS: scanout view layout"
+./vertex_offset_shift
 ./test

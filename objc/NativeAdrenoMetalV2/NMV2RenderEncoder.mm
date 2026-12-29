@@ -2506,12 +2506,18 @@ static inline void nm_v2_render_set_stage_bytes(
             vbBindings[i].token_generation = res->token_generation;
             vbBindings[i].token_kind = res->token_kind;
             vbBindings[i].token_flags = res->token_flags;
-            vbBindings[i].offset = (buf || tbuf) ? _slots->vertexOffsets[slot] : 0u;
+            uint64_t shiftedOff = 0ULL;
+            uint64_t shiftedSz = 0ULL;
+            nm_v2_apply_vfd_binding_shift((buf || tbuf) ? _slots->vertexOffsets[slot] : 0ULL,
+                                          _slots->vertexSizes[slot],
+                                          _pipeline->_vertexBindingBaseOffsets[i],
+                                          &shiftedOff, &shiftedSz);
+            vbBindings[i].offset = shiftedOff;
             vbBindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
                                      ? _slots->vertexAttributeStrides[slot]
                                      : _pipeline->_vertexBindingStrides[i];
             vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
-            vbSizes[i] = _slots->vertexSizes[slot];
+            vbSizes[i] = shiftedSz;
         }
         bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
         bnd.vertex_bindings = vbBindings;

@@ -13145,6 +13145,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
     uint32_t bindingDynamicStrideMask = 0u;
     uint32_t bindingPerInstance[kNMV2MaxVertexBindings]{};
+    uint64_t bindingBaseOffsets[kNMV2MaxVertexBindings]{};
     uint32_t bindingCount = 0;
     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
     uint32_t attrCount = 0;
@@ -13152,8 +13153,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const BOOL vsIsPostTess = (vsFn->_hasAirCompiled && vsFn->_airCompiled.reflection.is_post_tess_vertex != 0);
     MTLVertexDescriptor *vdesc = vsIsPostTess ? nil : descriptor.vertexDescriptor;
     if (vdesc) {
-        int32_t slotToBinding[kNMV2MaxComputeBufferSlots];
-        for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) slotToBinding[i] = -1;
+        NMV2VertexSlotLayout slotLayouts[kNMV2MaxComputeBufferSlots]{};
+        NMV2VertexAttrInput rawAttrs[kNMV2MaxVertexAttrs]{};
+        uint32_t rawAttrCount = 0u;
 
         for (NSUInteger a = 0; a < 31; ++a) {
             MTLVertexAttributeDescriptor *ad = vdesc.attributes[a];
@@ -13183,7 +13185,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
             }
 #endif
-            if (attrCount >= kNMV2MaxVertexAttrs) {
+            if (rawAttrCount >= kNMV2MaxVertexAttrs) {
                 if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 32 active vertex attributes");
                 return nil;
             }
@@ -13197,12 +13199,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
                 return nil;
             }
-            int32_t packedBinding = slotToBinding[bufIdx];
-            if (packedBinding < 0) {
-                if (bindingCount >= kNMV2MaxVertexBindings) {
-                    if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 32 vertex buffer bindings");
-                    return nil;
-                }
+            if (!slotLayouts[bufIdx].valid) {
                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
                 if (ld) {
                     // Support PerVertex, PerInstance (stepRate >= 1), and Constant (stride=0, stepRate==0).
@@ -13219,31 +13216,54 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                         return nil;
                     }
                 }
-                packedBinding = (int32_t)bindingCount;
-                slotToBinding[bufIdx] = packedBinding;
-                bindingSlotMap[bindingCount] = (uint32_t)bufIdx;
                 // MTLBufferLayoutStrideDynamic: the stride comes from the encoder's attributeStride: at draw time.
                 const BOOL dynamicStride = ld && ld.stepFunction != MTLVertexStepFunctionConstant &&
                                            ld.stride == kNMV2BufferLayoutStrideDynamic;
-                bindingStrides[bindingCount] =
+                slotLayouts[bufIdx].stride =
                     (ld && ld.stepFunction != MTLVertexStepFunctionConstant && !dynamicStride) ? (uint32_t)ld.stride : 0u;
+                slotLayouts[bufIdx].dynamic_stride = dynamicStride ? true : false;
+                slotLayouts[bufIdx].per_instance =
+                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
+                slotLayouts[bufIdx].valid = true;
                 if (dynamicStride) {
-                    bindingDynamicStrideMask |= (1u << bindingCount);
                     static std::atomic<uint32_t> sDynStrideLogs{0};
                     if (sDynStrideLogs.fetch_add(1u, std::memory_order_relaxed) < 4u) {
                         nm_v2_diag_logf("render pipeline uses MTLBufferLayoutStrideDynamic (buffer index %lu)",
                                         (unsigned long)bufIdx);
                     }
                 }
-                bindingPerInstance[bindingCount] =
-                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
-                bindingCount += 1;
             }
-            parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
-            parsedAttrs[attrCount].offset = (uint32_t)ad.offset;
-            parsedAttrs[attrCount].vertex_format = vfmt;
-            parsedAttrs[attrCount].dst_regid = attrDstRegid;
-            attrCount += 1;
+            rawAttrs[rawAttrCount].buffer_slot = (uint32_t)bufIdx;
+            rawAttrs[rawAttrCount].offset = (uint64_t)ad.offset;
+            rawAttrs[rawAttrCount].vertex_format = vfmt;
+            rawAttrs[rawAttrCount].dst_regid = attrDstRegid;
+            rawAttrCount += 1u;
+        }
+
+        NMV2PackedVfdLayout packedVfd{};
+        if (!nm_v2_pack_vfd_vertex_bindings(rawAttrs, rawAttrCount, slotLayouts,
+                                            kNMV2MaxComputeBufferSlots, kNMV2MaxVertexBindings,
+                                            &packedVfd)) {
+            if (error) {
+                *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                       @"vertex attributes exceed 32 VFD vertex buffer bindings");
+            }
+            return nil;
+        }
+        bindingCount = packedVfd.binding_count;
+        bindingDynamicStrideMask = packedVfd.binding_dynamic_stride_mask;
+        for (uint32_t b = 0u; b < bindingCount; ++b) {
+            bindingSlotMap[b] = packedVfd.binding_slot_map[b];
+            bindingStrides[b] = packedVfd.binding_strides[b];
+            bindingPerInstance[b] = packedVfd.binding_per_instance[b];
+            bindingBaseOffsets[b] = packedVfd.binding_base_offsets[b];
+        }
+        attrCount = packedVfd.attr_count;
+        for (uint32_t i = 0u; i < attrCount; ++i) {
+            parsedAttrs[i].buffer_index = packedVfd.attr_binding[i];
+            parsedAttrs[i].offset = packedVfd.attr_offset[i];
+            parsedAttrs[i].vertex_format = packedVfd.attr_format[i];
+            parsedAttrs[i].dst_regid = packedVfd.attr_dst_regid[i];
         }
     }
 
@@ -13930,6 +13950,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         pso->_vertexBindingSlotMap[i] = bindingSlotMap[i];
         pso->_vertexBindingStrides[i] = bindingStrides[i];
         pso->_vertexBindingPerInstance[i] = bindingPerInstance[i];
+        pso->_vertexBindingBaseOffsets[i] = bindingBaseOffsets[i];
     }
     pso->_vertexAttrCount = attrCount;
     for (uint32_t i = 0; i < attrCount; ++i) {

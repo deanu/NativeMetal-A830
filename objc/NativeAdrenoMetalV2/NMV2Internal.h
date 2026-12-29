@@ -63,6 +63,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "Scanout.h"
 #include "TransferRows.h"
+#include "NMV2VertexOffsetShift.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
 #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
@@ -2883,6 +2884,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
     uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
+    uint64_t _vertexBindingBaseOffsets[kNMV2MaxVertexBindings];
     uint32_t _vertexBindingDynamicStrideMask; // bit i: binding i uses MTLBufferLayoutStrideDynamic
     uint32_t _vertexBindingCount;
     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
@@ -2963,6 +2965,9 @@ static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
 @public
     NSMutableArray<NMV2SharedEventListenerEntry *> *_listeners;
     id _ioSurfaceSharedEvent;
+    uint64_t _lastLocalSignaledValue;
+    uint32_t _consecutiveTimeouts;
+    BOOL _everExternallySignaled;
 }
 @property uint64_t signaledValue;
 - (instancetype)initWithIOSurfaceSharedEvent:(id)iosEv;
