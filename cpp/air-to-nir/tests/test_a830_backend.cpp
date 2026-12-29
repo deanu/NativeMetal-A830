@@ -137,6 +137,7 @@ static bool check(uint32_t chip, const char *dir) {
     NmAirCompiler *compiler = nullptr;
     NmAirCompiledShader cold{}, warm{};
     NmAirCacheKey key{};
+    const bool imm_preamble = nm_air_a840_imm_preamble_enabled() != 0;
     const bool ok =
         nm_air_compiler_create(chip, &compiler) == NM_AIR_OK &&
         nm_air_compiler_has_mesa_backend(compiler) &&
@@ -144,8 +145,11 @@ static bool check(uint32_t chip, const char *dir) {
         cold.reflection.chip_id == chip && cold.ir3_bytes && cold.ir3_byte_count &&
         !(cold.reflection.flags & (NM_AIR_REFL_PREAMBLE_CONSTS | NM_AIR_REFL_DOUBLE_THREADSIZE)) &&
         (cold.reflection.flags & NM_AIR_REFL_QCTDD10982019_PVTMEM2X) &&
-        cold.reflection.imm_words && cold.reflection.imm_word_count == 4 &&
-        cold.reflection.imm_const_offset_vec4 < cold.reflection.constlen_vec4s &&
+        (imm_preamble
+            ? (!cold.reflection.imm_words && cold.reflection.imm_word_count == 0 &&
+               cold.disasm_utf8 && std::strstr(cold.disasm_utf8, "stsc"))
+            : (cold.reflection.imm_words && cold.reflection.imm_word_count == 4 &&
+               cold.reflection.imm_const_offset_vec4 < cold.reflection.constlen_vec4s)) &&
         cold.disasm_utf8 && std::strstr(cold.disasm_utf8, "mad.f32") &&
         nm_air_cache_compute_key(chip, &req, &key) == NM_AIR_OK &&
         archive_test(chip, compiler, req, key, cold) &&
@@ -157,8 +161,11 @@ static bool check(uint32_t chip, const char *dir) {
         nm_air_cache_load(dir, chip, &key, &warm) == NM_AIR_CACHE_HIT &&
         warm.reflection.chip_id == chip && warm.ir3_byte_count == cold.ir3_byte_count &&
         warm.reflection.imm_const_offset_vec4 == cold.reflection.imm_const_offset_vec4 &&
-        warm.reflection.imm_word_count == cold.reflection.imm_word_count && warm.reflection.imm_words &&
-        !std::memcmp(warm.reflection.imm_words, cold.reflection.imm_words, 4 * sizeof(uint32_t)) &&
+        warm.reflection.imm_word_count == cold.reflection.imm_word_count &&
+        (imm_preamble
+            ? (!warm.reflection.imm_words)
+            : (warm.reflection.imm_words &&
+               !std::memcmp(warm.reflection.imm_words, cold.reflection.imm_words, 4 * sizeof(uint32_t)))) &&
         warm.ir3_bytes && !std::memcmp(warm.ir3_bytes, cold.ir3_bytes, cold.ir3_byte_count);
     std::printf("%s chip=%08x backend=%d IR3=%zu cached=%zu\n", ok ? "PASS" : "FAIL", chip,
                 compiler ? nm_air_compiler_has_mesa_backend(compiler) : 0,

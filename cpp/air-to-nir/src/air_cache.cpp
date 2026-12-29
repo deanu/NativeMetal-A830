@@ -579,9 +579,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, nm_air_compiler_revision());
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
-    // iceland RENDER (0044): A840 shaders compiled with preamble immediates never share an entry with the CP_LOAD_STATE6
-    // kind; with the switch off nothing is added, so the keys are those of the build before 0044.
-    if (chip_id == NM_AIR_CHIP_ADRENO_840 && nm_air_a840_imm_preamble_enabled()) {
+    // iceland RENDER (0044) + A830 gen1: Gen8 shaders compiled with preamble immediates never share an entry with
+    // the CP_LOAD_STATE6 kind; with the switch off nothing is added, so the keys stay isolated.
+    if ((chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL ||
+         chip_id == NM_AIR_CHIP_ADRENO_840) &&
+        nm_air_a840_imm_preamble_enabled()) {
         put_lstr(buf, "iceland-imm-preamble");
     }
     put_u32(buf, req->cubic_sampler_mask);

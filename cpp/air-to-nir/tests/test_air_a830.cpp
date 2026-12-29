@@ -198,12 +198,19 @@ int main(int argc, char **argv) {
         }
         const std::string name(sp.name);
         if (name == "a830_fragment_const_lut") {
-            CHECK(r.constant_data_size == 0 && r.imm_word_count > 0, "small LUT must use immediates");
-            for (float value : {0.14f, 0.81f, 0.95f}) {
-                bool found = false;
-                for (unsigned i = 0; i < r.imm_word_count; ++i)
-                    found |= r.imm_words[i] == std::bit_cast<uint32_t>(value);
-                CHECK(found, "small LUT immediate missing");
+            if (nm_air_a840_imm_preamble_enabled()) {
+                CHECK(r.constant_data_size == 0 && r.imm_word_count == 0 && !r.imm_words,
+                      "small LUT immediates must be lowered into preamble (no ST6_CONSTANTS upload)");
+                CHECK(std::strstr(sh.disasm_utf8, "stsc") != nullptr,
+                      "small LUT preamble must emit stsc to store immediates");
+            } else {
+                CHECK(r.constant_data_size == 0 && r.imm_word_count > 0, "small LUT must use immediates");
+                for (float value : {0.14f, 0.81f, 0.95f}) {
+                    bool found = false;
+                    for (unsigned i = 0; i < r.imm_word_count; ++i)
+                        found |= r.imm_words[i] == std::bit_cast<uint32_t>(value);
+                    CHECK(found, "small LUT immediate missing");
+                }
             }
         }
         if (sp.expect_const_data) {
