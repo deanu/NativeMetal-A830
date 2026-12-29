@@ -437,6 +437,33 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u8(b, r.tess_patch_type);
     put_u8(b, r.tess_control_point_count);
     put_u8(b, r.tess_uses_cp_table);
+
+    const auto &bv = r.binning_vs;
+    put_u32(b, bv.valid);
+    put_u32(b, bv.sizedwords);
+    put_u32(b, bv.binary_bytes);
+    put_u32(b, bv.constlen_vec4s);
+    put_u32(b, bv.instrlen_blocks);
+    put_i32(b, bv.max_full_reg);
+    put_i32(b, bv.max_half_reg);
+    put_u32(b, bv.full_reg_footprint);
+    put_u32(b, bv.half_reg_footprint);
+    put_u32(b, bv.branchstack);
+    put_u32(b, bv.pvtmem_size_bytes);
+    put_u32(b, bv.max_waves);
+    put_u32(b, bv.flags);
+    put_u32(b, bv.constant_data_offset);
+    put_u32(b, bv.constant_data_size);
+    put_u32(b, bv.vs_vertex_id_regid);
+    put_u32(b, bv.vs_instance_id_regid);
+    put_u32(b, bv.vs_pos_regid);
+    put_u32(b, bv.vs_psize_regid);
+    put_u32(b, bv.vs_layer_regid);
+    put_u32(b, bv.vs_viewport_regid);
+    put_u32(b, bv.vs_clip_dist0_regid);
+    put_u32(b, bv.vs_clip_dist1_regid);
+    put_u32(b, bv.vs_clip_mask);
+    put_bytes(b, bv.binary_sha256, 32);
 }
 
 bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
@@ -494,6 +521,20 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
          rd.get_u8(r.tess_patch_type) &&
          rd.get_u8(r.tess_control_point_count) &&
          rd.get_u8(r.tess_uses_cp_table);
+
+    auto &bv = r.binning_vs;
+    ok = ok && rd.get_u32(bv.valid) && rd.get_u32(bv.sizedwords) && rd.get_u32(bv.binary_bytes) &&
+         rd.get_u32(bv.constlen_vec4s) && rd.get_u32(bv.instrlen_blocks) &&
+         rd.get_i32(bv.max_full_reg) && rd.get_i32(bv.max_half_reg) &&
+         rd.get_u32(bv.full_reg_footprint) && rd.get_u32(bv.half_reg_footprint) &&
+         rd.get_u32(bv.branchstack) && rd.get_u32(bv.pvtmem_size_bytes) &&
+         rd.get_u32(bv.max_waves) && rd.get_u32(bv.flags) &&
+         rd.get_u32(bv.constant_data_offset) && rd.get_u32(bv.constant_data_size) &&
+         rd.get_u32(bv.vs_vertex_id_regid) && rd.get_u32(bv.vs_instance_id_regid) &&
+         rd.get_u32(bv.vs_pos_regid) && rd.get_u32(bv.vs_psize_regid) &&
+         rd.get_u32(bv.vs_layer_regid) && rd.get_u32(bv.vs_viewport_regid) &&
+         rd.get_u32(bv.vs_clip_dist0_regid) && rd.get_u32(bv.vs_clip_dist1_regid) &&
+         rd.get_u32(bv.vs_clip_mask) && rd.get_bytes(bv.binary_sha256, 32);
     return ok;
 }
 
@@ -799,14 +840,17 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key, const NmAirC
         (r.func_constant_count > 0 && !r.func_constants) ||
         (r.ubo_range_count > 0 && !r.ubo_ranges) ||
         (r.inline_sampler_count > 0 && !r.inline_samplers) ||
-        (r.imm_word_count > 0 && !r.imm_words)) {
+        (r.imm_word_count > 0 && !r.imm_words) ||
+        (r.binning_vs.valid != 0u && (!shader->binning_ir3_bytes || shader->binning_ir3_byte_count == 0u ||
+                                      shader->binning_ir3_byte_count != r.binning_vs.binary_bytes)) ||
+        (r.binning_vs.valid == 0u && shader->binning_ir3_byte_count != 0u)) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
     const std::string rev = nm_air_compiler_revision();
 
     // Build payload first so we can SHA-256 checksum it cleanly
     std::vector<uint8_t> payload;
-    payload.reserve(shader->ir3_byte_count + 1024);
+    payload.reserve(shader->ir3_byte_count + shader->binning_ir3_byte_count + 1024);
     put_bytes(payload, rev.data(), rev.size());
     serialize_reflection_scalars(payload, r);
     put_bytes(payload, shader->ir3_bytes, shader->ir3_byte_count);
@@ -895,8 +939,11 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key, const NmAirC
     for (uint32_t i = 0; i < r.imm_word_count; ++i) {
         put_u32(payload, r.imm_words[i]);
     }
+    if (shader->binning_ir3_byte_count > 0) {
+        put_bytes(payload, shader->binning_ir3_bytes, shader->binning_ir3_byte_count);
+    }
 
-    // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
+    // Build fixed 128-byte header; v3+ authenticates header[0..96) || payload under file_sha
     if (payload.size() > kMaxCacheFileBytes - 128u) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
@@ -915,7 +962,7 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key, const NmAirC
     put_u32(file_buf, r.ubo_range_count);
     put_u32(file_buf, r.inline_sampler_count);
     put_u32(file_buf, r.imm_word_count);
-    put_u32(file_buf, 0u); // reserved0
+    put_u32(file_buf, static_cast<uint32_t>(shader->binning_ir3_byte_count)); // v13: binning_ir3_len
     put_u32(file_buf, 0u); // reserved1
     put_bytes(file_buf, key->bytes, 32);
     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
@@ -1017,22 +1064,23 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
     uint32_t payload_bytes = 0, rev_len = 0, ir3_len = 0;
     uint32_t n_bind = 0, n_in = 0, n_out = 0, n_fc = 0, n_ubo = 0, n_ismp = 0, n_imm = 0;
-    uint32_t rsv0 = 0, rsv1 = 0;
+    uint32_t bin_ir3_len = 0, rsv1 = 0;
     uint8_t file_key[32]{}, file_sha[32]{};
     const bool hdr_ok =
         rd.get_u32(magic) && rd.get_u32(fmt_ver) && rd.get_u32(cabi_ver) && rd.get_u32(file_chip) &&
         rd.get_u32(payload_bytes) && rd.get_u32(rev_len) && rd.get_u32(ir3_len) &&
         rd.get_u32(n_bind) && rd.get_u32(n_in) && rd.get_u32(n_out) && rd.get_u32(n_fc) &&
         rd.get_u32(n_ubo) && rd.get_u32(n_ismp) && rd.get_u32(n_imm) &&
-        rd.get_u32(rsv0) && rd.get_u32(rsv1) &&
+        rd.get_u32(bin_ir3_len) && rd.get_u32(rsv1) &&
         rd.get_bytes(file_key, 32) && rd.get_bytes(file_sha, 32);
     if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return NM_AIR_CACHE_ERR_CORRUPT;
     if (fmt_ver != NM_AIR_CACHE_FORMAT_VERSION || cabi_ver != NM_AIR_CABI_VERSION || file_chip != chip_id) {
         return NM_AIR_CACHE_ERR_MISMATCH;
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
-    if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
-    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+    if (rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes ||
+        bin_ir3_len > payload_bytes || rev_len > 256u) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 
@@ -1157,6 +1205,19 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     r.imm_word_count = n_imm;
     for (uint32_t i = 0; i < n_imm; ++i) {
         if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    }
+
+    if ((r.binning_vs.valid != 0u && (bin_ir3_len == 0u || bin_ir3_len != r.binning_vs.binary_bytes)) ||
+        (r.binning_vs.valid == 0u && bin_ir3_len != 0u)) {
+        return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+    }
+    if (bin_ir3_len > 0u) {
+        out_shader->binning_ir3_bytes = static_cast<uint8_t *>(std::malloc(bin_ir3_len));
+        if (!out_shader->binning_ir3_bytes) return fail_load(NM_AIR_CACHE_ERR_OOM);
+        out_shader->binning_ir3_byte_count = bin_ir3_len;
+        if (!rd.get_bytes(out_shader->binning_ir3_bytes, bin_ir3_len)) {
+            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        }
     }
 
     if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);

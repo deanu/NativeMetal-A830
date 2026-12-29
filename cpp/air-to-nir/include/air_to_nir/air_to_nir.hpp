@@ -140,6 +140,7 @@ struct LoweringResult {
     std::string nir_text;
     std::string disasm_text;
     std::vector<uint8_t> ir3_bytes;
+    std::vector<uint8_t> binning_ir3_bytes;
     NmAirReflection reflection{};
     LoweredReflectionMeta meta;
     std::vector<NmAirUboRange> ubo_ranges;

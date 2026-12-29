@@ -2277,6 +2277,17 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
+    if (!res.binning_ir3_bytes.empty()) {
+        out_shader->binning_ir3_bytes = static_cast<uint8_t *>(std::malloc(res.binning_ir3_bytes.size()));
+        if (!out_shader->binning_ir3_bytes) {
+            nm_air_shader_free(out_shader);
+            out_shader->error_detail_utf8 = dup_string("out of memory allocating BinningVS IR3 binary buffer");
+            return NM_AIR_ERR_OUT_OF_MEMORY;
+        }
+        std::memcpy(out_shader->binning_ir3_bytes, res.binning_ir3_bytes.data(), res.binning_ir3_bytes.size());
+        out_shader->binning_ir3_byte_count = res.binning_ir3_bytes.size();
+    }
+
     out_shader->disasm_utf8 = dup_string(res.disasm_text, &out_shader->disasm_bytes);
     out_shader->nir_utf8 = dup_string(res.nir_text, &out_shader->nir_bytes);
 
@@ -2305,6 +2316,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 void nm_air_shader_free(NmAirCompiledShader *shader) {
     if (!shader) return;
     std::free(shader->ir3_bytes);
+    std::free(shader->binning_ir3_bytes);
     std::free(shader->disasm_utf8);
     std::free(shader->nir_utf8);
     std::free(shader->error_detail_utf8);
@@ -2567,6 +2579,27 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         out_link->vs_vpc_dst[i / 4u] |= (static_cast<uint32_t>(vars[i].loc) << ((i & 3u) * 8u));
     }
     return NM_AIR_OK;
+}
+
+NmAirStatus nm_air_link_binning_vs(const NmAirReflection *vs,
+                                   NmAirVsFsLinkage *out_link) {
+    if (!vs || !out_link || vs->stage != NM_AIR_STAGE_VERTEX || !vs->binning_vs.valid) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    NmAirReflection tmp = *vs;
+    tmp.constlen_vec4s = vs->binning_vs.constlen_vec4s;
+    tmp.vs_vertex_id_regid = vs->binning_vs.vs_vertex_id_regid;
+    tmp.vs_instance_id_regid = vs->binning_vs.vs_instance_id_regid;
+    tmp.vs_pos_regid = vs->binning_vs.vs_pos_regid;
+    tmp.vs_psize_regid = vs->binning_vs.vs_psize_regid;
+    tmp.vs_layer_regid = vs->binning_vs.vs_layer_regid;
+    tmp.vs_viewport_regid = vs->binning_vs.vs_viewport_regid;
+    tmp.vs_clip_dist0_regid = vs->binning_vs.vs_clip_dist0_regid;
+    tmp.vs_clip_dist1_regid = vs->binning_vs.vs_clip_dist1_regid;
+    tmp.vs_clip_mask = vs->binning_vs.vs_clip_mask;
+    tmp.outputs = nullptr;
+    tmp.output_count = 0u;
+    return nm_air_link_vs_fs(&tmp, nullptr, out_link);
 }
 
 } // extern "C"

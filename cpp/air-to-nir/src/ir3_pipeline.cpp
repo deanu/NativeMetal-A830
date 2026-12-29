@@ -1477,6 +1477,110 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    // Export optional position-only BinningVS variant (Mesa ir3 v->binning) for A830/Gen8 HW VSC.
+    // Guardrail #1: Gen8 imm_consts_via_preamble=true applies equally to v->binning (wave-0 preamble).
+    // VFD invariant: only attach BinningVS when non-sysval vertex input regids/compmasks match full VS
+    // verbatim (always true for buffer-fetched VS where attr_in == 0, and for VFD VS with matching RA).
+    if (entry.stage == AirStage::Vertex && v->binning) {
+        const struct ir3_shader_variant *bv = v->binning;
+        const bool imm_via_preamble =
+            compiler->info->props.load_shader_consts_via_preamble ||
+            compiler->options.imm_consts_via_preamble;
+        bool bin_ok = bv->bin != nullptr && bv->info.size > 0 && bv->info.sizedwords > 0 &&
+                      bv->attr_in == v->attr_in;
+        if (bin_ok && !imm_via_preamble && bv->imm_state.count > 0) {
+            bin_ok = (bv->imm_state.values != nullptr && v->imm_state.values != nullptr &&
+                      bv->imm_state.count == v->imm_state.count &&
+                      std::memcmp(bv->imm_state.values, v->imm_state.values,
+                                  bv->imm_state.count * sizeof(uint32_t)) == 0);
+        }
+        for (unsigned i = 0; bin_ok && i < bv->inputs_count; ++i) {
+            if (bv->inputs[i].sysval) continue;
+            if (bv->inputs[i].half) {
+                bin_ok = false;
+                break;
+            }
+            if (!bv->inputs[i].compmask || !VALIDREG(bv->inputs[i].regid)) continue;
+            bool matched = false;
+            for (unsigned j = 0; j < v->inputs_count; ++j) {
+                if (!v->inputs[j].sysval &&
+                    v->inputs[j].slot == bv->inputs[i].slot &&
+                    v->inputs[j].regid == bv->inputs[i].regid &&
+                    v->inputs[j].compmask == bv->inputs[i].compmask &&
+                    !v->inputs[j].half) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) bin_ok = false;
+        }
+        for (unsigned i = 0; bin_ok && i < bv->outputs_count; ++i) {
+            if (bv->outputs[i].half) {
+                bin_ok = false;
+                break;
+            }
+        }
+        const uint32_t bv_pos = ir3_find_output_regid(bv, VARYING_SLOT_POS);
+        if (bin_ok && VALIDREG(bv_pos)) {
+            res.binning_ir3_bytes.resize(bv->info.size);
+            std::memcpy(res.binning_ir3_bytes.data(), bv->bin, bv->info.size);
+
+            NmAirBinningVsInfo &bin = refl.binning_vs;
+            bin.valid = 1u;
+            bin.sizedwords = bv->info.sizedwords;
+            bin.binary_bytes = bv->info.size;
+            // Turnip tu_pipeline.cc:2412-2417: keep BinningVS constlen == full VS constlen
+            // so shared UBO/const/driver-param layout stays identical across binning and tile passes.
+            bin.constlen_vec4s = std::max<uint32_t>(v->constlen, bv->constlen);
+            bin.instrlen_blocks = bv->instrlen;
+            bin.max_full_reg = bv->info.max_reg;
+            bin.max_half_reg = bv->info.max_half_reg;
+            bin.full_reg_footprint = (bv->info.max_reg >= 0) ? static_cast<uint32_t>(bv->info.max_reg + 1) : 0u;
+            bin.half_reg_footprint = (bv->info.max_half_reg >= 0) ? static_cast<uint32_t>(bv->info.max_half_reg + 1) : 0u;
+            bin.branchstack = ir3_shader_branchstack_hw(bv);
+            bin.pvtmem_size_bytes = bv->pvtmem_size;
+            bin.max_waves = bv->info.max_waves;
+            bin.constant_data_offset = bv->info.constant_data_offset;
+            bin.constant_data_size = bv->constant_data_size;
+
+            uint32_t bflags = 0u;
+            if (bv->info.max_half_reg >= 0 || nir_uses_fp16) bflags |= NM_AIR_REFL_USES_FP16;
+            if (res.meta.uses_bindless)                      bflags |= NM_AIR_REFL_USES_BINDLESS;
+            if (bv->info.double_threadsize)                  bflags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
+            if (bv->writes_pos)                              bflags |= NM_AIR_REFL_WRITES_POSITION;
+            if (bv->early_preamble)                          bflags |= NM_AIR_REFL_EARLY_PREAMBLE;
+            if (bv->mergedregs)                              bflags |= NM_AIR_REFL_MERGED_REGS;
+            if (bv->writes_psize)                            bflags |= NM_AIR_REFL_WRITES_PSIZE;
+            if (bv->pvtmem_per_wave)                         bflags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
+            if (compiler->info->props.load_shader_consts_via_preamble)
+                bflags |= NM_AIR_REFL_PREAMBLE_CONSTS;
+            if (double_pvtmem_erratum)                       bflags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
+            bin.flags = bflags;
+
+            bin.vs_vertex_id_regid = ir3_find_sysval_regid(bv, SYSTEM_VALUE_VERTEX_ID);
+            bin.vs_instance_id_regid = ir3_find_sysval_regid(bv, SYSTEM_VALUE_INSTANCE_ID);
+            bin.vs_pos_regid = bv_pos;
+            bin.vs_psize_regid = ir3_find_output_regid(bv, VARYING_SLOT_PSIZ);
+            bin.vs_layer_regid = ir3_find_output_regid(bv, VARYING_SLOT_LAYER);
+            bin.vs_viewport_regid = ir3_find_output_regid(bv, VARYING_SLOT_VIEWPORT);
+            bin.vs_clip_dist0_regid = ir3_find_output_regid(bv, VARYING_SLOT_CLIP_DIST0);
+            bin.vs_clip_dist1_regid = ir3_find_output_regid(bv, VARYING_SLOT_CLIP_DIST1);
+            uint32_t bcmask = bv->clip_mask;
+            if (bcmask == 0u) {
+                if (VALIDREG(bin.vs_clip_dist0_regid)) {
+                    auto it = res.meta.output_compmask_by_slot.find(VARYING_SLOT_CLIP_DIST0);
+                    bcmask |= (it != res.meta.output_compmask_by_slot.end() && it->second) ? (it->second & 0xFu) : 0xFu;
+                }
+                if (VALIDREG(bin.vs_clip_dist1_regid)) {
+                    auto it = res.meta.output_compmask_by_slot.find(VARYING_SLOT_CLIP_DIST1);
+                    bcmask |= ((it != res.meta.output_compmask_by_slot.end() && it->second) ? (it->second & 0xFu) : 0xFu) << 4;
+                }
+            }
+            bin.vs_clip_mask = bcmask & 0xFFu;
+            sha256_bytes(res.binning_ir3_bytes.data(), res.binning_ir3_bytes.size(), bin.binary_sha256);
+        }
+    }
+
     ir3_shader_destroy(shader);
     res.status = NM_AIR_OK;
     return res;

@@ -357,6 +357,38 @@ typedef struct NmAirUboRange {
     uint32_t dst_offset_bytes;
 } NmAirUboRange;
 
+/* Optional position-only BinningVS variant (Mesa ir3 v->binning) for A830/Gen8 HW VSC binning.
+ * Valid when valid != 0 and NmAirCompiledShader.binning_ir3_bytes != NULL.
+ * Shares UBO/const layout (constlen_vec4s >= full VS constlen) and VFD attribute regids
+ * with the primary VS; has its own IR3 binary, register footprint, sysval regids, and outputs. */
+typedef struct NmAirBinningVsInfo {
+    uint32_t valid;
+    uint32_t sizedwords;
+    uint32_t binary_bytes;
+    uint32_t constlen_vec4s;
+    uint32_t instrlen_blocks;
+    int32_t  max_full_reg;
+    int32_t  max_half_reg;
+    uint32_t full_reg_footprint;
+    uint32_t half_reg_footprint;
+    uint32_t branchstack;
+    uint32_t pvtmem_size_bytes;
+    uint32_t max_waves;
+    uint32_t flags;
+    uint32_t constant_data_offset;
+    uint32_t constant_data_size;
+    uint32_t vs_vertex_id_regid;
+    uint32_t vs_instance_id_regid;
+    uint32_t vs_pos_regid;
+    uint32_t vs_psize_regid;
+    uint32_t vs_layer_regid;
+    uint32_t vs_viewport_regid;
+    uint32_t vs_clip_dist0_regid;
+    uint32_t vs_clip_dist1_regid;
+    uint32_t vs_clip_mask;
+    uint8_t  binary_sha256[32];
+} NmAirBinningVsInfo;
+
 typedef struct NmAirReflection {
     uint32_t chip_id;
     uint32_t stage;              /* NmAirShaderStage */
@@ -460,6 +492,7 @@ typedef struct NmAirReflection {
     uint8_t tess_patch_type; /* 1 triangle, 2 quad */
     uint8_t tess_control_point_count;
     uint8_t tess_uses_cp_table;
+    NmAirBinningVsInfo binning_vs;
 } NmAirReflection;
 
 typedef struct NmAirCompiledShader {
@@ -471,6 +504,8 @@ typedef struct NmAirCompiledShader {
     size_t          nir_bytes;
     char           *error_detail_utf8; /* Populated with exact failing intrinsic/op on error */
     NmAirReflection reflection;
+    uint8_t        *binning_ir3_bytes;      /* Optional position-only BinningVS IR3 binary (freed by nm_air_shader_free) */
+    size_t          binning_ir3_byte_count;
 } NmAirCompiledShader;
 
 typedef struct NmAirFunctionDesc {
@@ -635,6 +670,10 @@ void        nm_air_shader_free(NmAirCompiledShader *shader);
 NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                               const NmAirReflection *fs,
                               NmAirVsFsLinkage *out_link);
+
+/* Pure-C position-only BinningVS -> VPC/PC linkage helper (no FS; uses vs->binning_vs regids). */
+NmAirStatus nm_air_link_binning_vs(const NmAirReflection *vs,
+                                   NmAirVsFsLinkage *out_link);
 
 /* VS + FS share one const file of max_const_pipeline (512) vec4s, but each stage is compiled alone and may fill
  * up to 512 by itself, so nm_air_link_vs_fs() returns NM_AIR_ERR_IR3_COMPILE_FAILED when the sum is too big.

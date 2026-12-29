@@ -6521,6 +6521,167 @@ int main() {
     if (!test_air_mad_intrinsics(ir3)) ++failures;
     if (!test_metal3_atomic_float(ir3)) ++failures;
 
+    // 15. M3-4: A830 position-only BinningVS export, Gen8 preamble immediates, linkage & .nmir3 v13 cache
+    {
+        bool bin_ok = true;
+        struct fd_dev_id dev830{};
+        dev830.chip_id = NM_AIR_CHIP_ADRENO_830;
+        struct ir3_compiler_options c830_opts{};
+        c830_opts.bindless_fb_read_descriptor = -1;
+        c830_opts.bindless_fb_read_slot = -1;
+        c830_opts.imm_consts_via_preamble = true;
+        struct ir3_compiler *ir3_830 = ir3_compiler_create(nullptr, &dev830, &c830_opts);
+        if (!ir3_830) {
+            std::fprintf(stderr, "[FAIL] m3_4_a830_binning_vs: ir3_compiler_create(A830) returned null\n");
+            bin_ok = false;
+        } else {
+            ModBuilder m;
+            const auto fp = m.t_float();
+            const auto v4 = m.t_vec(fp, 4);
+            const auto u32 = m.t_int(32);
+            const auto ptr_v4 = m.t_ptr(v4, 1);
+            const auto out_ty = m.t_struct({v4, v4, v4}); // pos + 2 heavy color/normal varyings
+            const auto f = m.add_func("a830_binvs_test", m.t_fn(out_ty, {ptr_v4, u32}), false);
+            const auto c1 = m.add_const_int(u32, 1);
+            const auto c2 = m.add_const_int(u32, 2);
+            const auto c_scale = m.add_const_float(fp, 0.37f);
+            const auto c_bias = m.add_const_float(fp, 1.23f);
+            const auto c_scale4 = m.add_const_agg(v4, {c_scale, c_scale, c_scale, c_scale});
+            const auto c_bias4 = m.add_const_agg(v4, {c_bias, c_bias, c_bias, c_bias});
+            m.begin_func_body(f, 1);
+            const auto buf = m.mod.functions[f].arg_value_ids[0];
+            const auto vid = m.mod.functions[f].arg_value_ids[1];
+            auto load_at = [&](uint32_t idx_val) {
+                AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = ptr_v4;
+                gep.operands = {buf, idx_val};
+                uint32_t p = m.emit(f, 0, gep);
+                AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = v4;
+                ld.operands = {p}; ld.alignment = 16;
+                return m.emit(f, 0, ld);
+            };
+            const uint32_t pos = load_at(vid);
+            AirInst i1{}; i1.kind = InstKind::BinOp; i1.binop = BinOp::Add; i1.type_id = u32; i1.operands = {vid, c1};
+            const uint32_t v1 = load_at(m.emit(f, 0, i1));
+            AirInst i2{}; i2.kind = InstKind::BinOp; i2.binop = BinOp::Add; i2.type_id = u32; i2.operands = {vid, c2};
+            const uint32_t v2 = load_at(m.emit(f, 0, i2));
+            AirInst m1{}; m1.kind = InstKind::BinOp; m1.binop = BinOp::FMul; m1.type_id = v4; m1.operands = {v1, c_scale4};
+            const uint32_t col = m.emit(f, 0, m1);
+            AirInst m2{}; m2.kind = InstKind::BinOp; m2.binop = BinOp::FAdd; m2.type_id = v4; m2.operands = {v2, c_bias4};
+            const uint32_t nrm = m.emit(f, 0, m2);
+
+            uint32_t agg = m.add_const_undef(out_ty);
+            unsigned idx = 0;
+            AirEntryPointMeta ep{};
+            ep.stage = AirStage::Vertex;
+            ep.func_name = "a830_binvs_test";
+            ep.func_val_id = m.mod.functions[f].value_id;
+            AirArgMeta bmeta{}; bmeta.arg_index = 0; bmeta.kind = AirArgKind::Buffer; bmeta.location_index = 0; bmeta.addr_space = 1;
+            AirArgMeta vmeta{}; vmeta.arg_index = 1; vmeta.kind = AirArgKind::VertexId;
+            ep.inputs = {bmeta, vmeta};
+            for (uint32_t fld : {pos, col, nrm}) {
+                AirInst ins{}; ins.kind = InstKind::InsertValue; ins.type_id = out_ty;
+                ins.operands = {agg, fld}; ins.indices = {idx};
+                agg = m.emit(f, 0, ins);
+                AirOutputMeta o{}; o.struct_elem_index = idx;
+                o.kind = (idx == 0) ? AirOutputKind::Position : AirOutputKind::VertexOutput;
+                o.stage_io_tag = (idx == 0) ? "" : ("user(locn" + std::to_string(idx - 1) + ")");
+                ep.outputs.push_back(o);
+                ++idx;
+            }
+            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = out_ty; ret.operands = {agg};
+            m.emit(f, 0, ret, false);
+
+            LoweringOptions lopts{};
+            lopts.allow_fp16 = true;
+            lopts.bindless = true;
+            LoweringResult res = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, m.mod, ep, lopts);
+            if (res.status != NM_AIR_OK || !res.reflection.binning_vs.valid ||
+                res.binning_ir3_bytes.empty() ||
+                res.binning_ir3_bytes.size() != res.reflection.binning_vs.binary_bytes ||
+                res.reflection.binning_vs.sizedwords >= res.reflection.sizedwords ||
+                res.reflection.binning_vs.constlen_vec4s != res.reflection.constlen_vec4s ||
+                !res.imm_words.empty()) {
+                std::fprintf(stderr,
+                             "[FAIL] m3_4_a830_binning_vs: st=%d valid=%u full_dw=%u bin_dw=%u full_cl=%u bin_cl=%u imm=%zu err=%s\n",
+                             res.status, res.reflection.binning_vs.valid,
+                             res.reflection.sizedwords, res.reflection.binning_vs.sizedwords,
+                             res.reflection.constlen_vec4s, res.reflection.binning_vs.constlen_vec4s,
+                             res.imm_words.size(), res.error_detail.c_str());
+                bin_ok = false;
+            } else {
+                NmAirVsFsLinkage blink{};
+                if (nm_air_link_binning_vs(&res.reflection, &blink) != NM_AIR_OK ||
+                    blink.num_nonpos_var != 0u || blink.pos_loc == 0xFFu || blink.stride_in_vpc != 4u) {
+                    std::fprintf(stderr, "[FAIL] m3_4_a830_binning_vs: link failed num_nonpos=%u pos=%u stride=%u\n",
+                                 blink.num_nonpos_var, blink.pos_loc, blink.stride_in_vpc);
+                    bin_ok = false;
+                }
+                // Verify .nmir3 v13 cache store/load round-trip preserves BinningVS bytes & metadata,
+                // and v12 header returns NM_AIR_CACHE_ERR_MISMATCH.
+                char tmp_tmpl[] = "/tmp/nm_binvs_cache_XXXXXX";
+                char *cdir = ::mkdtemp(tmp_tmpl);
+                if (cdir) {
+                    NmAirCompiledShader sh{};
+                    sh.ir3_bytes = res.ir3_bytes.data();
+                    sh.ir3_byte_count = res.ir3_bytes.size();
+                    sh.binning_ir3_bytes = res.binning_ir3_bytes.data();
+                    sh.binning_ir3_byte_count = res.binning_ir3_bytes.size();
+                    sh.reflection = res.reflection;
+                    sh.reflection.bindings = res.meta.bindings.data();
+                    sh.reflection.binding_count = static_cast<uint32_t>(res.meta.bindings.size());
+                    sh.reflection.inputs = res.meta.inputs.data();
+                    sh.reflection.input_count = static_cast<uint32_t>(res.meta.inputs.size());
+                    sh.reflection.outputs = res.meta.outputs.data();
+                    sh.reflection.output_count = static_cast<uint32_t>(res.meta.outputs.size());
+                    sh.reflection.ubo_ranges = res.ubo_ranges.data();
+                    sh.reflection.ubo_range_count = static_cast<uint32_t>(res.ubo_ranges.size());
+
+                    NmAirCacheKey key{};
+                    std::memset(key.bytes, 0x5A, sizeof(key.bytes));
+                    for (int i = 0; i < 64; ++i) key.hex[i] = (i & 1) ? 'a' : '5';
+                    key.hex[64] = '\0';
+
+                    NmAirCompiledShader loaded{};
+                    if (nm_air_cache_store(cdir, &key, &sh) != NM_AIR_CACHE_STORED ||
+                        nm_air_cache_load(cdir, NM_AIR_CHIP_ADRENO_830, &key, &loaded) != NM_AIR_CACHE_HIT ||
+                        loaded.binning_ir3_byte_count != sh.binning_ir3_byte_count ||
+                        !loaded.binning_ir3_bytes ||
+                        std::memcmp(loaded.binning_ir3_bytes, sh.binning_ir3_bytes, sh.binning_ir3_byte_count) != 0 ||
+                        std::memcmp(&loaded.reflection.binning_vs, &sh.reflection.binning_vs, sizeof(NmAirBinningVsInfo)) != 0) {
+                        std::fprintf(stderr, "[FAIL] m3_4_a830_binning_vs: .nmir3 v13 cache roundtrip failed\n");
+                        bin_ok = false;
+                    }
+                    nm_air_shader_free(&loaded);
+
+                    // Downgrade cached file header format version to v12 -> must cleanly reject MISMATCH.
+                    std::string fpath = std::string(cdir) + "/" + std::string(key.hex, 2) + "/" +
+                                        std::string(key.hex + 2, 2) + "/" + key.hex + ".nmir3";
+                    std::fstream fs(fpath, std::ios::in | std::ios::out | std::ios::binary);
+                    if (fs) {
+                        uint8_t v12[4] = {12u, 0u, 0u, 0u};
+                        fs.seekp(4);
+                        fs.write(reinterpret_cast<const char *>(v12), 4);
+                        fs.close();
+                        NmAirCompiledShader old_sh{};
+                        if (nm_air_cache_load(cdir, NM_AIR_CHIP_ADRENO_830, &key, &old_sh) != NM_AIR_CACHE_ERR_MISMATCH) {
+                            std::fprintf(stderr, "[FAIL] m3_4_a830_binning_vs: v12 cache must return MISMATCH\n");
+                            bin_ok = false;
+                        }
+                        nm_air_shader_free(&old_sh);
+                    }
+                    std::string rm_cmd = std::string("rm -rf ") + cdir;
+                    (void)std::system(rm_cmd.c_str());
+                }
+            }
+            ir3_compiler_destroy(ir3_830);
+        }
+        if (bin_ok) {
+            std::printf("[PASS] m3_4_a830_binning_vs: BinningVS shrink + Gen8 preamble imm + linkage + .nmir3 v13/v12\n");
+        } else {
+            ++failures;
+        }
+    }
+
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
     std::printf("test_air_v6_unit: failures=%d\n", failures);

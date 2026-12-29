@@ -29,6 +29,14 @@ bool compare_shaders_exact(const NmAirCompiledShader &a, const NmAirCompiledShad
                      tag, a.ir3_byte_count, b.ir3_byte_count);
         return false;
     }
+    if (a.binning_ir3_byte_count != b.binning_ir3_byte_count ||
+        (a.binning_ir3_byte_count > 0 &&
+         std::memcmp(a.binning_ir3_bytes, b.binning_ir3_bytes, a.binning_ir3_byte_count) != 0) ||
+        std::memcmp(&a.reflection.binning_vs, &b.reflection.binning_vs, sizeof(NmAirBinningVsInfo)) != 0) {
+        std::fprintf(stderr, "[FAIL] %s: binning_vs mismatch (%zu vs %zu)\n",
+                     tag, a.binning_ir3_byte_count, b.binning_ir3_byte_count);
+        return false;
+    }
     const auto &ra = a.reflection;
     const auto &rb = b.reflection;
     if (ra.chip_id != rb.chip_id || ra.stage != rb.stage || ra.sizedwords != rb.sizedwords ||

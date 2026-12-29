@@ -265,7 +265,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    // 3. VS -> VPC -> FS Linkage check on A830 compiled shaders
+    // 3. VS -> VPC -> FS Linkage check on A830 compiled shaders + BinningVS variant verification
     CHECK(have_vs && have_fs, "must have saved VS and FS shaders");
     NmAirVsFsLinkage link{};
     CHECK(nm_air_link_vs_fs(&vs_saved.reflection, &fs_saved.reflection, &link) == NM_AIR_OK,
@@ -276,6 +276,66 @@ int main(int argc, char **argv) {
     CHECK(link.vpc_interp_mode[0] != 0u, "flat material_id varying must set flat interp bits");
     std::printf("[A830 LINK]    vs+fs stride_in_vpc=%u num_nonpos_var=%u pos_loc=%u vs_outs=%u\n",
                 link.stride_in_vpc, link.num_nonpos_var, link.pos_loc, link.vs_out_count);
+
+    // 3b. Position-only BinningVS verification (a830_vertex_lit has non-position varyings, so BinningVS must shrink!)
+    CHECK(vs_saved.reflection.binning_vs.valid == 1u,
+          "A830 vertex shader with non-position varyings must export valid BinningVS");
+    CHECK(vs_saved.binning_ir3_bytes != nullptr &&
+              vs_saved.binning_ir3_byte_count == vs_saved.reflection.binning_vs.binary_bytes &&
+              vs_saved.binning_ir3_byte_count >= 16u &&
+              (vs_saved.binning_ir3_byte_count % 8u) == 0u,
+          "BinningVS IR3 binary buffer must be valid and 8B aligned");
+    CHECK(vs_saved.reflection.binning_vs.sizedwords <= vs_saved.reflection.sizedwords,
+          "BinningVS instruction count must be <= full VS");
+    CHECK(vs_saved.reflection.binning_vs.constlen_vec4s == vs_saved.reflection.constlen_vec4s,
+          "BinningVS constlen_vec4s must match full VS for shared constfile layout");
+    CHECK((vs_saved.reflection.binning_vs.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) == 0u,
+          "A830 BinningVS must NEVER set DOUBLE_THREADSIZE");
+    CHECK((vs_saved.reflection.binning_vs.flags & NM_AIR_REFL_QCTDD10982019_PVTMEM2X) != 0u,
+          "A830 BinningVS must carry QCTDD10982019_PVTMEM2X");
+    CHECK(vs_saved.reflection.binning_vs.vs_pos_regid != NM_AIR_INVALID_REGID,
+          "BinningVS must have valid position output regid");
+
+    NmAirVsFsLinkage bin_link{};
+    CHECK(nm_air_link_binning_vs(&vs_saved.reflection, &bin_link) == NM_AIR_OK,
+          "nm_air_link_binning_vs failed on A830 VS");
+    CHECK(bin_link.num_nonpos_var == 0u, "BinningVS linkage must have 0 non-position varyings");
+    CHECK(bin_link.pos_loc == 0u || bin_link.pos_loc != 0xFFu, "BinningVS linkage must carry valid pos_loc");
+    CHECK(bin_link.stride_in_vpc < link.stride_in_vpc,
+          "BinningVS stride_in_vpc must be strictly smaller than full VS+FS linkage");
+    CHECK(bin_link.varmask[0] == 0u && bin_link.varmask[1] == 0u &&
+              bin_link.varmask[2] == 0u && bin_link.varmask[3] == 0u,
+          "BinningVS linkage must have empty varying mask");
+    std::printf("[A830 BINVS]   full=%u dwords -> bin=%u dwords, stride=%u->%u, full_reg=%u->%u\n",
+                vs_saved.reflection.sizedwords, vs_saved.reflection.binning_vs.sizedwords,
+                link.stride_in_vpc, bin_link.stride_in_vpc,
+                vs_saved.reflection.full_reg_footprint, vs_saved.reflection.binning_vs.full_reg_footprint);
+
+    // 3c. Verify BinningVS survives .nmir3 v13 disk cache round-trip bit-for-bit
+    {
+        NmAirCompileRequest vs_req{};
+        vs_req.metallib_bytes = metallib.data();
+        vs_req.metallib_size = metallib.size();
+        vs_req.function_name = "a830_vertex_lit";
+        vs_req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        NmAirCompiledShader vs_cold{}, vs_warm{};
+        int hit = -1;
+        CHECK(nm_air_compile_cached(comp_a830, cache_dir.c_str(), &vs_req, &vs_cold, &hit) == NM_AIR_OK && hit == 0,
+              "cold cached A830 VS compile failed");
+        CHECK(vs_cold.reflection.binning_vs.valid == 1u && vs_cold.binning_ir3_bytes != nullptr,
+              "cold cached A830 VS missing BinningVS");
+        hit = -1;
+        CHECK(nm_air_compile_cached(comp_a830, cache_dir.c_str(), &vs_req, &vs_warm, &hit) == NM_AIR_OK && hit == 1,
+              "warm cached A830 VS compile failed");
+        CHECK(vs_warm.reflection.binning_vs.valid == 1u &&
+                  vs_warm.binning_ir3_byte_count == vs_cold.binning_ir3_byte_count &&
+                  std::memcmp(vs_warm.binning_ir3_bytes, vs_cold.binning_ir3_bytes, vs_cold.binning_ir3_byte_count) == 0 &&
+                  std::memcmp(&vs_warm.reflection.binning_vs, &vs_cold.reflection.binning_vs, sizeof(NmAirBinningVsInfo)) == 0,
+              "warm cached A830 VS BinningVS must match cold compile bit-for-bit");
+        nm_air_shader_free(&vs_cold);
+        nm_air_shader_free(&vs_warm);
+    }
+
     nm_air_shader_free(&vs_saved);
     nm_air_shader_free(&fs_saved);
 
