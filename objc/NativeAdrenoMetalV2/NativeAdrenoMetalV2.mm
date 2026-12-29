@@ -6252,16 +6252,24 @@ nmv2_ios_root_unlocked:
                                             info.token_flags);
             _borderTableInfo = info;
             _borderTableReady = YES;
-            _borderNextSlot = 0u;
+            _borderColors.clear();
         }
-        if (_borderNextSlot >= 256u) return NO;
-        const uint32_t slot = _borderNextSlot++;
-        uint32_t entry[32];
-        if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
-        memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6u + slot) * 128u, entry, 128u);
-        nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
-                                        _borderTableInfo.token_kind, _borderTableInfo.token_flags);
-        *outSlot = slot;
+        NmBorderColor key{};
+        memcpy(key.bits, rgba, sizeof(key.bits));
+        bool fresh = false;
+        const int slot = nm_border_place(_borderColors, key, &fresh);
+        if (slot < 0) return NO;
+        if (fresh) {
+            uint32_t entry[32];
+            if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) {
+                _borderColors.pop_back();
+                return NO;
+            }
+            memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6u + (uint32_t)slot) * 128u, entry, 128u);
+            nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
+                                            _borderTableInfo.token_kind, _borderTableInfo.token_flags);
+        }
+        *outSlot = (uint32_t)slot;
         ok = YES;
     }
     return ok;
@@ -14223,17 +14231,42 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         // iceland NMF3 (NM_A840_BORDER): a custom RGBA border colour (read dynamically, so this
         // compiles against any SDK) takes a TPL1 table slot on gen8; the gen8 packer writes
         // BCOLOR = slot + 6 with the fast path off. Any failure keeps the builtin fast colour.
-        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) &&
-            [descriptor respondsToSelector:@selector(customBorderColor)]) {
-            const MTLClearColor cc =
-                ((MTLClearColor (*)(id, SEL))objc_msgSend)(descriptor, @selector(customBorderColor));
-            const float rgba[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
-            if (NMV2DeviceState *st = nm_v2_state(self)) {
-                uint32_t slot = 0u;
-                if ([st _borderAllocSlotWithRGBA:rgba outSlot:&slot]) {
-                    sp.border_custom = 1u;
-                    sp.border_index = slot;
-                    for (int i = 0; i < 4; ++i) sp.border_rgba[i] = rgba[i];
+        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self))) {
+            float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            BOOL hasCustom = NO;
+            if (nm_border_is_custom((uint64_t)descriptor.borderColor)) {
+                const SEL s0 = sel_registerName("customBorderColorValue_0");
+                const SEL s1 = sel_registerName("customBorderColorValue_1");
+                const SEL s2 = sel_registerName("customBorderColorValue_2");
+                const SEL s3 = sel_registerName("customBorderColorValue_3");
+                if ([descriptor respondsToSelector:s0] && [descriptor respondsToSelector:s1] &&
+                    [descriptor respondsToSelector:s2] && [descriptor respondsToSelector:s3]) {
+                    NmBorderColor bc{};
+                    bc.bits[0] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, s0);
+                    bc.bits[1] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, s1);
+                    bc.bits[2] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, s2);
+                    bc.bits[3] = ((uint32_t (*)(id, SEL))objc_msgSend)(descriptor, s3);
+                    bc.rgba(rgba);
+                    hasCustom = YES;
+                }
+            }
+            if (!hasCustom && [descriptor respondsToSelector:@selector(customBorderColor)]) {
+                const MTLClearColor cc =
+                    ((MTLClearColor (*)(id, SEL))objc_msgSend)(descriptor, @selector(customBorderColor));
+                rgba[0] = (float)cc.red;
+                rgba[1] = (float)cc.green;
+                rgba[2] = (float)cc.blue;
+                rgba[3] = (float)cc.alpha;
+                hasCustom = YES;
+            }
+            if (hasCustom) {
+                if (NMV2DeviceState *st = nm_v2_state(self)) {
+                    uint32_t slot = 0u;
+                    if ([st _borderAllocSlotWithRGBA:rgba outSlot:&slot]) {
+                        sp.border_custom = 1u;
+                        sp.border_index = slot;
+                        for (int i = 0; i < 4; ++i) sp.border_rgba[i] = rgba[i];
+                    }
                 }
             }
         }

@@ -68,3 +68,7 @@ credited below:
    - Commit 5b5e2af2 (`objc/NativeAdrenoMetalV2/nm_logic_op.h`):
      Referenced for translating Apple's private `MTLLogicOperation` enum order to OpenGL/Adreno
      `ROP_CODE` (`GL_CLEAR + n`) in `NativeAdrenoMetalV2.mm`, with host unit test `nm_logic_op_test.cpp`.
+   - Commit 5b5e2af2 (`objc/NativeAdrenoMetalV2/nm_border_color.h`):
+     Referenced for deduplicating 256-slot TPL1 custom border color entries in `NMV2DeviceState`
+     and supporting Apple's `borderColor == 3` (`customBorderColorValue_0..3`) SPI, with host unit
+     test `nm_border_color_test.cpp`.

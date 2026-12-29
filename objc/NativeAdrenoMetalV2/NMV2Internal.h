@@ -53,6 +53,7 @@ extern "C" uint32_t IOSurfaceGetCompressionTypeOfPlane(IOSurfaceRef buffer, size
 #include <utility>
 #include <vector>
 #include "NMV2Config.h"
+#include "nm_border_color.h"
 #import "NMV2StagingPool.h"
 #import "NMV2Reflection.h"
 #include "RenderByteRange.h"
@@ -1593,11 +1594,11 @@ struct NMV2AirInFlightCompile {
     uint32_t _a830ColorLayouts;
     uint64_t _registryID;
     // iceland NMF3 (NM_A840_BORDER): gen8 border-colour table (device-lifetime BO owned by the
-    // Rust device; guarded by _tier2HeapLock). Slots are handed out monotonically and never
-    // freed (256 cap), so LOD clones sharing a slot stay valid.
+    // Rust device; guarded by _tier2HeapLock). Deduplicated via nm_border_place (256-slot cap)
+    // so repeated custom colours share a slot and LOD clones stay valid.
     NmV2ResourceInfo _borderTableInfo;
     BOOL _borderTableReady;
-    uint32_t _borderNextSlot;
+    std::vector<NmBorderColor> _borderColors;
     dispatch_queue_t _completionQueue;
     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
