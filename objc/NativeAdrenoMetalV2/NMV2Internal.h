@@ -1690,7 +1690,7 @@ struct NMV2AirInFlightCompile {
     uint64_t _diagIoSurfaceRejOverlap;
     uint64_t _diagIoSurfaceRejBudget;
     std::unordered_set<uint32_t> _rwSeenIoSurfaceIds;
-    uint64_t _diagSubmitCount;
+    std::atomic<uint64_t> _diagSubmitCount;
     std::atomic<uint64_t> _cpuDirtyEpoch;
     // #510: Shadow backing coordinator for non-64B-aligned IOSurface planes/slices.
     NSLock *_directCommitLock; // #510 P5-5: closes window between quarantine check & nm_v2_batch_commit (order: _directCommitLock -> _shadowCond)
@@ -3389,6 +3389,14 @@ struct NMV2RenderSlotTable {
     uint64_t _gpuClockZero;
     BOOL _gpuSamplesSealed;
     std::vector<IOSurfaceRef> _inUseSurfaces;
+    // M3-2: Caller-thread direct fence wait & inline completion fast-path for waitUntilCompleted.
+    std::atomic<bool> _canInlineComplete;
+    std::atomic<bool> _completionClaimed;
+    std::atomic<bool> _completedHandlersDoneAtomic;
+    uint64_t _directWaitFence;
+    int32_t _directWaitCommitRc;
+    BOOL _directWaitAllRetired;
+    BOOL _directWaitTailCommitOk;
 }
 @property(copy, nullable) NSString *label;
 - (NSMutableDictionary *)userDictionary;

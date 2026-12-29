@@ -782,6 +782,15 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         }
     }
 
+    // M3-2: Pop the first inline item inside the same `_queueCond` lock to halve lock traffic
+    // (4 -> 2 acquisitions on the common single-CB inline fast-path).
+    NMV2CommandBuffer *inlineItem = nil;
+    if (runInline && _readyToSubmit.count > 0) {
+        inlineItem = _readyToSubmit[0];
+        [_readyToSubmit removeObjectAtIndex:0];
+        _currentExecutingCB = inlineItem;
+    }
+
     // Schedule `_submitQueue` INSIDE `_queueCond` so no two threads can race dispatch order.
     if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
         [self _scheduleSubmitDrainLocked];
@@ -795,16 +804,8 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (runInline) {
         NMV2DeviceState *st = nm_v2_state(_device);
         NMV2ThreadPtrScope submitScope(&tNMV2ActiveSubmitQueue, (__bridge const void *)self);
-        for (;;) {
-            NMV2CommandBuffer *item = nil;
-            [_queueCond lock];
-            if (_readyToSubmit.count > 0) {
-                item = _readyToSubmit[0];
-                [_readyToSubmit removeObjectAtIndex:0];
-                _currentExecutingCB = item;
-            }
-            [_queueCond unlock];
-            if (!item) break;
+        BOOL releasedExecuting = NO;
+        for (NMV2CommandBuffer *item = inlineItem; item != nil; ) {
             // nm03 P0-5a: Close late-shadow-root inline commit window: if a non-64B IOSurface
             // shadow root overlapping `item`'s direct accesses appeared after commit, return `item`
             // to `_readyToSubmit` head (still under `_submitExecuting` FIFO ownership) and hand off
@@ -814,11 +815,19 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                 [_queueCond lock];
                 _currentExecutingCB = nil;
                 [_readyToSubmit insertObject:item atIndex:0];
+                _submitExecuting = NO;
+                if (!_submitWorkerDispatched) {
+                    [self _scheduleSubmitDrainLocked];
+                }
+                if (_queueCondWaiters > 0u) [_queueCond broadcast];
                 [_queueCond unlock];
+                releasedExecuting = YES;
                 break;
             }
             if (st) st->_diagInlineSubmitCount.fetch_add(1ULL, std::memory_order_relaxed);
             [item _executeCommitOnSubmitQueue];
+            const BOOL isTarget = (item == cb);
+            NMV2CommandBuffer *nextItem = nil;
             [_queueCond lock];
             _currentExecutingCB = nil;
             [_inFlightCommitted removeObject:item];
@@ -829,18 +838,31 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             if (item->_submitSeq > _finishedSubmitSeq) {
                 _finishedSubmitSeq = item->_submitSeq;
             }
+            if (isTarget || _readyToSubmit.count == 0) {
+                _submitExecuting = NO;
+                if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
+                    [self _scheduleSubmitDrainLocked];
+                }
+                releasedExecuting = YES;
+            } else {
+                nextItem = _readyToSubmit[0];
+                [_readyToSubmit removeObjectAtIndex:0];
+                _currentExecutingCB = nextItem;
+            }
             if (_queueCondWaiters > 0u) [_queueCond broadcast];
             [_queueCond unlock];
-            if (item == cb) break;
+            if (releasedExecuting) break;
+            item = nextItem;
         }
-        // Release `_submitExecuting`, and schedule `_submitQueue` if new CBs arrived behind us.
-        [_queueCond lock];
-        _submitExecuting = NO;
-        if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
-            [self _scheduleSubmitDrainLocked];
+        if (!releasedExecuting) {
+            [_queueCond lock];
+            _submitExecuting = NO;
+            if (_readyToSubmit.count > 0 && !_submitWorkerDispatched) {
+                [self _scheduleSubmitDrainLocked];
+            }
+            if (_queueCondWaiters > 0u) [_queueCond broadcast];
+            [_queueCond unlock];
         }
-        if (_queueCondWaiters > 0u) [_queueCond broadcast];
-        [_queueCond unlock];
     }
 }
 - (void)_drainSubmitWorker {
@@ -1191,6 +1213,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     [_waitCond lock];
     _completionStatePublished = YES;
     _completedHandlersDone = YES;
+    _completedHandlersDoneAtomic.store(true, std::memory_order_release);
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
 }
@@ -3163,7 +3186,7 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
         const double sSlowSubmitMs = cfg->log_slow_submit_ms;
         uint64_t preSeq = 0;
         if (sLogAllSubmits) {
-            NMV2_LOCK(st) { preSeq = st->_diagSubmitCount + 1ULL; }
+            preSeq = st->_diagSubmitCount.load(std::memory_order_relaxed) + 1ULL;
             nm_v2_diag_logf("PRE-SUBMIT #%llu draws=%u dispatches=%u segs=%lu",
                             (unsigned long long)preSeq, _diagDrawCount, _diagDispatchCount,
                             (unsigned long)segs.count);
@@ -3194,10 +3217,7 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
             hasExistingError = YES;
         }
         const double tSched = nm_v2_uptime_sec();
-        uint64_t subNo = 0;
-        NMV2_LOCK(st) {
-            subNo = ++st->_diagSubmitCount;
-        }
+        const uint64_t subNo = st->_diagSubmitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
         if (commitRc != NM_V2_OK) {
             char errBuf[512];
             const char *detail = nm_v2_fetch_dev_err(st->_dev, errBuf, sizeof(errBuf));
@@ -3427,8 +3447,28 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
         }
     } else if (submittedFence != 0 && st && st->_dev) {
         if (st->_completionQueue) {
+            // M3-2: Enable caller-thread direct fence wait & inline completion in `waitUntilCompleted`
+            // for simple, non-presenting, handler-free CBs so synchronous callers avoid the GCD
+            // `_completionQueue` wakeup + `__psynch_cvwait` ping-pong (~25-35 us).
+            // Fire-and-forget CBs still retire via `_completionQueue`.
+            const BOOL canInline = tailCommitOk && !hasAnyPresent && tailDirectLeaseId == 0ULL &&
+                                   !needSchedDrainer && _completedHandlers.empty() &&
+                                   _pendingEventSignals.count == 0;
+            if (canInline) {
+                _directWaitFence = submittedFence;
+                _directWaitCommitRc = commitRc;
+                _directWaitAllRetired = allSubmittedFencesRetired;
+                _directWaitTailCommitOk = tailCommitOk;
+                _canInlineComplete.store(true, std::memory_order_release);
+            }
             [st _dispatchCompletion:^{
+                if (canInline && _completionClaimed.load(std::memory_order_acquire)) {
+                    return;
+                }
                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+                if (canInline && _completionClaimed.exchange(true, std::memory_order_acq_rel)) {
+                    return;
+                }
                 const BOOL tailRetired = (wrc == NM_V2_OK);
                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
                     ? NM_V2_ERR_TIMEOUT
@@ -3676,21 +3716,46 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
     [self _ensureSubmittedIfOnSubmitQueue];
     NMV2DeviceState *st = nm_v2_state(_device);
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
-    [_waitCond lock];
-    for (;;) {
-        const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
-        if (onPresentQ) {
-            if (_gpuFenceRetired || _completionStatePublished) {
+    // M3-2: Caller-thread direct fence wait & inline completion fast-path.
+    if (!onPresentQ && st && st->_dev &&
+        _canInlineComplete.load(std::memory_order_acquire) &&
+        !_completionClaimed.exchange(true, std::memory_order_acq_rel)) {
+        const uint64_t f = _directWaitFence;
+        const int32_t cRc = _directWaitCommitRc;
+        const BOOL allRet = _directWaitAllRetired;
+        const BOOL tailOk = _directWaitTailCommitOk;
+        const int32_t wrc = (f != 0ULL)
+            ? nm_v2_wait_fence(st->_dev, f, nm_v2_fence_wait_timeout_ns())
+            : NM_V2_OK;
+        const BOOL tailRetired = (wrc == NM_V2_OK);
+        const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+            ? NM_V2_ERR_TIMEOUT
+            : ((cRc != NM_V2_OK) ? cRc : wrc);
+        [self _completeWithWaitCode:finalRc
+                       fenceRetired:(allRet && tailRetired)
+                        deviceState:st
+                    tailShadowSyncs:nil
+               tailReservationsHeld:NO
+                       tailCommitOk:tailOk
+                  tailDirectLeaseId:0ULL];
+    }
+    if (onPresentQ || !_completedHandlersDoneAtomic.load(std::memory_order_acquire)) {
+        [_waitCond lock];
+        for (;;) {
+            const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+            if (onPresentQ) {
+                if (_gpuFenceRetired || _completionStatePublished) {
+                    break;
+                }
+            } else if (reentrant ? _completionStatePublished : _completedHandlersDone) {
                 break;
             }
-        } else if (reentrant ? _completionStatePublished : _completedHandlersDone) {
-            break;
+            _waitCondWaiters += 1u;
+            [_waitCond wait];
+            _waitCondWaiters -= 1u;
         }
-        _waitCondWaiters += 1u;
-        [_waitCond wait];
-        _waitCondWaiters -= 1u;
+        [_waitCond unlock];
     }
-    [_waitCond unlock];
     if (_queue && _diagDispatchCount == 1 && _diagDrawCount == 0 &&
         nm_v2_chip_is_a830_gen1() && !onPresentQ) {
         _queue->_waitedForSingleDispatch.store(true, std::memory_order_relaxed);
