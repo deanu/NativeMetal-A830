@@ -5037,6 +5037,14 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                                 }
                             }
 
+                            // Install Gen8 BIN_PREAMBLE_AMBLE_TYPE BEFORE the HW VSC binning pass
+                            // (which emits CP_SET_MARKER(RM6_BIN_VISIBILITY)) so an L1
+                            // SKIP_SAVE_RESTORE preemption at RM6_BIN_VISIBILITY restores static
+                            // regs + pass preamble before binning setup runs.
+                            st = emit_a8xx_gmem_bin_preamble(writer, limits, rp, plan, gmem_fb_order,
+                                                             run_hw_vsc, sep_stencil_ptr);
+                            if (st != NM_EMIT_OK) return st;
+
                             // Hardware VSC Binning Pass (run_hw_vsc computed above).
                             if (run_hw_vsc) {
                                 const uint32_t bin_ib2_total = static_cast<uint32_t>(binning_body_batch.words.size());
@@ -5091,9 +5099,6 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                             } else {
                                 g_hw_vsc_non_vsc_gmem.fetch_add(1u, std::memory_order_relaxed);
                             }
-                            st = emit_a8xx_gmem_bin_preamble(writer, limits, rp, plan, gmem_fb_order,
-                                                             run_hw_vsc, sep_stencil_ptr);
-                            if (st != NM_EMIT_OK) return st;
                             const NmA740GmemClipRect *tile_clip =
                                 scissor_clip.active ? &scissor_clip.rect : nullptr;
                             bool is_first_tile = true;

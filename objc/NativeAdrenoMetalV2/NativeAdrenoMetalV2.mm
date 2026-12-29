@@ -31397,12 +31397,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             // slot 160 read-sampler still hit the cache). Compare descriptor contents, never
             // object identities (views and offsets may have changed).
             alignas(64) uint8_t scratch[NM_A740_BINDLESS_TABLE_BYTES];
-            // A830 gen1: disable per-encoder _tableCache slice reuse (causes Skia/Electron icon
-            // block flicker on A830) while keeping 64B desc alignment, _cbDescLocalChunk/_largeDesc
-            // bump allocators, sparse zeroInitFull=NO, and bindless skip fully active.
             const bool cacheable = hasRefl && !usesArgbuf && poolBytes <= sizeof(scratch) &&
-                !nm_v2_disable_bindless_skip() && !nm_v2_desc_page_align_enabled() &&
-                !nm_v2_chip_is_a830_gen1();
+                !nm_v2_disable_bindless_skip() && !nm_v2_desc_page_align_enabled();
             const bool sparseCache = cacheable && !zeroInitFull;
             auto allocateTable = [&](BOOL zero) -> uint8_t * {
                 (void)nm_v2_cb_desc_arena_slice_fast(_cmdBuf, poolBytes, zero, &descPool, &descPoolOff);

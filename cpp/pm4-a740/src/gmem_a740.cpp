@@ -2253,7 +2253,15 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
     const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
 
-    // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
+    // 0. Emit RM6_BIN_VISIBILITY BEFORE any binning-pass context/pseudo registers so an A830
+    //    L1 SKIP_SAVE_RESTORE preemption at RM6_BIN_VISIBILITY runs BIN_PREAMBLE (static regs +
+    //    pass preamble) and then enters the full binning setup below without losing VSC bases,
+    //    BINNING_PASS mode, VPC_SO_OVERRIDE, or full-FB window scissors.
+    const uint32_t m_vis = pack_marker(RM6_BIN_VISIBILITY, false);
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_vis, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    // 1. Program A7XX/Gen8 VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
     const uint32_t pseudo_pkt[9] = {
         A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
         static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
@@ -2265,7 +2273,7 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
         static_cast<uint32_t>(prim_base & 0xFFFFFFFFu),
         static_cast<uint32_t>((prim_base >> 32u) & 0xFFFFFFFFu),
     };
-    NmEmitStatus st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
+    st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
     if (st != NM_EMIT_OK) return st;
 
     // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa tu6_emit_bin_size<CHIP>,
@@ -2311,10 +2319,6 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
-    if (st != NM_EMIT_OK) return st;
-
-    const uint32_t m_vis = pack_marker(RM6_BIN_VISIBILITY, false);
-    st = writer.emit_pkt7(CP_SET_MARKER, &m_vis, 1);
     if (st != NM_EMIT_OK) return st;
 
     const uint32_t one = 1u;
@@ -2382,6 +2386,8 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
     st = emit_event_write7(writer, VSC_BINNING_END);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CACHE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;

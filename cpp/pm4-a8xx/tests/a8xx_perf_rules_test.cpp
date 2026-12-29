@@ -1693,6 +1693,46 @@ void test_a830_msaa() {
             CHECK(found_vsc_amble, "HW VSC GMEM pass missing BIN_PREAMBLE");
             CHECK(has_pseudo, "HW VSC BIN_PREAMBLE missing CP_SET_PSEUDO_REG VSC base restore");
             CHECK(has_so_disable, "HW VSC BIN_PREAMBLE missing VPC_SO_OVERRIDE(disable=true)");
+
+            // Verify preemption-safe binning ordering in IB1:
+            //   CP_SET_AMBLE(BIN_PREAMBLE) < CP_SET_MARKER(RM6_BIN_VISIBILITY) <
+            //   CP_SET_PSEUDO_REG(VSC bases) < VSC_BINNING_END < CP_WAIT_MEM_WRITES.
+            const uint32_t marker_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_MARKER), 1u);
+            const uint32_t vis_word = A8XX_CP_SET_MARKER_0_MODE(RM6_BIN_VISIBILITY);
+            const uint32_t ev7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE7), 1u);
+            const uint32_t wmw_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_WAIT_MEM_WRITES), 0u);
+            size_t amble_pos = SIZE_MAX, vis_pos = SIZE_MAX, pseudo_pos = SIZE_MAX;
+            size_t bin_end_pos = SIZE_MAX, wmw_after_bin_end_pos = SIZE_MAX;
+            for (size_t k = 0; k < r.word_count; ++k) {
+                const uint32_t w = r.words[k];
+                if (amble_pos == SIZE_MAX && w == amble_hdr && k + 3u < r.word_count &&
+                    (r.words[k + 3u] & CP_SET_AMBLE_2_TYPE__MASK) == CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE) &&
+                    (r.words[k + 3u] & CP_SET_AMBLE_2_DWORDS__MASK) != 0u) {
+                    amble_pos = k;
+                }
+                if (vis_pos == SIZE_MAX && w == marker_hdr && k + 1u < r.word_count &&
+                    r.words[k + 1u] == vis_word) {
+                    vis_pos = k;
+                }
+                if (pseudo_pos == SIZE_MAX && w == pseudo_hdr && k + 1u < r.word_count &&
+                    r.words[k + 1u] == A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE)) {
+                    pseudo_pos = k;
+                }
+                if (bin_end_pos == SIZE_MAX && w == ev7_hdr && k + 1u < r.word_count &&
+                    (r.words[k + 1u] & 0xFFu) == static_cast<uint32_t>(VSC_BINNING_END)) {
+                    bin_end_pos = k;
+                }
+                if (bin_end_pos != SIZE_MAX && wmw_after_bin_end_pos == SIZE_MAX && w == wmw_hdr) {
+                    wmw_after_bin_end_pos = k;
+                }
+            }
+            CHECK(amble_pos != SIZE_MAX && vis_pos != SIZE_MAX && amble_pos < vis_pos,
+                  "BIN_PREAMBLE must be installed before CP_SET_MARKER(RM6_BIN_VISIBILITY)");
+            CHECK(pseudo_pos != SIZE_MAX && vis_pos < pseudo_pos,
+                  "CP_SET_MARKER(RM6_BIN_VISIBILITY) must precede VSC CP_SET_PSEUDO_REG setup");
+            CHECK(bin_end_pos != SIZE_MAX && wmw_after_bin_end_pos != SIZE_MAX &&
+                  bin_end_pos < wmw_after_bin_end_pos,
+                  "VSC_BINNING_END must be followed by CP_WAIT_MEM_WRITES before tile replay");
         }
         nm_pm4_a8xx_release_borrowed();
     }
