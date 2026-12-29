@@ -732,6 +732,10 @@ NMV2_PRIVATE NmAirStatus nm_v2_air_shader_clone(const NmAirCompiledShader *src,
         dst->ir3_bytes = static_cast<uint8_t *>(dup_raw(src->ir3_bytes, 1, src->ir3_byte_count, oom));
         dst->ir3_byte_count = dst->ir3_bytes ? src->ir3_byte_count : 0;
     }
+    if (src->binning_ir3_bytes && src->binning_ir3_byte_count > 0) {
+        dst->binning_ir3_bytes = static_cast<uint8_t *>(dup_raw(src->binning_ir3_bytes, 1, src->binning_ir3_byte_count, oom));
+        dst->binning_ir3_byte_count = dst->binning_ir3_bytes ? src->binning_ir3_byte_count : 0;
+    }
     if (src->disasm_utf8) {
         dst->disasm_utf8 = dup_cstr(src->disasm_utf8, src->disasm_bytes, oom);
         dst->disasm_bytes = dst->disasm_utf8 ? src->disasm_bytes : 0;
@@ -13872,6 +13876,109 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 pso->_sdsEpoch = sdsSlab->_epoch;
             }
         }
+#if NM_V2_HAS_AIR_COMPILER
+        // M3-4: Pre-compile optional A830 position-only BinningVS SDS (kill switch: NM_A830_BINNING_VS=0).
+        // Shares full VS UBO/VFD/PVT_MEM layout; bound only in HW VSC binning IB2.
+        if (nm_v2_cfg()->binning_vs && nm_chip_is_gen8(st->_devInfo.chip_id) != 0 && pso->_sdsVa != 0ULL &&
+            vsFn->_hasAirCompiled && vsFn->_airCompiled.reflection.binning_vs.valid &&
+            vsFn->_airCompiled.binning_ir3_bytes != nullptr &&
+            vsFn->_airCompiled.binning_ir3_byte_count > 0u &&
+            vsFn->_airCompiled.reflection.binning_vs.pvtmem_size_bytes <= vsFn->_pvtmemSizeBytes) {
+            const NmAirBinningVsInfo &binInfo = vsFn->_airCompiled.reflection.binning_vs;
+            NmAirVsFsLinkage binLink{};
+            if (nm_air_link_binning_vs(&vsFn->_airCompiled.reflection, &binLink) == NM_AIR_OK) {
+                const uint64_t binBytes = (uint64_t)vsFn->_airCompiled.binning_ir3_byte_count;
+                NMV2ShaderBinarySlab *binVsSlab = nil;
+                NmV2ResourceInfo binVsInfo{};
+                uint64_t binImmOffset = 0ULL;
+                int32_t binAllocRc = NM_V2_OK;
+                if ([st _allocShaderBinaryBytes:binBytes
+                                          bytes:vsFn->_airCompiled.binning_ir3_bytes
+                                       immBytes:vsImmBytes
+                                         immSrc:vsFn->_immWordsData.bytes
+                                        outSlab:&binVsSlab
+                                        outInfo:&binVsInfo
+                                   outImmOffset:&binImmOffset
+                                          outRc:&binAllocRc]) {
+                    NmV2RenderPipelineDesc binTpl = pso->_descTemplate;
+                    binTpl.vs_token_id = binVsInfo.token_id;
+                    binTpl.vs_token_generation = binVsInfo.token_generation;
+                    binTpl.vs_token_kind = binVsInfo.token_kind;
+                    binTpl.vs_token_flags = binVsInfo.token_flags;
+                    binTpl.vs_constlen_vec4s = binInfo.constlen_vec4s ? binInfo.constlen_vec4s : pso->_descTemplate.vs_constlen_vec4s;
+                    binTpl.vs_instrlen = binInfo.instrlen_blocks ? binInfo.instrlen_blocks : (uint32_t)((binBytes + 127u) / 128u);
+                    binTpl.vs_full_regs = binInfo.full_reg_footprint;
+                    binTpl.vs_half_regs = binInfo.half_reg_footprint;
+                    binTpl.vs_branchstack = binInfo.branchstack;
+                    uint32_t binShaderFlags = 0u;
+                    if (binInfo.flags & NM_AIR_REFL_EARLY_PREAMBLE) binShaderFlags |= 1u << 0;
+                    if (binInfo.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) binShaderFlags |= 1u << 1;
+                    binTpl.vs_flags = binShaderFlags;
+                    binTpl.vfd_vertex_regid = binInfo.vs_vertex_id_regid;
+                    binTpl.vfd_instance_regid = binInfo.vs_instance_id_regid;
+                    binTpl.vpc_stride = binLink.stride_in_vpc ? binLink.stride_in_vpc : 4u;
+                    binTpl.pos_loc = binLink.pos_loc;
+                    binTpl.psize_loc = binLink.psize_loc;
+                    binTpl.num_nonpos_var = binLink.num_nonpos_var;
+                    binTpl.vs_out_count = binLink.vs_out_count ? binLink.vs_out_count : 1u;
+                    for (int i = 0; i < 4; ++i) {
+                        binTpl.vs_out_reg[i] = binLink.vs_out_reg[i];
+                        binTpl.vs_vpc_dst[i] = binLink.vs_vpc_dst[i];
+                    }
+                    NmV2RenderPipelineLinkageExt binLinkExt = pso->_linkageExt;
+                    binLinkExt.flags = NM_LINK_FLAG_HAS_VARMASK;
+                    binLinkExt.sp_out_reg_count = binLink.sp_out_reg_count;
+                    binLinkExt.sp_vpc_dst_count = binLink.sp_vpc_dst_count;
+                    binLinkExt.layer_loc = binLink.layer_loc;
+                    binLinkExt.viewport_loc = binLink.viewport_loc;
+                    binLinkExt.primid_loc = binLink.primid_loc;
+                    binLinkExt.viewid_loc = binLink.viewid_loc;
+                    for (int i = 0; i < 16; ++i) binLinkExt.vs_out_reg[i] = binLink.vs_out_reg[i];
+                    for (int i = 0; i < 8; ++i) {
+                        binLinkExt.vs_vpc_dst[i] = binLink.vs_vpc_dst[i];
+                        binLinkExt.vpc_interp_mode[i] = binLink.vpc_interp_mode[i];
+                        binLinkExt.vpc_ps_repl_mode[i] = binLink.vpc_ps_repl_mode[i];
+                    }
+                    for (int i = 0; i < 4; ++i) binLinkExt.varmask[i] = binLink.varmask[i];
+                    NmV2RenderPipelineExt2 binExt2 = pso->_ext2;
+                    if (binLink.psize_loc != 255u) binExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
+                    else binExt2.ext2_flags &= ~NM_V2_RP_EXT2_HAS_PSIZE;
+                    binExt2.clip_mask = binLink.clip_mask & 0xFFu;
+                    binExt2.clip_dist_03_loc = binLink.clip_dist_03_loc;
+                    binExt2.clip_dist_47_loc = binLink.clip_dist_47_loc;
+
+                    uint32_t binSdsWords[512];
+                    uint32_t binSdsWritten = 0u;
+                    NMV2StateSegmentSlab *binSdsSlab = nil;
+                    uint64_t binSdsVa = 0ULL;
+                    if (nm_v2_compile_pso_draw_state(
+                            st->_dev, &binTpl,
+                            pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                            &binLinkExt,
+                            pso->_hasExt2 ? &binExt2 : nullptr,
+                            binSdsWords, (uint32_t)(sizeof(binSdsWords) / sizeof(binSdsWords[0])),
+                            &binSdsWritten) == NM_V2_OK &&
+                        binSdsWritten > 0u &&
+                        [st _uploadPsoDrawStateWords:binSdsWords count:binSdsWritten outSlab:&binSdsSlab outVa:&binSdsVa] &&
+                        binSdsSlab && binSdsVa != 0ULL) {
+                        pso->_binVsRes = binVsInfo;
+                        pso->_binVsShaderSlab = binVsSlab;
+                        pso->_binSdsSlab = binSdsSlab;
+                        pso->_binSdsVa = binSdsVa;
+                        pso->_binSdsDwords = binSdsWritten;
+                        pso->_binSdsEpoch = binSdsSlab->_epoch;
+                        const uint32_t binSbCnt =
+                            (binInfo.vs_vertex_id_regid < 0xFCu ? 1u : 0u) +
+                            (binInfo.vs_instance_id_regid < 0xFCu ? 1u : 0u);
+                        pso->_binSidebandEncoded = 0x80u | (binSbCnt & 0xFu);
+                    } else if (binVsInfo.token_id != 0) {
+                        nm_v2_resource_destroy(st->_dev, binVsInfo.token_id, binVsInfo.token_generation,
+                                               binVsInfo.token_kind, binVsInfo.token_flags);
+                    }
+                }
+            }
+        }
+#endif
     }
     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
     NMV2_LOCK(st) {

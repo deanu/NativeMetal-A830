@@ -943,6 +943,19 @@ typedef struct NmV2DrawBundle {
     uint32_t fs_consts_num_vec4s;
     uint32_t _pad_fs_consts_ind;
     uint64_t pipe_fast_key;
+    /* M3-4: optional A830 position-only BinningVS SDS + shader BO lease */
+    uint64_t bin_sds_va;
+    uint32_t bin_sds_dwords;
+    uint8_t bin_sideband_cnt; /* bit 7 = valid, bits 0..3 = sideband_cnt */
+    uint8_t _pad_bin_sds[3];
+    uint64_t bin_sds_bo_id;
+    uint32_t bin_sds_bo_gen;
+    uint16_t bin_sds_bo_kind;
+    uint16_t bin_sds_bo_flags;
+    uint64_t bin_vs_bo_id;
+    uint32_t bin_vs_bo_gen;
+    uint16_t bin_vs_bo_kind;
+    uint16_t bin_vs_bo_flags;
 } NmV2DrawBundle;
 
 int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev,

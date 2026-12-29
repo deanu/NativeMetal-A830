@@ -1615,6 +1615,17 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
             bnd.sds_bo_gen = 0u;
             bnd.sds_bo_kind = 0u;
             bnd.sds_bo_flags = 0u;
+            bnd.bin_sds_va = 0ULL;
+            bnd.bin_sds_dwords = 0u;
+            bnd.bin_sideband_cnt = 0u;
+            bnd.bin_sds_bo_id = 0ULL;
+            bnd.bin_sds_bo_gen = 0u;
+            bnd.bin_sds_bo_kind = 0u;
+            bnd.bin_sds_bo_flags = 0u;
+            bnd.bin_vs_bo_id = 0ULL;
+            bnd.bin_vs_bo_gen = 0u;
+            bnd.bin_vs_bo_kind = 0u;
+            bnd.bin_vs_bo_flags = 0u;
             bnd.pipe_fast_key = fastKey;
             if (sdsValid) {
                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
@@ -1624,6 +1635,22 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
                 bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
                 bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+                if (_pipeline->_binSdsSlab && _pipeline->_binSdsVa != 0ULL && _pipeline->_binSdsDwords > 0u &&
+                    _pipeline->_binSdsEpoch == _pipeline->_sdsEpoch && _pipeline->_binVsRes.token_id != 0ULL) {
+                    nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binSdsSlab);
+                    if (_pipeline->_binVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binVsShaderSlab);
+                    bnd.bin_sds_va = _pipeline->_binSdsVa;
+                    bnd.bin_sds_dwords = _pipeline->_binSdsDwords;
+                    bnd.bin_sideband_cnt = _pipeline->_binSidebandEncoded;
+                    bnd.bin_sds_bo_id = _pipeline->_binSdsSlab->_res.token_id;
+                    bnd.bin_sds_bo_gen = _pipeline->_binSdsSlab->_res.token_generation;
+                    bnd.bin_sds_bo_kind = _pipeline->_binSdsSlab->_res.token_kind;
+                    bnd.bin_sds_bo_flags = _pipeline->_binSdsSlab->_res.token_flags;
+                    bnd.bin_vs_bo_id = _pipeline->_binVsRes.token_id;
+                    bnd.bin_vs_bo_gen = _pipeline->_binVsRes.token_generation;
+                    bnd.bin_vs_bo_kind = _pipeline->_binVsRes.token_kind;
+                    bnd.bin_vs_bo_flags = _pipeline->_binVsRes.token_flags;
+                }
                 if (fastKey != 0ULL && _encPipeFastKeyCount < 8u) {
                     pendingFastPipeKeyToCache = fastKey;
                 }

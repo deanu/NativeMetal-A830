@@ -128,6 +128,11 @@ static void nm_v2_config_populate(void) {
         c.gmem_linear_load = !(e && e[0] == '0' && e[1] == '\0');
         if (!c.gmem_linear_load) nm_v2_append_override(pos, overrides, "gmem_linear_load=0");
     }
+    {
+        const char *e = getenv("NM_A830_BINNING_VS");
+        c.binning_vs = !(e && e[0] == '0' && e[1] == '\0');
+        if (!c.binning_vs) nm_v2_append_override(pos, overrides, "binning_vs=0");
+    }
 
     c.desc_page_align = nm_v2_env_is_nonzero("NATIVE_METAL_DESC_PAGE_ALIGN");
     if (c.desc_page_align) nm_v2_append_override(pos, overrides, "desc_page_align=1");

@@ -7708,6 +7708,19 @@ pub struct NmV2DrawBundle {
     pub fs_consts_num_vec4s: u32,
     pub _pad_fs_consts_ind: u32,
     pub pipe_fast_key: u64,
+    // M3-4: optional A830 position-only BinningVS SDS + shader BO lease
+    pub bin_sds_va: u64,
+    pub bin_sds_dwords: u32,
+    pub bin_sideband_cnt: u8,
+    pub _pad_bin_sds: [u8; 3],
+    pub bin_sds_bo_id: u64,
+    pub bin_sds_bo_gen: u32,
+    pub bin_sds_bo_kind: u16,
+    pub bin_sds_bo_flags: u16,
+    pub bin_vs_bo_id: u64,
+    pub bin_vs_bo_gen: u32,
+    pub bin_vs_bo_kind: u16,
+    pub bin_vs_bo_flags: u16,
 }
 
 /// Bindless table references passed across the FFI as parallel arrays (validated, borrowed for
@@ -8437,7 +8450,27 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                 } else {
                     None
                 };
-                if p.bind_render_pipeline_sds_slice_with_key(
+                let bin_sds_bo = if bnd.bin_sds_bo_id != 0 {
+                    Some(token_from_raw(
+                        bnd.bin_sds_bo_id,
+                        bnd.bin_sds_bo_gen,
+                        bnd.bin_sds_bo_kind,
+                        bnd.bin_sds_bo_flags,
+                    ))
+                } else {
+                    None
+                };
+                let bin_vs_bo = if bnd.bin_vs_bo_id != 0 {
+                    Some(token_from_raw(
+                        bnd.bin_vs_bo_id,
+                        bnd.bin_vs_bo_gen,
+                        bnd.bin_vs_bo_kind,
+                        bnd.bin_vs_bo_flags,
+                    ))
+                } else {
+                    None
+                };
+                if p.bind_render_pipeline_sds_bin_slice_with_key(
                     pso,
                     ext,
                     link,
@@ -8447,6 +8480,11 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
                     bnd.sds_va,
                     bnd.sds_dwords,
                     sds_bo,
+                    bnd.bin_sds_va,
+                    bnd.bin_sds_dwords,
+                    bnd.bin_sideband_cnt,
+                    bin_sds_bo,
+                    bin_vs_bo,
                     bnd.pipe_fast_key,
                 )
                 .is_err()

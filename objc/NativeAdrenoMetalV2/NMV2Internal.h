@@ -2753,13 +2753,20 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
     NSArray<NMV2Function *> *_fragmentLinkedFunctions;
     NmV2ResourceInfo _vsRes;
     NmV2ResourceInfo _fsRes;
+    NmV2ResourceInfo _binVsRes;          // M3-4: optional A830 position-only BinningVS binary BO
     NMV2ShaderBinarySlab *_vsShaderSlab; // nm03 P0-3: retains parent VS shader slab
     NMV2ShaderBinarySlab *_fsShaderSlab; // nm03 P0-3: retains parent FS shader slab
+    NMV2ShaderBinarySlab *_binVsShaderSlab; // M3-4: retains parent BinningVS shader slab
     NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    NMV2StateSegmentSlab *_binSdsSlab;   // M3-4: pre-compiled BinningVS CP_SET_DRAW_STATE group 0 BO
     BOOL _openGLModeEnabled;
     uint64_t _sdsVa;
     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
     uint32_t _sdsDwords;
+    uint64_t _binSdsVa;
+    uint64_t _binSdsEpoch;
+    uint32_t _binSdsDwords;
+    uint32_t _binSidebandEncoded;        // bit 7 valid, bits 3:0 = Gen8 PC_VS_INPUT_CNTL.sideband_cnt
     uint64_t _psoUid;                    // vsc_r7: monotonic per-PSO ID for fast-key pipeline binds
     NMV2TransientBO *_vsPvtMemBO;
     NMV2TransientBO *_fsPvtMemBO;

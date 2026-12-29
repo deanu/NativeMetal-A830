@@ -184,6 +184,11 @@ struct PlannedRenderPipeline {
     sds_va: u64,
     sds_dwords: u32,
     sds_bo: Option<NmResourceToken>,
+    bin_sds_va: u64,
+    bin_sds_dwords: u32,
+    bin_sideband_cnt: u8,
+    bin_sds_bo: Option<NmResourceToken>,
+    bin_vs_bo: Option<NmResourceToken>,
     fast_key: u64,
 }
 
@@ -1245,11 +1250,57 @@ impl CommandPlan {
         sds_bo: Option<NmResourceToken>,
         fast_key: u64,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_bin_slice_with_key(
+            pso,
+            mrt_ext,
+            linkage_ext,
+            ext2,
+            ext2_bos,
+            fill_mode,
+            sds_va,
+            sds_dwords,
+            sds_bo,
+            0,
+            0,
+            0,
+            None,
+            None,
+            fast_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_bin_slice_with_key(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+        bin_sds_va: u64,
+        bin_sds_dwords: u32,
+        bin_sideband_cnt: u8,
+        bin_sds_bo: Option<NmResourceToken>,
+        bin_vs_bo: Option<NmResourceToken>,
+        fast_key: u64,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if (sds_va != 0 || sds_dwords != 0)
             && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if (bin_sds_va != 0 || bin_sds_dwords != 0)
+            && (bin_sds_va == 0
+                || (bin_sds_va & 0xF) != 0
+                || bin_sds_dwords == 0
+                || bin_sds_dwords > 0xFFFF)
         {
             return Err(EmitStatus::InvalidArgument.into());
         }
@@ -1265,6 +1316,11 @@ impl CommandPlan {
                     && prev.sds_dwords == sds_dwords
                     && prev.fill_mode == fill_mode
                     && prev.sds_bo == sds_bo
+                    && prev.bin_sds_va == bin_sds_va
+                    && prev.bin_sds_dwords == bin_sds_dwords
+                    && prev.bin_sideband_cnt == bin_sideband_cnt
+                    && prev.bin_sds_bo == bin_sds_bo
+                    && prev.bin_vs_bo == bin_vs_bo
                     && prev.pso == pso
                     && prev.mrt_ext == mrt_ext
                     && prev.linkage_ext == linkage_ext
@@ -1289,6 +1345,16 @@ impl CommandPlan {
                 self.explicit_leases.add(tok, ACCESS_READ);
             }
         }
+        if let Some(tok) = bin_sds_bo {
+            if tok.id != 0 {
+                self.explicit_leases.add(tok, ACCESS_READ);
+            }
+        }
+        if let Some(tok) = bin_vs_bo {
+            if tok.id != 0 {
+                self.explicit_leases.add(tok, ACCESS_EXEC);
+            }
+        }
         let ext2_bos = push_range(&mut self.arenas.tokens, ext2_bos);
         let pipeline = self.arenas.render_pipelines.len() as u32;
         self.arenas.render_pipelines.push(PlannedRenderPipeline {
@@ -1301,6 +1367,11 @@ impl CommandPlan {
             sds_va,
             sds_dwords,
             sds_bo,
+            bin_sds_va,
+            bin_sds_dwords,
+            bin_sideband_cnt,
+            bin_sds_bo,
+            bin_vs_bo,
             fast_key,
         });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
@@ -3384,7 +3455,20 @@ impl CommandPlan {
         let resolve_descs = &mut scratch.resolve_descs;
         let resolve_atts = &mut scratch.resolve_atts;
         let pass_att_domains = &mut scratch.pass_att_domains;
-        let mut pipe_emit_cache: Vec<Option<(u32, u32, u64, u64, u32, u32, Option<(u32, u64, u64)>, u32, u32)>> =
+        type PipeEmitCacheEntry = (
+            u32,
+            u32,
+            u64,
+            u64,
+            u32,
+            u32,
+            Option<(u32, u64, u64)>,
+            Option<(u32, u64, u64)>,
+            Option<(u32, u64)>,
+            u32,
+            u32,
+        );
+        let mut pipe_emit_cache: Vec<Option<PipeEmitCacheEntry>> =
             vec![None; self.arenas.render_pipelines.len()];
         ext2_relocs.clear();
         let mut last_ib_read: Option<(NmResourceToken, u32)> = None;
@@ -4614,38 +4698,76 @@ impl CommandPlan {
                         sds_va,
                         sds_dwords,
                         sds_bo,
+                        bin_sds_va,
+                        bin_sds_dwords,
+                        bin_sideband_cnt,
+                        bin_sds_bo,
+                        bin_vs_bo,
                         fast_key: _,
                     } = arenas.render_pipelines[pipeline as usize];
-                    let (pay_off, pay_len, vs_va, fs_va, vs_idx, fs_idx, sds_reloc, ext2_start, ext2_len) =
-                        if let Some(cached) = pipe_emit_cache[pipeline as usize] {
-                            cached
-                        } else {
-                            let ext2_bos = ext2_bos.of(&arenas.tokens);
-                            let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
-                            let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
-                            let vs_desc = resources[vs_idx as usize];
-                            let fs_desc = resources[fs_idx as usize];
-                            let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                            let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
-                            if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
+                    let (
+                        pay_off,
+                        pay_len,
+                        vs_va,
+                        fs_va,
+                        vs_idx,
+                        fs_idx,
+                        sds_reloc,
+                        bin_sds_reloc,
+                        bin_vs_reloc,
+                        ext2_start,
+                        ext2_len,
+                    ) = if let Some(cached) = pipe_emit_cache[pipeline as usize] {
+                        cached
+                    } else {
+                        let ext2_bos = ext2_bos.of(&arenas.tokens);
+                        let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                        let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+                        let vs_desc = resources[vs_idx as usize];
+                        let fs_desc = resources[fs_idx as usize];
+                        let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                        let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                        if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
+                        let mut sds_reloc: Option<(u32, u64, u64)> = None;
+                        if sds_va != 0 {
+                            let sds_bytes = u64::from(sds_dwords) * 4;
+                            let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
+                                return Err(EmitStatus::InvalidArgument.into());
+                            };
+                            let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                            let sdesc = resources[sidx as usize];
+                            let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
+                                return Err(EmitStatus::BoundsOverflow.into());
+                            };
+                            if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
                                 return Err(EmitStatus::BoundsOverflow.into());
                             }
-                            let mut sds_reloc: Option<(u32, u64, u64)> = None;
-                            if sds_va != 0 {
-                                let sds_bytes = u64::from(sds_dwords) * 4;
-                                let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
-                                    return Err(EmitStatus::InvalidArgument.into());
-                                };
-                                let sidx = ensure_res(tok, &mut resources, res_index_by_id)?;
-                                let sdesc = resources[sidx as usize];
-                                let Some(off) = sds_va.checked_sub(sdesc.gpu_addr.va) else {
-                                    return Err(EmitStatus::BoundsOverflow.into());
-                                };
-                                if off.checked_add(sds_bytes).is_none_or(|end| end > sdesc.gpu_addr.size_bytes) {
-                                    return Err(EmitStatus::BoundsOverflow.into());
-                                }
-                                sds_reloc = Some((sidx, off, sds_va));
+                            sds_reloc = Some((sidx, off, sds_va));
+                        }
+                        let mut bin_sds_reloc: Option<(u32, u64, u64)> = None;
+                        if bin_sds_va != 0 {
+                            let bsds_bytes = u64::from(bin_sds_dwords) * 4;
+                            let Some(tok) = bin_sds_bo.filter(|t| t.id != 0) else {
+                                return Err(EmitStatus::InvalidArgument.into());
+                            };
+                            let bsidx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                            let bsdesc = resources[bsidx as usize];
+                            let Some(off) = bin_sds_va.checked_sub(bsdesc.gpu_addr.va) else {
+                                return Err(EmitStatus::BoundsOverflow.into());
+                            };
+                            if off.checked_add(bsds_bytes).is_none_or(|end| end > bsdesc.gpu_addr.size_bytes) {
+                                return Err(EmitStatus::BoundsOverflow.into());
                             }
+                            bin_sds_reloc = Some((bsidx, off, bin_sds_va));
+                        }
+                        let mut bin_vs_reloc: Option<(u32, u64)> = None;
+                        if let Some(tok) = bin_vs_bo.filter(|t| t.id != 0) {
+                            let bvidx = ensure_res(tok, &mut resources, res_index_by_id)?;
+                            let bvva = resources[bvidx as usize].gpu_addr.va;
+                            bin_vs_reloc = Some((bvidx, bvva));
+                        }
                             let ext2_start = ext2_relocs.len() as u32;
                             for &tok in ext2_bos {
                                 if tok.id != 0 {
@@ -4730,11 +4852,27 @@ impl CommandPlan {
                                 payload.extend_from_slice(ext2_raw);
                                 pay_len += ext2_raw.len() as u32;
                             }
-                            let entry = (pay_off, pay_len, vs_va, fs_va, vs_idx, fs_idx, sds_reloc, ext2_start, ext2_len);
+                            let entry = (
+                                pay_off,
+                                pay_len,
+                                vs_va,
+                                fs_va,
+                                vs_idx,
+                                fs_idx,
+                                sds_reloc,
+                                bin_sds_reloc,
+                                bin_vs_reloc,
+                                ext2_start,
+                                ext2_len,
+                            );
                             pipe_emit_cache[pipeline as usize] = Some(entry);
                             entry
                         };
                     let cmd_idx = commands.len() as u32;
+                    let sds_meta = u64::from(sds_dwords)
+                        | (u64::from(bin_sds_dwords) << 16)
+                        | (u64::from(bin_sideband_cnt & 0xF) << 32)
+                        | (u64::from((bin_sideband_cnt >> 7) & 1) << 36);
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::BindRenderPipeline as u16,
                         flags: base_flags,
@@ -4743,7 +4881,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
+                        inline_args: [vs_va, fs_va, sds_va, sds_meta, bin_sds_va],
                     });
                     if !skip_ro_relocs {
                         relocs.push(NmRelocEntry {
@@ -4769,6 +4907,26 @@ impl CommandPlan {
                                 offset_in_resource: soff,
                                 expected_va: sva,
                                 access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
+                        if let Some((bsidx, bsoff, bsva)) = bin_sds_reloc {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: bsidx,
+                                offset_in_resource: bsoff,
+                                expected_va: bsva,
+                                access_flags: ACCESS_READ,
+                                reserved: 0,
+                            });
+                        }
+                        if let Some((bvidx, bvva)) = bin_vs_reloc {
+                            relocs.push(NmRelocEntry {
+                                command_index: cmd_idx,
+                                resource_index: bvidx,
+                                offset_in_resource: 0,
+                                expected_va: bvva,
+                                access_flags: ACCESS_EXEC,
                                 reserved: 0,
                             });
                         }
@@ -9741,6 +9899,62 @@ mod plan_arena_tests {
         let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
         assert_eq!(frozen.leases.len(), 1, "only the render target stays leased");
     }
+
+    #[test]
+    fn binning_vs_sds_packs_inline_args_and_leases_bos() {
+        let (mut reg, t) = setup();
+        let sds_bo = register(&mut reg, 10, ResourceKind::Buffer, 4096, 4096, 1);
+        let bin_sds_bo = register(&mut reg, 11, ResourceKind::Buffer, 4096, 4096, 1);
+        let bin_vs_bo = register(&mut reg, 12, ResourceKind::ShaderBinary, 4096, 4096, 1);
+
+        let color = [RenderPassAttachment {
+            texture: t.rt,
+            resolve_texture: None,
+            load_action: LoadAction::Clear,
+            store_action: StoreAction::Store,
+            clear_value: [0; 4],
+        }];
+        let mut plan = new_plan();
+        plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0)
+            .unwrap();
+        let sds_va = ADRENO740_VA_START + 10 * 0x10_0000 + 0x80;
+        let bin_sds_va = ADRENO740_VA_START + 11 * 0x10_0000 + 0x100;
+        plan.bind_render_pipeline_sds_bin_slice_with_key(
+            pso(&t),
+            None,
+            None,
+            None,
+            &[],
+            0,
+            sds_va,
+            42,
+            Some(sds_bo),
+            bin_sds_va,
+            31,
+            0x80 | 1,
+            Some(bin_sds_bo),
+            Some(bin_vs_bo),
+            0x1234,
+        )
+        .unwrap();
+        plan.draw_primitives(PrimitiveType::TriangleStrip, 0, 3, 1, 0).unwrap();
+        plan.end_render_pass().unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = occlusion_query_tests::decode_batch(&frozen.batch_bytes);
+        let rp = cmds
+            .iter()
+            .find(|c| c.opcode == CommandOpcode::BindRenderPipeline as u16)
+            .expect("BindRenderPipeline command");
+        assert_eq!(rp.inline_args[2], sds_va);
+        assert_eq!(rp.inline_args[3] & 0xFFFF, 42);
+        assert_eq!((rp.inline_args[3] >> 16) & 0xFFFF, 31);
+        assert_eq!((rp.inline_args[3] >> 32) & 0x1F, 0x11);
+        assert_eq!(rp.inline_args[4], bin_sds_va);
+        assert!(frozen.leases.iter().any(|l| l.0 == bin_sds_bo && (l.1 & ACCESS_READ) != 0));
+        assert!(frozen.leases.iter().any(|l| l.0 == bin_vs_bo && (l.1 & ACCESS_EXEC) != 0));
+    }
 }
 
 #[cfg(test)]
@@ -9843,7 +10057,7 @@ mod occlusion_query_tests {
         .unwrap()
     }
 
-    fn decode_batch(bytes: &[u8]) -> (&[NmCommandRecord], &[NmRelocEntry]) {
+    pub(super) fn decode_batch(bytes: &[u8]) -> (&[NmCommandRecord], &[NmRelocEntry]) {
         let hdr = unsafe { &*(bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
         let cmds = unsafe {
             core::slice::from_raw_parts(

@@ -3682,9 +3682,16 @@ NMV2_PRIVATE NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDe
                                    _fsRes.token_kind, _fsRes.token_flags);
             _fsRes.token_id = 0;
         }
+        if (_binVsRes.token_id != 0) {
+            nm_v2_resource_destroy(dev, _binVsRes.token_id, _binVsRes.token_generation,
+                                   _binVsRes.token_kind, _binVsRes.token_flags);
+            _binVsRes.token_id = 0;
+        }
     }
     _vsShaderSlab = nil;
     _fsShaderSlab = nil;
+    _binVsShaderSlab = nil;
+    _binSdsSlab = nil;
 }
 // No tile, object or mesh shaders.
 - (MTLSize)requiredThreadsPerTileThreadgroup { return MTLSizeMake(0, 0, 0); }
