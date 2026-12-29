@@ -2549,56 +2549,59 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let use_manifest = !use_v16 && self.manifest_submit_active() && scoped_imports.is_some();
         let mut resolved_imports: Vec<(u64, u32, bool, u64)> = Vec::new();
         let mut imports_all_valid = true;
-        if let Some(leases) = scoped_imports {
-            if use_manifest || self.scoped_submit_supported {
-                for entry in leases {
-                    if let Some(bo) = self.bos.get(&entry.token.id) {
-                        if bo.token != entry.token
-                            || bo.as_generation != self.address_space_generation
-                        {
-                            imports_all_valid = false;
-                            break;
-                        }
-                        let needs_manifest = bo.is_imported
-                            && (bo.descriptor.visibility.coherency_mode
-                                != CoherencyMode::OwnedCoherent as u32
-                                || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE)
-                                    != 0
-                                || entry.is_write);
-                        if needs_manifest {
-                            let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
-                            if pages_u64 == 0
-                                || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
+        if !use_v16 {
+            if let Some(leases) = scoped_imports {
+                if use_manifest || self.scoped_submit_supported {
+                    for entry in leases {
+                        if let Some(bo) = self.bos.get(&entry.token.id) {
+                            if bo.token != entry.token
+                                || bo.as_generation != self.address_space_generation
                             {
                                 imports_all_valid = false;
                                 break;
                             }
-                            let pages = pages_u64 as u32;
-                            if let Some(existing) =
-                                resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
-                            {
-                                existing.2 |= entry.is_write;
-                                // Match NativeAdrenoVm.cpp:705: conflicting tags collapse to 0 (always clean).
-                                if existing.3 != entry.cpu_tag {
-                                    existing.3 = 0;
+                            let needs_manifest = bo.is_imported
+                                && (bo.descriptor.visibility.coherency_mode
+                                    != CoherencyMode::OwnedCoherent as u32
+                                    || (bo.descriptor.visibility.gpu_access_mask & map_perm::WRITE)
+                                        != 0
+                                    || entry.is_write);
+                            if needs_manifest {
+                                let pages_u64 = (bo.size_bytes.saturating_add(4095)) >> 12;
+                                if pages_u64 == 0
+                                    || pages_u64 > u64::from(access_flags::PAGE_COUNT_MASK)
+                                {
+                                    imports_all_valid = false;
+                                    break;
                                 }
-                            } else {
-                                resolved_imports.push((
-                                    bo.handle,
-                                    pages,
-                                    entry.is_write,
-                                    entry.cpu_tag,
-                                ));
+                                let pages = pages_u64 as u32;
+                                if let Some(existing) =
+                                    resolved_imports.iter_mut().find(|e| e.0 == bo.handle)
+                                {
+                                    existing.2 |= entry.is_write;
+                                    // Match NativeAdrenoVm.cpp:705: conflicting tags collapse to 0 (always clean).
+                                    if existing.3 != entry.cpu_tag {
+                                        existing.3 = 0;
+                                    }
+                                } else {
+                                    resolved_imports.push((
+                                        bo.handle,
+                                        pages,
+                                        entry.is_write,
+                                        entry.cpu_tag,
+                                    ));
+                                }
                             }
+                        } else {
+                            imports_all_valid = false;
+                            break;
                         }
-                    } else {
-                        imports_all_valid = false;
-                        break;
                     }
                 }
             }
         }
-        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_manifest
+        let scoped_entries: Option<Vec<(u64, u64)>> = if !use_v16
+            && !use_manifest
             && self.scoped_submit_supported
             && scoped_imports.is_some()
             && imports_all_valid
@@ -2614,13 +2617,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             None
         };
 
-        let mut sub = NativeAdrenoAbiSubmit {
-            buffer_count: segments.len() as u32,
-            reserved: 0,
-            queue: self.queue_id,
-            wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
-            wait_timeout_ns,
-            ..NativeAdrenoAbiSubmit::default()
+        // M3-2: Avoid zero-initializing the 3,104-byte legacy `NativeAdrenoAbiSubmit` on v16 submits.
+        let mut seg_bufs_inline = [NativeAdrenoAbiSubmitBuffer::default(); 8];
+        let mut seg_bufs_heap: Vec<NativeAdrenoAbiSubmitBuffer> = Vec::new();
+        let seg_bufs: &mut [NativeAdrenoAbiSubmitBuffer] = if segments.len() <= seg_bufs_inline.len() {
+            &mut seg_bufs_inline[..segments.len()]
+        } else {
+            seg_bufs_heap.resize(segments.len(), NativeAdrenoAbiSubmitBuffer::default());
+            &mut seg_bufs_heap[..]
         };
 
         // (handle, cpu_token, cpu_ptr, iova, bo_sz)
@@ -2791,7 +2795,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                             core::ptr::copy_nonoverlapping(hi.as_ptr(), dst.add(4), 4);
                         }
                     }
-                    sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
+                    seg_bufs[idx] = NativeAdrenoAbiSubmitBuffer {
                         handle: ring_handle,
                         iova: seg_iova,
                         bytes: prep.ib1_byte_len as u64,
@@ -3043,7 +3047,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 arm64_clean_dcache_range(ptr, total_bytes);
                 self.cpu_clean_count += 1;
             }
-            sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
+            seg_bufs[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
                 iova,
                 bytes: ib1_byte_len as u64,
@@ -3066,7 +3070,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 &mut many[..]
             };
             for (idx, seg) in segments.iter().enumerate() {
-                let b = &sub.buffers[idx];
+                let b = &seg_bufs[idx];
                 let begins = idx == 0
                     || seg
                         .ib1_words
@@ -3090,25 +3094,43 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     waits: 0,
                     signals: 0,
                 };
-                let mut wire = [0u8; gpu_abi_v16::GPU_MAX_INPUT];
-                let mut pos = core::mem::size_of::<gpu_abi_v16::GpuSubmit>();
-                wire[..pos].copy_from_slice(as_bytes(&hdr));
-                for ib in ibs {
-                    let b = as_bytes(ib);
-                    wire[pos..pos + b.len()].copy_from_slice(b);
-                    pos += b.len();
-                }
-                for s in surfaces {
-                    let b = as_bytes(s);
-                    wire[pos..pos + b.len()].copy_from_slice(b);
-                    pos += b.len();
-                }
+                let hdr_sz = core::mem::size_of::<gpu_abi_v16::GpuSubmit>();
+                let total_len = hdr_sz
+                    + ibs.len() * core::mem::size_of::<gpu_abi_v16::GpuIb>()
+                    + surfaces.len() * core::mem::size_of::<gpu_abi_v16::GpuSurfaceUse>();
+                let pack = |wire: &mut [u8]| -> usize {
+                    let mut pos = hdr_sz;
+                    wire[..pos].copy_from_slice(as_bytes(&hdr));
+                    for ib in ibs {
+                        let b = as_bytes(ib);
+                        wire[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                    }
+                    for s in surfaces {
+                        let b = as_bytes(s);
+                        wire[pos..pos + b.len()].copy_from_slice(b);
+                        pos += b.len();
+                    }
+                    pos
+                };
                 let mut done = gpu_abi_v16::GpuSubmitted::default();
-                transport.call_tunnel(
-                    gpu_abi_v16::method::SUBMIT,
-                    &wire[..pos],
-                    as_bytes_mut(&mut done),
-                )?;
+                if total_len <= 128 {
+                    let mut wire = [0u8; 128];
+                    let pos = pack(&mut wire);
+                    transport.call_tunnel(
+                        gpu_abi_v16::method::SUBMIT,
+                        &wire[..pos],
+                        as_bytes_mut(&mut done),
+                    )?;
+                } else {
+                    let mut wire = [0u8; gpu_abi_v16::GPU_MAX_INPUT];
+                    let pos = pack(&mut wire);
+                    transport.call_tunnel(
+                        gpu_abi_v16::method::SUBMIT,
+                        &wire[..pos],
+                        as_bytes_mut(&mut done),
+                    )?;
+                }
                 Ok(done.value)
             };
             let room = gpu_abi_v16::GPU_MAX_SUBMIT_ITEMS;
@@ -3157,6 +3179,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 Err(e) => Err(e),
             }
         } else {
+        let mut sub = NativeAdrenoAbiSubmit {
+            buffer_count: segments.len() as u32,
+            reserved: 0,
+            queue: self.queue_id,
+            wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
+            wait_timeout_ns,
+            ..NativeAdrenoAbiSubmit::default()
+        };
+        sub.buffers[..segments.len()].copy_from_slice(seg_bufs);
         let flex_res = if use_manifest {
             self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
         } else {
