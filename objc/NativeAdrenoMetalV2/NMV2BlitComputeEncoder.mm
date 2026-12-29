@@ -14,6 +14,7 @@
 static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_roots_one(id res) {
     if (!res || ![res isKindOfClass:[NMV2Texture class]]) return nil;
     NMV2Texture *t = (NMV2Texture *)res;
+    if (!__builtin_expect(t->_hasIosurfaceBacking, 0)) return nil;
     NSMutableArray<NMV2IoSurfaceShadowRoot *> *out = nil;
     auto addRoot = [&](NMV2IoSurfaceShadowRoot *sr) {
         if (!sr) return;
@@ -3445,7 +3446,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                 (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
                                 (unsigned long)tex->_bytesPerRow, (unsigned long long)tex->_res.gpu_va,
                                 (unsigned)tex->_layout);
-                if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+                if (__builtin_expect(tex->_hasIosurfaceBacking, 0) &&
+                    (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot)) {
                     NMV2_LOCK(_cmdBuf) {
                         _cmdBuf->_error = nm_make_error(
                             NM_V2_ERR_INVALID_ARG,

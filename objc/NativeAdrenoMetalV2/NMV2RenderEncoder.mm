@@ -386,6 +386,8 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         conv->_lastCheckedCb = 0u;
         rawObj->_ycbcrConv = conv;
         retObj->_ycbcrConv = conv;
+        rawObj->_hasIosurfaceBacking = YES;
+        retObj->_hasIosurfaceBacking = YES;
 
         size_t liveCnt = 0;
         {
@@ -1368,9 +1370,11 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
-    if (__builtin_expect(ycbcrConv != nil, 0)) {
-        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
+    if (__builtin_expect(t->_hasIosurfaceBacking, 0)) {
+        NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
+        if (__builtin_expect(ycbcrConv != nil, 0)) {
+            nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
+        }
     }
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
@@ -1386,7 +1390,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     // Per-draw consumer-side content sample: called every time a tile is bound for
     // fragment sampling, so the sample reflects the exact texture bound to that draw
     // (pass-end only sees the last binding, which misses earlier bands in multi-draw passes).
-    if (nm_v2_diag_trace_enabled() && t->_iosurface &&
+    if (__builtin_expect(t->_hasIosurfaceBacking, 0) && nm_v2_diag_trace_enabled() && t->_iosurface &&
         !t->_iosurfaceShadowRoot && !t->_plane1ShadowRoot) {
         const uint32_t sw = t->_cachedWidth ? t->_cachedWidth
                                             : (t->_desc ? (uint32_t)t->_desc.width : 0u);
@@ -2099,7 +2103,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                                     bindlessSlot, t, (unsigned)tex->_nmPixelFormat,
                                     (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
                                     (unsigned long)tex->_bytesPerRow, (unsigned)tex->_layerSizeBytes);
-                    if (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot) {
+                    if (__builtin_expect(tex->_hasIosurfaceBacking, 0) &&
+                        (tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot)) {
                         [self _recordError:NM_V2_ERR_INVALID_ARG
                                    message:[NSString stringWithFormat:@"graphics set %u shadowed texture slot %u descriptor pack failed",
                                                                       bindlessSlot, t]];
@@ -2119,8 +2124,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                     return NO;
                 }
                 if (!_inGmemPreloadDraw &&
-                    (tex->_isBufferShadow || tex->_iosurfaceShadowRoot || tex->_plane1ShadowRoot ||
-                     tex->_iosurfaceRoot || tex->_parentBuffer || tex->_parentTexture)) {
+                    (__builtin_expect(tex->_hasIosurfaceBacking, 0) ||
+                     tex->_isBufferShadow || tex->_parentBuffer || tex->_parentTexture)) {
                     nm_v2_append_texture_accesses(_scratchPhysAcc, tex, texWritable);
                 }
                 const uint8_t tw = _inGmemPreloadDraw ? 2u : (texWritable ? 1u : 0u);
@@ -2907,9 +2912,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         }
     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
         if (t->_res.token_id != 0) {
-            const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
-                                    t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
-                                    t->_parentBuffer || t->_parentTexture);
+            const BOOL memoSafe = !(__builtin_expect(t->_hasIosurfaceBacking, 0) ||
+                                    t->_isBufferShadow || t->_parentBuffer || t->_parentTexture);
             if (memoSafe && __builtin_expect(
                     _useMemo[memoIdx].ptr == rPtr &&
                     _useMemo[memoIdx].tokenId == t->_res.token_id &&

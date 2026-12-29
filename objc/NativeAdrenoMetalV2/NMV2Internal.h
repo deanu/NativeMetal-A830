@@ -948,6 +948,7 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     BOOL _chargedToIdleBudget;
     BOOL _destroyInFlight;
     BOOL _isNoCopyReservation;
+    BOOL _isUbwcOrXr10Publisher; // M5-1: non-WS RW UBWC/XR10 publisher protected while anchor externally owned
     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
 }
 @end
@@ -1784,6 +1785,9 @@ struct NMV2AirInFlightCompile {
 - (void)_reapPendingDestroyIoSurfaceRoots;
 - (void)_sweepExpiredIoSurfaceRoots;
 - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted bumpEpoch:(BOOL)bumpEpoch;
+- (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted
+                               bumpEpoch:(BOOL)bumpEpoch
+                  preserveLivePublishers:(BOOL)preserveLivePublishers;
 - (BOOL)_hasIdleOrPendingIoSurfaceRoots;
 - (NMV2IoSurfaceRoot *)_beginNoCopyHostImportRangeBase:(uint64_t)base
                                                  bytes:(uint64_t)bytes
@@ -2034,12 +2038,12 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
     return !(chip == NM_ADRENO830_CHIP_ID || chip == NM_ADRENO830_CHIP_ID_KGSL);
 }
 static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+    // M5-1 (ref UniXNU/NativeMetal@86fd9f7): allow up to 256 MiB idle budget so multi-window
+    // event-driven apps do not evict live externally-owned UBWC/XR10 companion surfaces.
+    return 256ULL * 1024ULL * 1024ULL;
 }
 static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
-    return nm_v2_is_window_server_proc()
-        ? (1500ULL * 1000ULL * 1000ULL)
-        : (750ULL * 1000ULL * 1000ULL);
+    return 1500ULL * 1000ULL * 1000ULL;
 }
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
@@ -2096,6 +2100,25 @@ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
 
 static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+}
+static inline CFIndex nm_v2_root_local_owner_retains(NMV2IoSurfaceRoot *r, IOSurfaceRef ownerSurf) {
+    if (!r || !ownerSurf) return 0;
+    return (r->_iosurface == ownerSurf) ? 1 : 0;
+}
+static inline BOOL nm_v2_root_has_external_owner(NMV2IoSurfaceRoot *r, CFIndex extraStackRetains) {
+    if (!r || !r->_iosurface) return NO;
+    const CFIndex localRetains = nm_v2_root_local_owner_retains(r, r->_iosurface);
+    return (CFGetRetainCount(r->_iosurface) > (localRetains + extraStackRetains) ||
+            IOSurfaceGetUseCount(r->_iosurface) > 0);
+}
+// M5-1 (ref UniXNU/NativeMetal@86fd9f7): protect non-WindowServer live externally-owned
+// UBWC/XR10 publisher roots from premature idle TTL or opportunistic memory-pressure eviction.
+static inline BOOL nm_v2_root_is_live_companion_publisher(NMV2IoSurfaceRoot *r) {
+    if (!r || !r->_isUbwcOrXr10Publisher || r->_res.token_id == 0 ||
+        nm_v2_is_window_server_proc()) {
+        return NO;
+    }
+    return nm_v2_root_has_external_owner(r, 0);
 }
 
 static constexpr uint32_t kNMV2GlSelBrokerQuery = 20u;
@@ -2328,6 +2351,9 @@ NMV2_PRIVATE void nm_v2_register_spi_protocols(void);
     uint32_t _tier2TexSlot;
     pid_t _responsiblePid;
     NMV2YCbCrConvBox *_ycbcrConv;
+    // Immutable flag set at creation for IOSurface-backed textures & views so hot encoder
+    // texture-binding paths skip IOSurface checks and parent walks with zero overhead.
+    BOOL _hasIosurfaceBacking;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;

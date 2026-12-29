@@ -999,7 +999,7 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
     uint64_t trimmedBytes = 0ULL;
     (void)[self _purgeVolatileResourcesForce:YES atNs:nowNs];
     if (boTrim) {
-        [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
+        [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO preserveLivePublishers:YES];
         trimmedBytes += [self _purgeTransientBoPool];
         trimmedBytes += [self _purgeSmallBufferSlabsForFault:NO];
         trimmedBytes += [self _purgeOwnedBoPoolForFault:NO];
@@ -1652,8 +1652,9 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
     for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
         NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
         const BOOL expired = (!r ||
-                              (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
-                              !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                              (!nm_v2_root_is_live_companion_publisher(r) &&
+                               ((nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
+                                !nm_v2_root_has_external_owner(r, 0))));
         if (expired) {
             [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
             if (r) {
@@ -1687,11 +1688,17 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
     if (volDeadline < nextDeadline) nextDeadline = volDeadline;
     [_ioSurfaceRootCond lock];
     if (!_ioSurfaceCacheClosing) {
+        const uint64_t ttl = nm_v2_iosurface_idle_ttl_ns();
         for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
             if (!r) continue;
-            const uint64_t d = (r->_idleSinceNs <= UINT64_MAX - nm_v2_iosurface_idle_ttl_ns())
-                ? (r->_idleSinceNs + nm_v2_iosurface_idle_ttl_ns())
+            uint64_t d = (r->_idleSinceNs <= UINT64_MAX - ttl)
+                ? (r->_idleSinceNs + ttl)
                 : UINT64_MAX;
+            // Live externally-owned UBWC/XR10 publishers stay pinned past initial idle TTL until
+            // external ownership drops; re-poll at ttl cadence instead of 0ms spin.
+            if (d <= nowNs) {
+                d = (nowNs <= UINT64_MAX - ttl) ? (nowNs + ttl) : UINT64_MAX;
+            }
             if (d < nextDeadline) nextDeadline = d;
         }
         if (_pendingDestroyIoSurfaceRoots.count > 0) {
@@ -1709,7 +1716,14 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
 }
 
 - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted bumpEpoch:(BOOL)bumpEpoch {
+    return [self _purgeIdleIoSurfaceRootsForFault:faulted bumpEpoch:bumpEpoch preserveLivePublishers:NO];
+}
+
+- (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted
+                               bumpEpoch:(BOOL)bumpEpoch
+                  preserveLivePublishers:(BOOL)preserveLivePublishers {
     NSMutableArray<NMV2IoSurfaceRoot *> *toDestroy = nil;
+    uint64_t nextSweepDeadline = UINT64_MAX;
     [_ioSurfaceRootCond lock];
     if (bumpEpoch) {
         _ioSurfaceCacheEpoch += 1ULL;
@@ -1719,15 +1733,41 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
     }
     if (_idleIoSurfaceLru.count > 0) {
         toDestroy = [[NSMutableArray alloc] initWithCapacity:_idleIoSurfaceLru.count];
-        for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
-            if (!r) continue;
-            r->_state = NMV2IoSurfaceRootStateDestroying;
-            r->_destroyInFlight = YES;
-            _diagIoSurfaceEvictions += 1ULL;
-            [toDestroy addObject:r];
+        if (preserveLivePublishers && !faulted && !bumpEpoch && !_ioSurfaceCacheClosing) {
+            uint64_t keptBytes = 0ULL;
+            for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
+                NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+                if (!r) {
+                    [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+                    continue;
+                }
+                if (nm_v2_root_is_live_companion_publisher(r)) {
+                    keptBytes += r->_totalPinBytes;
+                    continue;
+                }
+                [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+                r->_state = NMV2IoSurfaceRootStateDestroying;
+                r->_destroyInFlight = YES;
+                _diagIoSurfaceEvictions += 1ULL;
+                [toDestroy addObject:r];
+            }
+            _idleIoSurfaceBytes = keptBytes;
+            if (_idleIoSurfaceLru.count > 0) {
+                const uint64_t nowNs = nm_v2_uptime_ns();
+                const uint64_t ttl = nm_v2_iosurface_idle_ttl_ns();
+                nextSweepDeadline = (nowNs <= UINT64_MAX - ttl) ? (nowNs + ttl) : UINT64_MAX;
+            }
+        } else {
+            for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
+                if (!r) continue;
+                r->_state = NMV2IoSurfaceRootStateDestroying;
+                r->_destroyInFlight = YES;
+                _diagIoSurfaceEvictions += 1ULL;
+                [toDestroy addObject:r];
+            }
+            [_idleIoSurfaceLru removeAllObjects];
+            _idleIoSurfaceBytes = 0ULL;
         }
-        [_idleIoSurfaceLru removeAllObjects];
-        _idleIoSurfaceBytes = 0ULL;
     }
     for (NMV2IoSurfaceRoot *r in _pendingDestroyIoSurfaceRoots) {
         if (r && !r->_destroyInFlight) {
@@ -1737,6 +1777,9 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
         }
     }
     [_ioSurfaceRootCond unlock];
+    if (nextSweepDeadline != UINT64_MAX) {
+        [self _scheduleIoSurfaceSweepForDeadlineNs:nextSweepDeadline];
+    }
     if (toDestroy.count > 0) {
         [self _destroyMarkedIoSurfaceRoots:toDestroy];
         return YES;
@@ -3971,7 +4014,7 @@ nmv2_ios_root_unlocked:
         nm_v2_iosurface_coherency_cacheable(root->_res.coherency_mode) &&
         (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxSingleBytes) &&
         (root->_totalPinBytes <= maxIdleBytes);
-    BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_has_external_owner(root->_iosurface) : NO;
+    BOOL hasExtOwner = cacheCandidate ? nm_v2_root_has_external_owner(root, 0) : NO;
     BOOL surfaceNonVolatile = (cacheCandidate && hasExtOwner)
         ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
     BOOL didEvictForBudget = NO;
@@ -4013,12 +4056,13 @@ nmv2_ios_root_unlocked:
         NSMutableArray<NMV2IoSurfaceRoot *> *asyncEvict = nil;
         if (eligibleForIdle && !didEvictForBudget) {
             NSMutableArray<NMV2IoSurfaceRoot *> *toEvict = nil;
-            // 1. Sweep expired or unowned idle roots first.
+            // 1. Sweep expired or unowned idle roots first (never expiring live companion publishers).
             for (NSInteger i = (NSInteger)_idleIoSurfaceLru.count - 1; i >= 0; --i) {
                 NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
                 const BOOL deadOrExpired =
-                    (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
-                     !nm_v2_iosurface_has_external_owner(r->_iosurface));
+                    (!r || (!nm_v2_root_is_live_companion_publisher(r) &&
+                            ((nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
+                             !nm_v2_root_has_external_owner(r, 0))));
                 if (deadOrExpired) {
                     [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
                     if (r) {
@@ -4033,11 +4077,26 @@ nmv2_ios_root_unlocked:
                 }
             }
             // 2. Evict ONLY the minimum oldest LRU victims needed for count & live idle byte budget.
+            // Prefer evicting non-publisher entries first so live externally-owned UBWC/XR10
+            // companion publishers are never displaced by disposable idle IOSurfaces.
+            const BOOL rootIsLivePublisher = nm_v2_root_is_live_companion_publisher(root);
             while (_idleIoSurfaceLru.count >= maxIdleCount ||
                    _idleIoSurfaceBytes > maxIdleBytes - root->_totalPinBytes) {
                 if (_idleIoSurfaceLru.count == 0) break;
-                NMV2IoSurfaceRoot *victim = _idleIoSurfaceLru[0];
-                [_idleIoSurfaceLru removeObjectAtIndex:0];
+                NSUInteger victimIdx = NSNotFound;
+                for (NSUInteger idx = 0; idx < _idleIoSurfaceLru.count; ++idx) {
+                    NMV2IoSurfaceRoot *cand = _idleIoSurfaceLru[idx];
+                    if (!nm_v2_root_is_live_companion_publisher(cand)) {
+                        victimIdx = idx;
+                        break;
+                    }
+                }
+                if (victimIdx == NSNotFound) {
+                    if (!rootIsLivePublisher) break;
+                    victimIdx = 0;
+                }
+                NMV2IoSurfaceRoot *victim = _idleIoSurfaceLru[victimIdx];
+                [_idleIoSurfaceLru removeObjectAtIndex:victimIdx];
                 if (victim) {
                     if (_idleIoSurfaceBytes >= victim->_totalPinBytes) _idleIoSurfaceBytes -= victim->_totalPinBytes;
                     else _idleIoSurfaceBytes = 0ULL;
@@ -4058,7 +4117,7 @@ nmv2_ios_root_unlocked:
                     didEvictForBudget = YES;
                     [_ioSurfaceRootCond unlock];
                     [self _destroyMarkedIoSurfaceRoots:toEvict];
-                    hasExtOwner = nm_v2_iosurface_has_external_owner(root->_iosurface);
+                    hasExtOwner = nm_v2_root_has_external_owner(root, 0);
                     surfaceNonVolatile = hasExtOwner ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
                     [_ioSurfaceRootCond lock];
                     continue;
@@ -5448,7 +5507,7 @@ nmv2_ios_root_unlocked:
             dispatch_async(_ioSurfaceMaintQueue, ^{
                 NMV2DeviceState *strongSelf = weakSelf;
                 if (strongSelf) {
-                    [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
+                    [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO preserveLivePublishers:YES];
                 }
             });
         }
@@ -9112,6 +9171,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_backendBox = st->_backendBox;
         tex->_res = view;
         tex->_iosurface = (IOSurfaceRef)CFRetain(iosurface);
+        tex->_hasIosurfaceBacking = YES;
         tex->_iosurfaceShadowRoot = root;
         tex->_ownsShadowRootRef = YES;
         tex->_physRange = range;
@@ -9476,6 +9536,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_desc = [desc copy];
         CFRetain(iosurface);
         tex->_iosurface = iosurface;
+        tex->_hasIosurfaceBacking = YES;
         tex->_iosurfacePlane = plane;
         tex->_bytesPerRow = bpr;
         tex->_plane1BytesPerRow = plane1Bpr;
@@ -9484,6 +9545,10 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_nmPixelFormat = fmt;
         tex->_layout = viewLayout;
         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+        if (!nm_v2_is_window_server_proc() && !tex->_gpuReadOnly &&
+            (isCompressedUbwc || nm_v2_is_xr10_format(fmt))) {
+            root->_isUbwcOrXr10Publisher = YES;
+        }
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         if (nm_v2_diag_trace_enabled()) {
             nm_v2_tracef("TRC tex-ios tex=%p ios=%u %ux%u bpr=%lu fmt=%u root=%p ro=%d shadow=0",
@@ -9662,6 +9727,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_desc = [desc copy];
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_hasIosurfaceBacking = YES;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = activeGpuBpr;
     tex->_plane1BytesPerRow = activePlane1GpuBpr;
@@ -9791,6 +9857,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         tex->_desc = [desc copy];
         CFRetain(iosurface);
         tex->_iosurface = iosurface;
+        tex->_hasIosurfaceBacking = YES;
         tex->_iosurfacePlane = plane;
         tex->_bytesPerRow = bpr;
         tex->_bytesPerImage = (NSUInteger)sliceAccessible;
@@ -9836,6 +9903,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_desc = [desc copy];
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_hasIosurfaceBacking = YES;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = (NSUInteger)sr->_shadowBpr;
     tex->_bytesPerImage = (NSUInteger)sr->_shadowViewBytes;

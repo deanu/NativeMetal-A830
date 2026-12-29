@@ -912,6 +912,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
         tex->_device = _device;
         tex->_backendBox = _backendBox;
         tex->_parentBuffer = self;
+        tex->_hasIosurfaceBacking = (_iosurface != nullptr);
         tex->_pinnedParentBuffer = YES;
         pinTransferred = YES;
         tex->_res = shadowInfo;
@@ -953,6 +954,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     tex->_device = _device;
     tex->_backendBox = _backendBox;
     tex->_parentBuffer = self;
+    tex->_hasIosurfaceBacking = (_iosurface != nullptr);
     tex->_pinnedParentBuffer = YES;
     pinTransferred = YES;
     tex->_res = viewInfo;
@@ -1263,6 +1265,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 - (uint32_t)swizzleKey { return 0; }
 - (NSInteger)writeAccessPattern { return 0; }
 - (IOSurfaceRef)_effectiveIoSurface {
+    if (!__builtin_expect(_hasIosurfaceBacking, 0)) return nullptr;
     if (_iosurface) return _iosurface;
     if (_parentBuffer && _parentBuffer->_iosurface) return _parentBuffer->_iosurface;
     if (_parentTexture) return [_parentTexture _effectiveIoSurface];
@@ -2633,6 +2636,7 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
     pinTransferred = YES;
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
+    view->_hasIosurfaceBacking = _hasIosurfaceBacking;
     view->_iosurfacePlane = _iosurfacePlane;
     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
     view->_plane1ShadowRoot = _plane1ShadowRoot;

@@ -14,6 +14,10 @@ credited below:
    - Commit 044b9cec ("fix(objc): keep UBO specialization metadata when cloning cached functions"):
      Audited against `nm_v2_clone_compiled_function` in `NMV2PipelineCompiler.mm` (UBO
      constant specialization ivars are not yet present in this branch).
+   - Commit 86fd9f76 ("fix(v2): protect live UBWC4/XR10 companion publishers and guard linear anchor hotpath"):
+     Referenced for tracking immutable `NMV2Texture._hasIosurfaceBacking` to fast-skip
+     IOSurface checks on hot encoder/resource paths, and protecting externally-owned
+     non-WindowServer UBWC/XR10 publisher roots from idle TTL, memory-pressure, and LRU eviction.
 
 2. snwct/NativeMetal_SM8750 (https://github.com/snwct/NativeMetal_SM8750)
    - Commit 904dfa3c ("fix(air): evaluate GlobalAddr va==0 null flag across SpillSlot, LocalPtrSlot, and VFT"):

@@ -660,9 +660,10 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     if (tex->_isBufferShadow) {
         nm_v2_sync_buffer_shadow_tex(tex);
     }
-    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+    const BOOL hasIos = __builtin_expect(tex->_hasIosurfaceBacking, 0);
+    const BOOL syncDirect = (hasIos && isWrite) && nm_v2_is_ws_linear_iosurface_write(tex);
     // Plane 0 (shadow OR direct)
-    if (tex->_iosurfaceShadowRoot) {
+    if (hasIos && tex->_iosurfaceShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
             tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
     } else {
@@ -672,7 +673,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         }
     }
     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
-    if (tex->_plane1ShadowRoot) {
+    if (hasIos && tex->_plane1ShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
             tex->_plane1ShadowRoot, tex->_plane1ShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
     } else if (tex->_plane1Res.token_id != 0) {
