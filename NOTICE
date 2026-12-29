@@ -77,3 +77,8 @@ credited below:
      no-`fsync` atomic publish (`nm_shcache_publish`), and `"NMM3"` SHA-256 payload-verified MSL
      cache entries (`nm_msl_entry_head`/`nm_msl_entry_ok`), with host unit test
      `nm_shcache_files_test.cpp`.
+   - Commit 5b5e2af2 (`objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h`, adapted from UniXNU/NativeMetal PR #95):
+     Referenced for skipping redundant WindowServer main-thread GPU fence waits during active
+     `CAWindowServerDisplay` external frame updates (<150 ms) while preserving GPU retirement for
+     real screen captures and submission ordering in `-commit`, with host unit test
+     `nm_ws_capture_skip_test.cpp`.

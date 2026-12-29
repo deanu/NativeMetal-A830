@@ -110,6 +110,7 @@ typedef struct NMV2RuntimeConfig {
     bool seal_writes_enabled;            // NATIVE_METAL_DISABLE_SEAL_WRITES=1 / nm-seal-writes=0 (default: true)
     bool capsync_enabled;                // NATIVE_METAL_DISABLE_CAPSYNC=1 / NATIVE_METAL_DISABLE_CAPTURE_SYNC / nm-capsync=0 (default: true)
     uint32_t capsync_skip_fourcc;        // NM_V2_CAPSYNC_SKIP_FOURCC / nm-capsync-skip=<hex> (default: 0)
+    bool capskip_enabled;                // NATIVE_METAL_DISABLE_CAPSKIP=1 / nm-capskip=0 (default: true)
     bool shcache_atomic_enabled;         // NM_A830_SHCACHE_ATOMIC=0 disables sandbox pre-probe & NMM3 atomic publish (default: true)
 
     // --- Diagnostic / Logging Flags (eliminates uncached hot-path getenv) ---

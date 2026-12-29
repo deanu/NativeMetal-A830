@@ -2,6 +2,94 @@
 // NMV2SyncAndQueue.mm — Event, SharedEvent, Fence, CommandQueue, CommandBuffer & arena slow-paths.
 
 #import "NMV2HotInline.h"
+#include "nm_ws_capture_skip.h"
+
+namespace {
+std::atomic<bool> gWsCapSkipHooked{false};
+std::atomic<uint32_t> gWsExtUpdateDepth{0u};
+std::atomic<uint64_t> gWsExtUpdateStartNs{0ULL};
+std::atomic<uint64_t> gWsCapSkipped{0ULL};
+std::atomic<uint64_t> gWsCapKeptOff{0ULL};
+std::atomic<uint64_t> gWsCapKeptThread{0ULL};
+std::atomic<uint64_t> gWsCapKeptNoUpd{0ULL};
+std::atomic<uint64_t> gWsCapKeptStale{0ULL};
+std::atomic<uint64_t> gWsCapLastLogNs{0ULL};
+
+using WsBeginExtUpdFn = uintptr_t (*)(id, SEL, void *, BOOL);
+using WsFinishExtUpdFn = uintptr_t (*)(id, SEL, void *, uint64_t, void *);
+WsBeginExtUpdFn gOrigWsBeginExtUpd = nullptr;
+WsFinishExtUpdFn gOrigWsFinishExtUpd = nullptr;
+
+uintptr_t nm_v2_ws_begin_ext_upd(id self, SEL _cmd, void *a1, BOOL sw) {
+    if (pthread_main_np() != 0) {
+        if (gWsExtUpdateDepth.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+            gWsExtUpdateStartNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_release);
+        }
+    }
+    return gOrigWsBeginExtUpd ? gOrigWsBeginExtUpd(self, _cmd, a1, sw) : 0u;
+}
+
+uintptr_t nm_v2_ws_finish_ext_upd(id self, SEL _cmd, void *a1, uint64_t flags, void *dbg) {
+    const uintptr_t r = gOrigWsFinishExtUpd ? gOrigWsFinishExtUpd(self, _cmd, a1, flags, dbg) : 0u;
+    if (pthread_main_np() != 0) {
+        uint32_t cur = gWsExtUpdateDepth.load(std::memory_order_acquire);
+        while (cur > 0u && !gWsExtUpdateDepth.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel)) {}
+        if (cur == 1u) {
+            gWsExtUpdateStartNs.store(0ULL, std::memory_order_release);
+        }
+    }
+    return r;
+}
+
+void nm_v2_ws_capskip_install_once() {
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        if (!nm_v2_is_window_server_proc() || !nm_v2_cfg()->capskip_enabled) return;
+        Class cls = objc_getClass("CAWindowServerDisplay");
+        if (!cls) return;
+        Method mBegin = class_getInstanceMethod(cls, sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"));
+        Method mFinish = class_getInstanceMethod(cls, sel_registerName("finishExternalUpdate:withFlags:debugInfo:"));
+        if (!mBegin || !mFinish) return;
+        gOrigWsBeginExtUpd = reinterpret_cast<WsBeginExtUpdFn>(method_setImplementation(mBegin, reinterpret_cast<IMP>(nm_v2_ws_begin_ext_upd)));
+        gOrigWsFinishExtUpd = reinterpret_cast<WsFinishExtUpdFn>(method_setImplementation(mFinish, reinterpret_cast<IMP>(nm_v2_ws_finish_ext_upd)));
+        if (gOrigWsBeginExtUpd && gOrigWsFinishExtUpd) {
+            gWsCapSkipHooked.store(true, std::memory_order_release);
+            os_log_info(nm_v2_os_log(), "nmv2-wscap: hooked CAWindowServerDisplay external update");
+        }
+    });
+}
+
+NmWsCapDecision nm_v2_ws_capture_decide_now() {
+    nm_v2_ws_capskip_install_once();
+    const bool capskipOn = nm_v2_is_window_server_proc() && nm_v2_cfg()->capskip_enabled;
+    const bool hooked = gWsCapSkipHooked.load(std::memory_order_acquire);
+    const bool onMain = (pthread_main_np() != 0);
+    const bool inUpd = (gWsExtUpdateDepth.load(std::memory_order_acquire) > 0u);
+    const uint64_t startNs = gWsExtUpdateStartNs.load(std::memory_order_acquire);
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const NmWsCapDecision dec = nm_ws_capture_decide(capskipOn, hooked, onMain, inUpd, startNs, nowNs);
+    switch (dec) {
+        case NM_WS_CAP_SKIP: gWsCapSkipped.fetch_add(1u, std::memory_order_relaxed); break;
+        case NM_WS_CAP_KEEP_OFF: gWsCapKeptOff.fetch_add(1u, std::memory_order_relaxed); break;
+        case NM_WS_CAP_KEEP_OTHER_THREAD: gWsCapKeptThread.fetch_add(1u, std::memory_order_relaxed); break;
+        case NM_WS_CAP_KEEP_NO_UPDATE: gWsCapKeptNoUpd.fetch_add(1u, std::memory_order_relaxed); break;
+        case NM_WS_CAP_KEEP_STALE: gWsCapKeptStale.fetch_add(1u, std::memory_order_relaxed); break;
+    }
+    if (nm_v2_is_window_server_proc()) {
+        uint64_t prevLog = gWsCapLastLogNs.load(std::memory_order_relaxed);
+        if (nm_ws_capture_log_due(prevLog, nowNs) &&
+            gWsCapLastLogNs.compare_exchange_strong(prevLog, nowNs, std::memory_order_relaxed)) {
+            os_log_info(nm_v2_os_log(), "nmv2-wscap: skipped=%llu kept_off=%llu kept_thread=%llu kept_no_upd=%llu kept_stale=%llu",
+                        (unsigned long long)gWsCapSkipped.load(std::memory_order_relaxed),
+                        (unsigned long long)gWsCapKeptOff.load(std::memory_order_relaxed),
+                        (unsigned long long)gWsCapKeptThread.load(std::memory_order_relaxed),
+                        (unsigned long long)gWsCapKeptNoUpd.load(std::memory_order_relaxed),
+                        (unsigned long long)gWsCapKeptStale.load(std::memory_order_relaxed));
+        }
+    }
+    return dec;
+}
+}  // namespace
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wprotocol"
@@ -1617,8 +1705,13 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
         if (a.syncDirectWrite) anySyncDirect = YES;
     }
     if (__builtin_expect(anySyncDirect, 0)) {
+        const NmWsCapDecision capDec = nm_v2_ws_capture_decide_now();
         NMV2_LOCK(self) {
-            _hasDirectCaptureWrite = YES;   // S18 F160
+            if (capDec == NM_WS_CAP_SKIP) {
+                _hasSkippedCaptureWrite = YES;
+            } else {
+                _hasDirectCaptureWrite = YES;   // S18 F160
+            }
         }
     }
     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
@@ -3585,12 +3678,15 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
         const bool adaptCompute = nm_v2_chip_is_a830_gen1() && !icCfg->inline_commit_max_ops_set;
         const uint32_t sInlineMaxOps = icCfg->inline_commit_max_ops;
         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
-        // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async.
+        // S18 F160 + M5-3 #4: capture writes (and skipped WindowServer frame writes) never offload async
+        // and wait for submission before returning from -commit.
         BOOL hasCapWrite = NO;
+        BOOL hasSkippedCapWrite = NO;
         BOOL hasPresentAtCommit = NO;
-        if (__builtin_expect(_hasDirectCaptureWrite, 0)) {
+        if (__builtin_expect(_hasDirectCaptureWrite || _hasSkippedCaptureWrite, 0)) {
             NMV2_LOCK(self) {
                 hasCapWrite = _hasDirectCaptureWrite;
+                hasSkippedCapWrite = _hasSkippedCaptureWrite;
                 hasPresentAtCommit = (_presentedDrawables.count > 0);
             }
         }
@@ -3600,13 +3696,15 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
         const BOOL inlineSingle = afterWait && _diagDispatchCount == 1 &&
             _diagDrawCount == 0 && !_presentedDrawables.count;
         const BOOL shouldOffloadAsync =
-            _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
+            _hasGpuCommands && !nm_v2_is_window_server_proc() &&
+            nm_ws_commit_may_offload(hasCapWrite, hasSkippedCapWrite) &&
             ((isGlQueue && sGlAsyncCommit) ||
              (!isGlQueue && !inlineSingle && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
         [_queue _commitBuffer:self preferInline:preferInline];
-        if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
-            [self waitUntilScheduled];   // S18 F160: scheduled implies retired for capture CBs
+        if (__builtin_expect(nm_ws_commit_waits_for_submission(hasCapWrite, hasSkippedCapWrite,
+                                                               hasPresentAtCommit, _hasShadowAtCommit), 0)) {
+            [self waitUntilScheduled];   // S18 F160 / M5-3 #4: submission ordered (and GPU retired for real capture)
         }
         return;
     }

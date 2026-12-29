@@ -3411,6 +3411,7 @@ struct NMV2RenderSlotTable {
     BOOL _curBatchHasGpuBufferWrite;
     BOOL _hasEventWaits;
     BOOL _hasDirectCaptureWrite;   // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+    BOOL _hasSkippedCaptureWrite;  // M5-3 #4: WindowServer main-thread frame update write (skip GPU wait, keep submit wait)
     BOOL _retainedReferences;
     NSMutableArray<NSString *> *_msaaPassLog;
     uint32_t _diagDrawCount;
