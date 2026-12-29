@@ -33,13 +33,7 @@ NMV2_PRIVATE Class g_nmv2ClsRenderPso = nil;
 
 #if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 NMV2_PRIVATE BOOL nm_v2_log_cache_enabled(void) {
-    static BOOL sEnabled = NO;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        const char *e = getenv("NATIVE_METAL_LOG_CACHE");
-        sEnabled = (e && e[0] != '\0' && e[0] != '0');
-    });
-    return sEnabled;
+    return nm_v2_cfg()->log_cache ? YES : NO;
 }
 
 NMV2_PRIVATE BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
@@ -197,7 +191,7 @@ NMV2_PRIVATE const char *nm_v2_air_cache_dir(void) {
             return;
         }
         NSFileManager *fm = [NSFileManager defaultManager];
-        const char *dirEnv = getenv("NATIVE_METAL_CACHE_DIR");
+        const char *dirEnv = nm_v2_cfg()->cache_dir;
         const BOOL isExplicitEnv = (dirEnv && dirEnv[0] != '\0');
         if (isExplicitEnv) {
             NSString *dir = [NSString stringWithUTF8String:dirEnv];
@@ -571,8 +565,7 @@ static BOOL nm_check_publish_marker(void) {
         return YES;
     }
     // Also honor explicit env override for standalone CLI harness testing on macOS.
-    const char *env = getenv("NATIVE_ADRENO_METAL_FORCE_PUBLISH");
-    return (env && env[0] == '1') ? YES : NO;
+    return nm_v2_cfg()->force_publish ? YES : NO;
 }
 
 // Strict Phase 5 `import ro` allowlist: ONLY map imported IOSurface textures GPU read-only
@@ -774,8 +767,7 @@ NMV2_PRIVATE NmAirStatus nm_v2_air_shader_clone(const NmAirCompiledShader *src,
 #endif
 
 NMV2_PRIVATE BOOL nm_v2_force_sysmem_decide(uint32_t chip_id, const char *prog) {
-    const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
-    if (env != nullptr && env[0] == '1') return YES;
+    if (nm_v2_cfg()->force_sysmem_env) return YES;
     if (chip_id != NM_ADRENO840_CHIP_ID) return NO;
     if (prog == nullptr || strcmp(prog, "WindowServer") != 0) return NO;
     return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM", "nm-force-sysmem=0") ? YES : NO;
@@ -843,8 +835,7 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
         _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
             "org.blu-sharky.NativeAdrenoMetalV2.rt-completion", true, QOS_CLASS_USER_INTERACTIVE);
     } else {
-        const char *gcdComp = getenv("NM_V2_GCD_COMPLETION");
-        if (!(gcdComp && gcdComp[0] == '1')) {
+        if (!nm_v2_cfg()->gcd_completion) {
             _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
                 "org.blu-sharky.NativeAdrenoMetalV2.completion", false, QOS_CLASS_USER_INITIATED);
         }
@@ -3404,15 +3395,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
 
 #if NM_V2_HAS_AIR_COMPILER
 static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
-    const char *env = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
-    if (env && env[0] != '\0') {
-        char *endp = nullptr;
-        unsigned long long ms = strtoull(env, &endp, 10);
-        if (endp && endp != env && ms >= 10ULL && ms <= 600000ULL) {
-            return ms * 1000ULL * 1000ULL;
-        }
-    }
-    return 10000ULL * 1000ULL * 1000ULL;
+    return nm_v2_config_air_compiler_idle_ns();
 }
 
 - (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler {
@@ -5223,12 +5206,7 @@ nmv2_ios_root_unlocked:
         if (dt >= 8000000ULL) sCommitTimeOver8.fetch_add(1ULL, std::memory_order_relaxed);
     };
     _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
-    static dispatch_once_t cpuTagOnce;
-    static BOOL cpuTagDisabled = NO;
-    dispatch_once(&cpuTagOnce, ^{
-        const char *env = getenv("NM_V2_DISABLE_CPU_TAG");
-        cpuTagDisabled = (env && env[0] == '1');
-    });
+    const BOOL cpuTagDisabled = nm_v2_cfg()->disable_cpu_tag ? YES : NO;
     static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
     auto logPassEmitPeriodic = [self]() {
         // iceland FBF (patch 0038): the Adreno 840 framebuffer-fetch drain (the method of lenzhang/
@@ -5414,10 +5392,7 @@ nmv2_ios_root_unlocked:
             heapSeeds.push_back(entry);
         }
     }
-    static const bool sDisableManagedNoCopyTag = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_MANAGED_NOCOPY_CPU_TAG");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
+    const bool sDisableManagedNoCopyTag = nm_v2_cfg()->disable_managed_nocopy_cpu_tag;
     if (!sDisableManagedNoCopyTag && _liveNoCopyRoots) {
         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
             if (!nc || !nc->_allViewsManaged || nc->_retiringForDealloc ||
@@ -7446,9 +7421,9 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)sparseTexturesSupport { return 0; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport {
-    const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
-    if (e && e[0] != '\0') {
-        return (e[0] == '0') ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+    const int8_t e = nm_v2_cfg()->tier2_argbuf_env;
+    if (e >= 0) {
+        return e ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
     }
     return (nm_v2_device_chip_id(self) == NM_ADRENO840_CHIP_ID) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
 }
@@ -7502,9 +7477,9 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
     // instead of CPU CA::OGL::Shape::fill_sc_path. Override: NM_A830_MEMORYLESS_RT=0/1.
     if (nm_v2_device_is_gen8(self)) {
         static const BOOL sEnableMemless = []() {
-            const char *e = getenv("NM_A830_MEMORYLESS_RT");
-            if (e && e[0] != '\0') {
-                return (e[0] != '0') ? YES : NO;
+            const int8_t e = nm_v2_cfg()->memoryless_rt_env;
+            if (e >= 0) {
+                return e ? YES : NO;
             }
             const char *prog = getprogname();
             return (prog && strcmp(prog, "WindowServer") == 0) ? NO : YES;
@@ -7712,11 +7687,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
             const uint64_t hardCap = 5632ULL * 1024ULL * 1024ULL;
             if (defCap > hardCap) defCap = hardCap;
         }
-        const char *env = getenv("NATIVE_METAL_WORKING_SET_MB");
-        if (env && env[0]) {
-            unsigned long long mb = strtoull(env, nullptr, 10);
-            if (mb >= 128ULL && mb <= 12288ULL) defCap = mb * 1024ULL * 1024ULL;
-        }
+        const uint64_t mb = nm_v2_cfg()->working_set_mb;
+        if (mb >= 128ULL && mb <= 12288ULL) defCap = mb * 1024ULL * 1024ULL;
         sCapBytes = defCap;
     });
     return sCapBytes;
@@ -7827,11 +7799,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
             // QuartzCore requires Apple3 to avoid 128-draw flushes and CPU software path fallback
             // (CA::OGL::Shape::FillRenderer::render_lines). Opt-out: NM_A830_DISABLE_APPLE3=1.
             if (nm_v2_device_is_gen8(self)) {
-                static const BOOL sEnableApple3 = []() {
-                    const char *dis = getenv("NM_A830_DISABLE_APPLE3");
-                    return (dis && dis[0] != '\0' && dis[0] != '0') ? NO : YES;
-                }();
-                return sEnableApple3;
+                return nm_v2_cfg()->disable_apple3 ? NO : YES;
             }
             return NO;
         }
@@ -7847,22 +7815,14 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
         case MTLGPUFamilyMetal3: {
             if (nm_v2_device_is_gen8(self)) {
                 // iceland NMUP7 (0051): gen8 keeps f884d7e's answer, NO unless NM_V2_ENABLE_METAL3_FAMILY=1.
-                static const BOOL sGen8Metal3 = []() {
-                    const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
-                    return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-                }();
-                return sGen8Metal3;
+                return (nm_v2_cfg()->enable_metal3_env > 0) ? YES : NO;
             }
             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
             // NM_V2_ENABLE_METAL3_FAMILY=0 or NM_V2_DISABLE_METAL3_FAMILY=1 for debugging.
-            static const BOOL sEnableMetal3 = []() {
-                const char *dis = getenv("NM_V2_DISABLE_METAL3_FAMILY");
-                if (dis && dis[0] != '\0' && dis[0] != '0') return NO;
-                const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
-                if (e && e[0] != '\0' && e[0] == '0') return NO;
-                return YES;
-            }();
-            return sEnableMetal3;
+            const NMV2RuntimeConfig *m3Cfg = nm_v2_cfg();
+            if (m3Cfg->disable_metal3) return NO;
+            if (m3Cfg->enable_metal3_env == 0) return NO;
+            return YES;
         }
         default:
             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
@@ -8356,12 +8316,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
     // CPU-accessible Shared/Managed, MSAA, IOSurface, scanout, and buffer-aliased textures stay Linear.
     // Diagnostic override: NATIVE_METAL_DISABLE_UBWC=1.
-    static BOOL sDisableUbwc = NO;
-    static dispatch_once_t sDisableUbwcOnce;
-    dispatch_once(&sDisableUbwcOnce, ^{
-        const char *env = getenv("NATIVE_METAL_DISABLE_UBWC");
-        sDisableUbwc = (env != nullptr && env[0] == '1');
-    });
+    const BOOL sDisableUbwc = nm_v2_cfg()->disable_ubwc_eq1 ? YES : NO;
 
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
     // iceland NMF2 (NM_A840_MSAA8): format-dependent 8x gate (<=64bpp, gen8 + switch).
@@ -8564,8 +8519,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                 tex->_ownedPoolAllocBytes = ubwc.total_bo_bytes;
             }
             if (a830UbwcColor) {
-                const char *trace = getenv("NM_A830_TRACE");
-                if (trace && strcmp(trace, "1") == 0) {
+                if (nm_v2_cfg()->a830_trace_eq1) {
                     fprintf(stderr, "[A830-R8] ubwc_color %ux%u pitch=%u flags=%u pixel_offset=%llu\n",
                             (unsigned)desc.width, (unsigned)desc.height, ubwc.pixel_pitch,
                             ubwc.flag_pitch, (unsigned long long)ubwc.pixel_offset);
@@ -8738,8 +8692,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         tex->_nmPixelFormat = fmt;
         tex->_layout = NM_LAYOUT_TILED_6_3;
         if (tiledColor) {
-            const char *trace = getenv("NM_A830_TRACE");
-            if (trace && strcmp(trace, "1") == 0) {
+            if (nm_v2_cfg()->a830_trace_eq1) {
                 fprintf(stderr, "[A830-TEX] tiled63 width=%u height=%u pitch=%u\n",
                         (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch);
             }
@@ -9197,10 +9150,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // 50%+ CA::CG::Queue stalls inside IOSurfaceClientLock IOKit traps on WebKit.GPU). Only
     // fall back to IOSurfaceLock(kIOSurfaceLockReadOnly) if base addresses are not yet mapped
     // or NM_A830_LOCK_IOSURFACE=1 is set.
-    static const BOOL sForceLockIoSurface = []() {
-        const char *e = getenv("NM_A830_LOCK_IOSURFACE");
-        return (e && e[0] == '1') ? YES : NO;
-    }();
+    const BOOL sForceLockIoSurface = nm_v2_cfg()->lock_iosurface ? YES : NO;
     BOOL lockedIoSurface = NO;
     void *surfBase = sForceLockIoSurface ? nullptr : IOSurfaceGetBaseAddress(iosurface);
     void *planeBase = sForceLockIoSurface ? nullptr
@@ -10069,10 +10019,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev || !descriptor || descriptor.size == 0) return nil;
-    static const bool sLogAllocs = []() {
-        const char *e = getenv("NATIVE_METAL_LOG_ALLOCS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
+    const bool sLogAllocs = nm_v2_cfg()->log_allocs;
     const uint64_t alignedSize = ((uint64_t)descriptor.size + 4095ULL) & ~4095ULL;
     if (sLogAllocs) {
         nm_v2_diag_logf("PRE-HEAP size=%llu MiB", (unsigned long long)(alignedSize >> 20));
@@ -10496,10 +10443,7 @@ public:
         g.unlock();
         slotFree_.notify_all();
 
-        static const bool sLogAll = []() {
-            const char *e = getenv("NATIVE_METAL_LOG_LARGE_STACK");
-            return e && e[0] != '\0' && e[0] != '0';
-        }();
+        const bool sLogAll = nm_v2_cfg()->log_large_stack;
         if (sLogAll || doneJobs == 1 || (doneJobs % 16) == 0) {
             fprintf(stderr, "[NM-V2 pid=%d] LargeStackPool jobs=%llu workers=%u/%u peak=%u contended=%llu qos_boosts=%llu\n",
                     (int)getpid(), (unsigned long long)doneJobs,
@@ -10693,15 +10637,12 @@ static uint32_t nm_v2_compiler_worker_count(void) {
     static uint32_t sCount = kNMV2DefaultCompilerWorkers;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *env = getenv("NATIVE_METAL_COMPILER_WORKERS");
-        if (env && env[0] != '\0') {
-            char *end = nullptr;
-            const unsigned long parsed = strtoul(env, &end, 10);
-            if (end && end != env) {
-                if (parsed < 1ul) sCount = 1u;
-                else if (parsed > kNMV2MaxCompilerWorkers) sCount = kNMV2MaxCompilerWorkers;
-                else sCount = (uint32_t)parsed;
-            }
+        const NMV2RuntimeConfig *cwCfg = nm_v2_cfg();
+        if (cwCfg->compiler_workers_set) {
+            const uint32_t parsed = cwCfg->compiler_workers;
+            if (parsed < 1u) sCount = 1u;
+            else if (parsed > kNMV2MaxCompilerWorkers) sCount = kNMV2MaxCompilerWorkers;
+            else sCount = parsed;
         }
     });
     return sCount;
@@ -11847,7 +11788,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
         }
         return nil;
     }
-    if (const char *dumpStitchDir = getenv("NATIVE_METAL_DUMP_STITCH_DIR");
+    if (const char *dumpStitchDir = nm_v2_cfg()->dump_stitch_dir;
         dumpStitchDir && dumpStitchDir[0]) {
         static std::atomic<uint32_t> sStitchDumpSeq{0};
         uint32_t seq = sStitchDumpSeq.fetch_add(1u, std::memory_order_relaxed);
@@ -13909,12 +13850,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
     // nm04a Pillar 2: Pre-compile immutable A740 PSO state into a deduplicated `CP_SET_DRAW_STATE`
     // group 0 segment (kill switch: NM_DISABLE_SDS=1). Falls back cleanly to inline emit if skipped.
-    static BOOL sDisableSds = NO;
-    static dispatch_once_t sDisableSdsOnce;
-    dispatch_once(&sDisableSdsOnce, ^{
-        const char *env = getenv("NM_DISABLE_SDS");
-        sDisableSds = (env != nullptr && env[0] == '1');
-    });
+    const BOOL sDisableSds = nm_v2_cfg()->disable_sds ? YES : NO;
     if (!sDisableSds) {
         uint32_t sdsWords[512];
         uint32_t sdsWritten = 0u;

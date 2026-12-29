@@ -765,12 +765,12 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
     static BOOL sSeedEnabled = NO;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *disableSeedEnv = getenv("NATIVE_METAL_DISABLE_SEED_CACHE");
-        if (nm_v2_disk_cache_disabled() || (disableSeedEnv && disableSeedEnv[0] == '1')) {
+        const NMV2RuntimeConfig *cfg = nm_v2_cfg();
+        if (nm_v2_disk_cache_disabled() || cfg->disable_seed_cache) {
             return;
         }
         NSString *dir = nil;
-        const char *seedEnv = getenv("NATIVE_METAL_SEED_CACHE_DIR");
+        const char *seedEnv = cfg->seed_cache_dir;
         if (seedEnv && seedEnv[0] != '\0') {
             dir = [NSString stringWithUTF8String:seedEnv];
         } else {
@@ -809,7 +809,7 @@ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
         }
         NSString *path = nil;
         BOOL isBundlePack = NO;
-        const char *packEnv = getenv("NATIVE_METAL_SEED_CACHE_PACK");
+        const char *packEnv = nm_v2_cfg()->seed_cache_pack;
         if (packEnv && packEnv[0] != '\0') {
             path = [NSString stringWithUTF8String:packEnv];
         } else {
@@ -1191,10 +1191,7 @@ NMV2_PRIVATE BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Functio
         if (singleSampleMode) {
             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
         }
-        static const BOOL sTier2ArgbufEnv = []() {
-            const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-        }();
+        const BOOL sTier2ArgbufEnv = (nm_v2_cfg()->tier2_argbuf_env > 0) ? YES : NO;
         id<MTLDevice> airDev = fn->_device;
         if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
@@ -1317,11 +1314,7 @@ NMV2_PRIVATE BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Functio
                 ast = NM_AIR_OK;
                 cacheHit = true;
                 sAirCacheSeedHits.fetch_add(1u, std::memory_order_relaxed);
-                static const bool sLogSeed = []() {
-                    const char *e = getenv("NATIVE_METAL_LOG_SEED_CACHE");
-                    return e && e[0] != '\0' && e[0] != '0';
-                }();
-                if (sLogSeed) {
+                if (nm_v2_cfg()->log_seed_cache) {
                     const uint64_t hits = sAirCacheSeedHits.load(std::memory_order_relaxed);
                     if (hits == 1u || (hits % 32u) == 0u) {
                         fprintf(stderr, "[NM-V2 pid=%d] SeedCache hits=%llu dir=%s\n",
@@ -1367,8 +1360,7 @@ NMV2_PRIVATE BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Functio
             }
         }
         if (!cacheHit) {
-            const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
-            if (cacheOnlyEnv && cacheOnlyEnv[0] == '1') {
+            if (nm_v2_cfg()->air_cache_only) {
                 nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
                                 req.function_name ? req.function_name : "?");
                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -1466,8 +1458,7 @@ NMV2_PRIVATE BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Functio
             }
         }
 #else
-        const char *cacheOnlyEnv = getenv("NATIVE_METAL_AIR_CACHE_ONLY");
-        if (cacheOnlyEnv && cacheOnlyEnv[0] == '1') {
+        if (nm_v2_cfg()->air_cache_only) {
             nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (AIR disk cache disabled in build)",
                             req.function_name ? req.function_name : "?");
             ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -3454,11 +3445,7 @@ NMV2_PRIVATE NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDe
     if (_isTpgSpecialized || _pvtmemSizePerItem == 0u || !_hasAirCompiled || !_function) {
         return self;
     }
-    static const bool sDisableTpgSpec = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_CS_TPG_SPEC");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (sDisableTpgSpec) return self;
+    if (nm_v2_cfg()->disable_cs_tpg_spec) return self;
     const NSUInteger w = tpg.width, h = tpg.height, d = tpg.depth;
     if (w == 0 || h == 0 || d == 0 || w > 1024 || h > 1024 || d > 1024 || (w * h * d) > 1024) {
         return self;

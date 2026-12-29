@@ -922,11 +922,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
     }
-    static const bool sampleTimes = [] {
-        const char *v = getenv("NM_A830_GPU_TIMES");
-        return v && !strcmp(v, "1");
-    }();
-    if (sampleTimes && (cb->_gpuClockZero = nm_v2_gpu_clock_zero(st->_dev))) {
+    if (nm_v2_cfg()->gpu_times_enabled && (cb->_gpuClockZero = nm_v2_gpu_clock_zero(st->_dev))) {
         const uint64_t empty[2] = {};
         NMV2TransientBO *bo = nm_v2_alloc_transient_bo_ex(
             _device, NM_RES_BUFFER, empty, sizeof(empty), sizeof(empty), NO);
@@ -2513,12 +2509,7 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
         nm_v2_tracef("TRC present-deliver cmd=%p wrc=%d n=%lu fence=%llu",
                      (__bridge void *)self, wrc, (unsigned long)presents.count,
                      (unsigned long long)_fenceValue);
-        static BOOL sForcePresentCpuSync = NO;
-        static dispatch_once_t sPresentSyncOnce;
-        dispatch_once(&sPresentSyncOnce, ^{
-            const char *env = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
-            sForcePresentCpuSync = (env && env[0] == '1') ? YES : NO;
-        });
+        const BOOL sForcePresentCpuSync = nm_v2_cfg()->present_cpu_sync ? YES : NO;
         NMV2DeviceState *st = capturedState ?: nm_v2_state(_device);
         for (NMV2PendingPresent *p in presents) {
             if (sForcePresentCpuSync && p->_texture && st && st->_dev && p->_texture->_res.token_id != 0) {
@@ -3166,18 +3157,10 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
             _curBatchDeferredUboCopies = nil;
         }
     } else {
-        static const bool sLogAllSubmits = []() {
-            const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
-            return e && e[0] != '\0' && e[0] != '0';
-        }();
-        static const bool sSyncSubmit = []() {
-            const char *e = getenv("NATIVE_METAL_SYNC_SUBMIT");
-            return e && e[0] != '\0' && e[0] != '0';
-        }();
-        static const double sSlowSubmitMs = []() {
-            const char *e = getenv("NATIVE_METAL_LOG_SLOW_SUBMIT_MS");
-            return (e && e[0] != '\0') ? strtod(e, nullptr) : 0.0;
-        }();
+        const NMV2RuntimeConfig *cfg = nm_v2_cfg();
+        const bool sLogAllSubmits = cfg->log_all_submits;
+        const bool sSyncSubmit = cfg->sync_submit;
+        const double sSlowSubmitMs = cfg->log_slow_submit_ms;
         uint64_t preSeq = 0;
         if (sLogAllSubmits) {
             NMV2_LOCK(st) { preSeq = st->_diagSubmitCount + 1ULL; }
@@ -3342,18 +3325,9 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
     // R5: Default to post-GPU-completion presentation (matching m2v) so high-priority 2-ring
     // preemption never lets WindowServer sample an uncompleted client drawable (eliminates
     // obs5_blur_chain_3k_bordered 42.6% DUPs). Opt-in via NATIVE_METAL_SCHEDULED_PRESENT=1.
-    static BOOL sScheduledPresentEnabled = NO;
-    static dispatch_once_t sSchedPresentOnce;
-    dispatch_once(&sSchedPresentOnce, ^{
-        const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
-        const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
-        const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
-        if (optIn && optIn[0] == '1' &&
-            !(forceSync && forceSync[0] == '1') &&
-            !(forcePost && forcePost[0] == '1')) {
-            sScheduledPresentEnabled = YES;
-        }
-    });
+    const NMV2RuntimeConfig *pCfg = nm_v2_cfg();
+    const BOOL sScheduledPresentEnabled =
+        (pCfg->scheduled_present_opt_in && !pCfg->present_cpu_sync && !pCfg->post_complete_present) ? YES : NO;
     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
         st && st->_presentQueue &&
         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
@@ -3521,33 +3495,20 @@ NMV2_PRIVATE BOOL nm_v2_cb_desc_arena_slice_slow(
 }
 - (void)commit {
     if (_queue) {
-        static dispatch_once_t inlineCommitOnce;
-        static BOOL inlineCommitEnabled = YES;
-        dispatch_once(&inlineCommitOnce, ^{
-            const char *env = getenv("NM_V2_DISABLE_INLINE_COMMIT");
-            if (env && env[0] == '1') {
-                inlineCommitEnabled = NO;
-            }
-        });
+        const NMV2RuntimeConfig *icCfg = nm_v2_cfg();
+        const BOOL inlineCommitEnabled = icCfg->disable_inline_commit ? NO : YES;
         // R13 P0-4 + R3: Keep OpenGL client CBs inline by default (`flushPreprocessingCommandEncoders`
         // calls `[preCB commit]` microseconds before `flushContext` calls `[mainCB commitAndWaitUntilSubmitted]`;
         // offloading `preCB` to `_submitQueue` races `_submitExecuting`, blocking `Render thread` in
         // `__psynch_cvwait` and letting GCD workers steal Prime X3 GPU-client tracking). Any CB with waits,
         // segments, or shadow work still safely falls back to `_submitQueue` inside `_commitBuffer:preferInline:`.
         // Rollback: `NM_V2_GL_ASYNC_COMMIT=1` restores async offload for OpenGL queues.
-        static const BOOL sGlAsyncCommit = []() -> BOOL {
-            const char *e = getenv("NM_V2_GL_ASYNC_COMMIT");
-            return (e && e[0] == '1') ? YES : NO;
-        }();
+        const BOOL sGlAsyncCommit = icCfg->gl_async_commit ? YES : NO;
         // Only predict a synchronous caller after a real wait. A burst consumes
         // the hint once, without forcing the rest of the stream onto the caller.
         // Existing explicit policies, GL and display submissions keep precedence.
-        static const bool adaptCompute = nm_v2_chip_is_a830_gen1() &&
-            !getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
-        static const uint32_t sInlineMaxOps = []() -> uint32_t {
-            const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
-            return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 1u;
-        }();
+        const bool adaptCompute = nm_v2_chip_is_a830_gen1() && !icCfg->inline_commit_max_ops_set;
+        const uint32_t sInlineMaxOps = icCfg->inline_commit_max_ops;
         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
         // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async.
         BOOL hasCapWrite = NO;
@@ -3849,8 +3810,7 @@ static const NMV2PassSlotLayout &nm_v2_pass_slot_layout(void) {
     static NMV2PassSlotLayout sLayout;
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_PASS_CACHE");
-        if (disableEnv && disableEnv[0] == '1') return;
+        if (nm_v2_cfg()->disable_pass_cache) return;
         @autoreleasepool {
             MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
             if (!d) return;
@@ -5098,10 +5058,7 @@ static id<MTLRenderPipelineState> nm_v2_get_gmem_preload_pso(id<MTLDevice> dev,
     uint32_t gmemLinearPreloadMask = 0u;
     id<MTLRenderPipelineState> gmemLinearPreloadPsos[8] = {};
     {
-        static const bool sGmemLinearLoad = []() {
-            const char *e = getenv("NM_A830_GMEM_LINEAR_LOAD");
-            return !(e && e[0] == '0' && e[1] == '\0');
-        }();
+        const bool sGmemLinearLoad = nm_v2_cfg()->gmem_linear_load;
         NMV2DeviceState *plSt = _deviceState ? _deviceState : nm_v2_state(_device);
         if (sGmemLinearLoad && plSt && nm_chip_is_gen8(plSt->_devInfo.chip_id) != 0 &&
             !attachmentless && rp.render_mode == NM_RENDER_MODE_GMEM &&

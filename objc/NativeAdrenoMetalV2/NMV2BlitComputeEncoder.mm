@@ -72,10 +72,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
                 }
             }
         }
-        static const bool sDisableSyncResNoInv = []() {
-            const char *e = getenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV");
-            return e && e[0] != '\0' && e[0] != '0';
-        }();
+        const bool sDisableSyncResNoInv = nm_v2_cfg()->disable_sync_res_no_inv;
         // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0);
         // avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1 is set.
         const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, sDisableSyncResNoInv ? 1u : 0u);
@@ -847,10 +844,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
 
     // D2-P0.5b: Sub-rect / dynamic-resolution-scaling copy between 1x D32FS8 TILE6_3 surfaces
     // (opt-in via NATIVE_METAL_ENABLE_D32FS8_COPY=1 for safe A/B testing).
-    static const BOOL sEnableD32FS8Copy = []() {
-        const char *v = getenv("NATIVE_METAL_ENABLE_D32FS8_COPY");
-        return (!v || !v[0] || v[0] != '0') ? YES : NO;
-    }();
+    const BOOL sEnableD32FS8Copy = nm_v2_cfg()->enable_d32fs8_copy ? YES : NO;
     if (sEnableD32FS8Copy &&
         sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 && dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
         s->_layout == NM_LAYOUT_TILED_6_3 && d->_layout == NM_LAYOUT_TILED_6_3 &&
@@ -3035,10 +3029,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         };
         [self setBytes:reg length:sizeof(reg) atIndex:_pipeline->_stageInRegionBufSlot];
     }
-    static const uint32_t sCsMaxPerCb = []() -> uint32_t {
-        const char *e = getenv("NATIVE_METAL_CS_MAX_PER_CB");
-        return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 0u;
-    }();
+    const uint32_t sCsMaxPerCb = nm_v2_cfg()->cs_max_per_cb;
     if (sCsMaxPerCb > 0u && _cmdBuf->_diagDispatchCount >= sCsMaxPerCb) {
         if (swappedSpecPipe) {
             _pipeline = origPipe;
@@ -3697,11 +3688,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     // + CACHE_FLUSH barrier on every dispatch! Only pass cached bound buffers when bindless was skipped.
     const uint32_t dispBoundCount = (needCsBindless && !nm_v2_disable_bindless_skip()) ? 0u : _cachedCsBoundCount;
 
-    static const bool sLogCsDispatch = []() {
-        const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (sLogCsDispatch) {
+    if (nm_v2_cfg()->log_all_submits) {
         const char *fnName = (_pipeline->_function && _pipeline->_function->_name)
             ? _pipeline->_function->_name.UTF8String : "<unnamed>";
         uint32_t uboD0 = 0, uboD1 = 0, uboSlot = 0xFFu;
@@ -3734,7 +3721,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                         (unsigned long long)(descPool ? (descPool->_res.gpu_va + descPoolOff) : 0ULL),
                         uboSlot, uboD0, uboD1);
     }
-    static const char *sDumpCsDir = getenv("NATIVE_METAL_DUMP_CS_DIR");
+    const char *sDumpCsDir = nm_v2_cfg()->dump_cs_dir;
     if (sDumpCsDir && sDumpCsDir[0] != '\0' && poolBase != nullptr) {
         static std::mutex sDumpCsMu;
         static std::unordered_set<uint64_t> sDumpCsVas;

@@ -376,10 +376,8 @@ private:
 // Submit and completion work runs on nm_v2_rt_sync::RealtimeExecutor threads in WindowServer.
 // NM_V2_REALTIME_EXECUTORS=1 / =0 forces them on / off for a process (read when a device is created).
 static inline BOOL nm_v2_use_realtime_executors(void) {
-    if (const char *env = getenv("NM_V2_REALTIME_EXECUTORS")) {
-        if (env[0] == '1') return YES;
-        if (env[0] == '0') return NO;
-    }
+    const int8_t env = nm_v2_config_realtime_executors_env();
+    if (env >= 0) return env ? YES : NO;
     const char *prog = getprogname();
     return (prog && strcmp(prog, "WindowServer") == 0) ? YES : NO;
 }
@@ -391,20 +389,8 @@ static inline BOOL nm_v2_use_realtime_executors(void) {
 static constexpr uint64_t kNMV2FenceWaitTimeoutNs = 30000000000ULL;
 
 static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
-    static const uint64_t sTimeoutNs = []() -> uint64_t {
-        const char *env = getenv("NATIVE_METAL_FENCE_WAIT_TIMEOUT_MS");
-        if (env && env[0] != '\0') {
-            char *endp = nullptr;
-            unsigned long long ms = strtoull(env, &endp, 10);
-            if (endp && endp != env && ms > 0ULL) {
-                if (ms < 1000ULL) ms = 1000ULL;
-                if (ms > 120000ULL) ms = 120000ULL;
-                return ms * 1000000ULL;
-            }
-        }
-        return kNMV2FenceWaitTimeoutNs;
-    }();
-    return sTimeoutNs;
+    const uint64_t t = nm_v2_cfg()->fence_wait_timeout_ns;
+    return t ? t : kNMV2FenceWaitTimeoutNs;
 }
 
 #if !defined(NM_V2_NO_AIR_COMPILER) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
@@ -508,12 +494,7 @@ static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
 }
 
 static inline int nm_v2_volatile_backing_purge_env(void) {
-    static const int sEnv = []() {
-        const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
-        if (!e || e[0] == '\0') return -1;
-        return (e[0] != '0') ? 1 : 0;
-    }();
-    return sEnv;
+    return (int)nm_v2_cfg()->volatile_purge_env;
 }
 static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
     const int e = nm_v2_volatile_backing_purge_env();
@@ -523,32 +504,26 @@ static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
 
 // iceland A840 feature switches (Batch 1): each feature is ON by default only on gen8
 // (A830/A840, nm_chip_is_gen8) and =0 turns it off; on A7XX every feature stays off exactly
-// as before, whatever the variable says. Each variable is read once per process (-1 = unset),
-// following the 0052 volatile-purge pattern above.
-#define NM_V2_A840_FEATURE_ENV(NAME, VAR)                                                     \
-    static inline int nm_v2_a840_##NAME##_env(void) {                                           \
-        static const int sEnv = []() {                                                          \
-            const char *e = getenv(VAR);                                                        \
-            if (!e || e[0] == '\0') return -1;                                                  \
-            return (e[0] != '0') ? 1 : 0;                                                       \
-        }();                                                                                    \
-        return sEnv;                                                                            \
-    }                                                                                           \
-    static inline BOOL nm_v2_a840_##NAME##_enabled(uint32_t chip_id) {                          \
-        if (nm_chip_is_gen8(chip_id) == 0) return NO;                                           \
-        return nm_v2_a840_##NAME##_env() != 0 ? YES : NO;                                       \
+// as before, whatever the variable says. Parsed once in NMV2Config (-1 = unset).
+#define NM_V2_A840_FEATURE_CFG(NAME, FIELD)                                                   \
+    static inline int nm_v2_a840_##NAME##_env(void) {                                         \
+        return (int)nm_v2_cfg()->FIELD;                                                       \
+    }                                                                                         \
+    static inline BOOL nm_v2_a840_##NAME##_enabled(uint32_t chip_id) {                        \
+        if (nm_chip_is_gen8(chip_id) == 0) return NO;                                         \
+        return nm_v2_a840_##NAME##_env() != 0 ? YES : NO;                                     \
     }
-NM_V2_A840_FEATURE_ENV(d24s8, "NM_A840_D24S8")
-NM_V2_A840_FEATURE_ENV(astc, "NM_A840_ASTC")
-NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
-NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
-NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
-NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
+NM_V2_A840_FEATURE_CFG(d24s8, a840_d24s8_env)
+NM_V2_A840_FEATURE_CFG(astc, a840_astc_env)
+NM_V2_A840_FEATURE_CFG(etc2, a840_etc2_env)
+NM_V2_A840_FEATURE_CFG(xr10, a840_xr10_env)
+NM_V2_A840_FEATURE_CFG(ubwc_depth, a840_ubwc_depth_env)
+NM_V2_A840_FEATURE_CFG(ubwc_tex, a840_ubwc_tex_env)
 // Shared render-target (and depth/stencil) textures may take UBWC 4.0 on gen8 (A830/A840)
 // instead of being forced linear; replaceRegion:/getBytes: stage through GPU blit (iceland 0081).
 // NM_A840_SHARED_UBWC=0 or NM_A830_SHARED_UBWC=0 restores forced-linear creation gates.
-NM_V2_A840_FEATURE_ENV(shared_ubwc_40, "NM_A840_SHARED_UBWC")
-NM_V2_A840_FEATURE_ENV(shared_ubwc_30, "NM_A830_SHARED_UBWC")
+NM_V2_A840_FEATURE_CFG(shared_ubwc_40, a840_shared_ubwc_40_env)
+NM_V2_A840_FEATURE_CFG(shared_ubwc_30, a840_shared_ubwc_30_env)
 static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
     return nm_v2_a840_shared_ubwc_40_enabled(chip_id) && nm_v2_a840_shared_ubwc_30_enabled(chip_id);
 }
@@ -556,16 +531,16 @@ static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
 // RGBA16Float which Metal requires when supportsTextureSampleCount:8 is YES. Opt-in via NM_A840_MSAA8=1.
 static inline BOOL nm_v2_a840_msaa8_enabled(uint32_t chip_id) {
     if (nm_chip_is_gen8(chip_id) == 0) return NO;
-    const char *e = getenv("NM_A840_MSAA8");
-    if (e && e[0] != '\0') return (strcmp(e, "0") != 0) ? YES : NO;
+    const int8_t e = nm_v2_config_a840_msaa8_env();
+    if (e >= 0) return e ? YES : NO;
     return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
 }
 // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
 // read-once pattern (on by default on gen8, =0 restores the answers/behaviour at 24f03b2).
-NM_V2_A840_FEATURE_ENV(yuv, "NM_A840_YUV")
-NM_V2_A840_FEATURE_ENV(workingset, "NM_A840_WORKINGSET")
-NM_V2_A840_FEATURE_ENV(border, "NM_A840_BORDER")
-#undef NM_V2_A840_FEATURE_ENV
+NM_V2_A840_FEATURE_CFG(yuv, a840_yuv_env)
+NM_V2_A840_FEATURE_CFG(workingset, a840_workingset_env)
+NM_V2_A840_FEATURE_CFG(border, a840_border_env)
+#undef NM_V2_A840_FEATURE_CFG
 
 // iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
 // formats of at most 64bpp (Mesa tu_formats.cc:654-657: CHIP >= A7XX and blocksizebits <= 64;
@@ -684,9 +659,9 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 // NATIVE_METAL_SINGLE_SAMPLE=0 turns it off there (real 2x/4x MSAA). Other chips keep upstream's opt-in.
 // Read on every call, as upstream does (the runtime test changes it between parts).
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
-    const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    if (env == nullptr || env[0] == '\0') return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
-    return (strcmp(env, "0") != 0) ? YES : NO;
+    const int8_t env = nm_v2_config_single_sample_env();
+    if (env < 0) return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
+    return env ? YES : NO;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
     const NSUInteger s = requested ? requested : 1;
@@ -775,11 +750,7 @@ NMV2_PRIVATE void nm_v2_trace_sample_surface(const char *tag, uint32_t iosurface
                                              uint32_t width, uint32_t height, uint32_t bpr,
                                              uint32_t fmt, const char *ctx);
 static inline bool nm_v2_disable_ss6_indirect_consts(void) {
-    static const bool sDisabled = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_SS6_INDIRECT_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sDisabled;
+    return nm_v2_cfg()->disable_ss6_indirect_consts;
 }
 NMV2_PRIVATE os_log_t nm_v2_os_log(void);
 NMV2_PRIVATE void nm_v2_oslog_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -840,11 +811,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
     // Cyberpunk 2077's max-spill compute shaders) and 192 MiB on tighter-RAM systems, with an
     // optional NATIVE_METAL_MAX_PVTMEM_MIB override.
     static const uint64_t kNMV2MaxPvtMemBoBytes = []() -> uint64_t {
-        const char *e = getenv("NATIVE_METAL_MAX_PVTMEM_MIB");
-        if (e && e[0]) {
-            const unsigned long long mib = strtoull(e, nullptr, 10);
-            if (mib >= 32ULL && mib <= 512ULL) return mib * 1024ULL * 1024ULL;
-        }
+        const uint64_t mib = nm_v2_cfg()->max_pvtmem_mib;
+        if (mib >= 32ULL && mib <= 512ULL) return mib * 1024ULL * 1024ULL;
         const uint64_t physBytes = (uint64_t)[NSProcessInfo processInfo].physicalMemory;
         const uint64_t defaultMib = (physBytes >= (10ULL << 30)) ? 256ULL : 192ULL;
         return defaultMib * 1024ULL * 1024ULL;
@@ -2056,8 +2024,8 @@ static inline NSUInteger nm_v2_iosurface_idle_max_count(void) {
 // layer. Live A/B (2026-12-19): ALLOW_RO=0 for WindowServer eliminated the blocks in 10/10 hover frames. Default
 // RO off on A830; other chips keep the R9 default. Env override still wins (=1 force on, =0 force off).
 static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
-    const char *env = getenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
-    if (env && env[0] != '\0') return !(env[0] == '0');
+    const int8_t env = nm_v2_config_iosurface_allow_ro_env();
+    if (env >= 0) return env ? YES : NO;
     const uint32_t chip = nm_v2_desc_chip();
     // A830 only (gen1): cross-process handed-off layers are misjudged by nm_v2_iosurface_has_external_owner()
     // (useCount=0, single local ref) and rejected from the idle cache every frame; the RO import then samples a
@@ -4029,23 +3997,15 @@ static inline BOOL nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t he
 }
 
 static inline BOOL nm_v2_diag_sky_enabled() {
-    static const BOOL sEnabled = []() {
-        const char *e = getenv("NATIVE_METAL_DIAG_SKY");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    return sEnabled;
+    return nm_v2_cfg()->diag_sky ? YES : NO;
 }
 
 // NM_A840_UBWC_DEPTH for heap depth textures (mirrors the owned path in
 // newTextureWithDescriptor:): D16/D32F only — D32F+S8 keeps its separate-stencil TILED_6_3
 // plane (Mesa tu_image.cc:773-775).
 static inline BOOL nm_v2_heap_depth_wants_ubwc(uint16_t fmt, uint32_t chip_id) {
-    static const BOOL sDisable = []() {
-        const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
-        const char *e2 = getenv("NATIVE_METAL_DISABLE_UBWC");
-        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
-                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
-    }();
+    const NMV2RuntimeConfig *cfg = nm_v2_cfg();
+    const BOOL sDisable = (cfg->disable_heap_ubwc || cfg->disable_ubwc) ? YES : NO;
     return !sDisable && nm_v2_chip_uses_ubwc4(chip_id) &&
            nm_v2_is_depth_ubwc_format(fmt) && nm_v2_a840_ubwc_depth_enabled(chip_id);
 }

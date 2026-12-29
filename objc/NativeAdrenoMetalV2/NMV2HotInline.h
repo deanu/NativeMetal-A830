@@ -585,24 +585,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
                                                         NSUInteger slices,
                                                         uint32_t chip_id,
                                                         uint32_t a830Layouts) {
-    static const BOOL sDisableHeapTiled = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    static const BOOL sDisableHeapUbwc = []() {
-        const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
-        const char *e2 = getenv("NATIVE_METAL_DISABLE_UBWC");
-        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
-                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
-    }();
-    static const BOOL sDisableHeapStorageUbwc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    static const BOOL sDisableHeapCsOnlyUbwc = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
+    const NMV2RuntimeConfig *cfg = nm_v2_cfg();
+    const BOOL sDisableHeapTiled = cfg->disable_heap_tiled ? YES : NO;
+    const BOOL sDisableHeapUbwc = (cfg->disable_heap_ubwc || cfg->disable_ubwc) ? YES : NO;
+    const BOOL sDisableHeapStorageUbwc = cfg->disable_heap_storage_ubwc ? YES : NO;
+    const BOOL sDisableHeapCsOnlyUbwc = cfg->disable_heap_cs_only_ubwc ? YES : NO;
     if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
         return NM_LAYOUT_LINEAR;
     }

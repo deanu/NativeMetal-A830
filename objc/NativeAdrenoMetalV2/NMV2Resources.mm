@@ -1882,10 +1882,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 static id<MTLBuffer> nm_stage_buffer(NMV2DeviceState *st, id<MTLDevice> device,
                                      size_t bytes, bool readback, uint64_t &epoch) {
-    static const bool enabled = [] {
-        const char *v = getenv("NM_A830_STAGE_CACHE");
-        return v && !strcmp(v, "1");
-    }();
+    const bool enabled = nm_v2_cfg()->stage_cache_enabled;
     if (enabled && st && bytes <= kNMV2SmallBufMaxAllocBytes) {
         id<MTLBuffer> cached;
         NMV2_LOCK_RAW(st->_smallBufLock) {
@@ -2423,10 +2420,7 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
         }
     } pinGuard{self, &pinTransferred};
     const uint16_t parentFmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
-    static const BOOL sEnableD32FS8Views = []() {
-        const char *v = getenv("NATIVE_METAL_ENABLE_D32FS8_VIEWS");
-        return (!v || !v[0] || v[0] != '0') ? YES : NO;
-    }();
+    const BOOL sEnableD32FS8Views = nm_v2_cfg()->enable_d32fs8_views ? YES : NO;
     const BOOL isX32Stencil8View =
         (sEnableD32FS8Views &&
          (uint64_t)pixelFormat == 261ULL /* MTLPixelFormatX32_Stencil8 */ &&
@@ -3302,10 +3296,7 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLBuffer> stage, bool readb
     tex->_hwSampleCount = (uint32_t)sampleCount;
     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
     if (!isDepthStencil && (layout == NM_LAYOUT_UBWC_4 || layout == NM_LAYOUT_TILED_6_3)) {
-        static const BOOL sLogHeapUbwc = []() {
-            const char *e = getenv("NATIVE_METAL_LOG_FAST_SYNC");
-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-        }();
+        const BOOL sLogHeapUbwc = nm_v2_cfg()->log_fast_sync ? YES : NO;
         if (sLogHeapUbwc) {
             static std::atomic<uint64_t> g_heap_ubwc{0};
             static std::atomic<uint64_t> g_heap_tiled{0};

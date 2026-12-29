@@ -2462,11 +2462,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         _lastFsBindlessPso = _pipeline;
     }
     if (preparedVertexBuffers) _vertexBuffersDirty = NO;
-    static const bool sLogDraws = []() {
-        const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (sLogDraws) {
+    if (nm_v2_cfg()->log_all_submits) {
         nm_v2_diag_logf("DRAW-STATE vsVa=0x%llx fsVa=0x%llx vsUbo=0x%x fsUbo=0x%x vsRw=0x%x fsRw=0x%x tier2=%d descSet1=%d",
                         (unsigned long long)_pipeline->_vsRes.gpu_va,
                         (unsigned long long)_pipeline->_fsRes.gpu_va,
@@ -2636,10 +2632,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     // R14-2 fast-path: consecutive pure indexed draws with zero dirty render state (e.g. Sodium
     // `glMultiDrawElementsBaseVertex`) batch inline into `_pendingIndexedDraws[64]`, avoiding 4 KiB
     // stack zero-init and per-draw FFI mutex lock/unlock!
-    static const bool sLogDrawsFast = []() {
-        const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
+    const bool sLogDrawsFast = nm_v2_cfg()->log_all_submits;
     if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
@@ -3204,11 +3197,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         if (rc != NM_V2_OK) {
             [self _recordError:rc message:@"nm_v2_batch_end_render_pass failed"];
         } else if (_savedPass.rp.sample_count > 1) {
-            static const bool logMsaa = [] {
-                const char *v = getenv("NM_V2_LOG_MSAA_PASS");
-                return v && strcmp(v, "1") == 0;
-            }();
-            if (logMsaa) {
+            if (nm_v2_cfg()->log_msaa_pass) {
                 const auto &rp = _savedPass.rp;
                 auto describe = [](NMV2Texture *t) -> NSString * {
                     if (!t) return @"none";
