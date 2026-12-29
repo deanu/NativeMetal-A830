@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
-# Sourced by build-bundle and test-a830-compiler. All paths relative to the checkout.
+# Sourced by build-bundle, build-air-service-cross, build-mesa-arm64e-cross,
+# and test-a830-compiler. All paths relative to the checkout.
+# Note: MESA_BASE / MESA_TREE pin the NIR+IR3 compiler static libraries
+# (1b7dfc3d / b7eb8787), distinct from tools/verify_mesa_pin.py which pins
+# the upstream PM4 register XML headers (85fda3b3).
 MESA_BASE=1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49
 MESA_TREE=b7eb8787f9d499670539a56cf22f57748a579eae
 MESA_OPTIONS=(--wrap-mode=nodownload -Dbuildtype=release -Db_ndebug=true
@@ -24,6 +28,31 @@ PM4_SOURCES=(cpp/pm4-a{740,830,8xx}/src/*.cpp)
 PM4_FLAGS=(-Ischema/include -Icpp/pm4-a740/include -Icpp/pm4-a830/include
     -Icpp/pm4-a8xx/include -Icpp/pm4-a740/third_party/mesa-registers/generated)
 AIR_SOURCES=(cpp/air-to-nir/src/*.cpp cpp/compiler-shim/src/compiler_shim.cpp)
+
+mesa_patches_hash() {
+    sha256sum patches/00[0-9][0-9]-*.patch | sha256sum | cut -c1-12
+}
+
+verify_prebuilt_mesa_patches() {
+    local mesa_root=$1 expected got patch
+    if [[ -f "$mesa_root/mesa-patches.sha256" ]]; then
+        expected=$(sha256sum patches/00[0-9][0-9]-*.patch)
+        got=$(cat "$mesa_root/mesa-patches.sha256")
+        if [[ "$expected" != "$got" ]]; then
+            echo "FAIL: prebuilt Mesa patch manifest mismatch in $mesa_root/mesa-patches.sha256" >&2
+            return 1
+        fi
+        return 0
+    fi
+    # Fallback for legacy prebuilt trees without mesa-patches.sha256:
+    # verify every active patch is reverse-applicable on $mesa_root/src.
+    for patch in patches/00[0-9][0-9]-*.patch; do
+        if ! (cd "$mesa_root/src" && git apply --check -R "$OLDPWD/$patch" >/dev/null 2>&1); then
+            echo "FAIL: prebuilt Mesa $mesa_root/src is missing patch $patch" >&2
+            return 1
+        fi
+    done
+}
 
 prepare_mesa() {
     local src=$1 build=$2 patch target

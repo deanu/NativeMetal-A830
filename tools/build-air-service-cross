@@ -16,6 +16,9 @@ test -d "$mesa/src"
 test -f "$pac"
 source tools/a830-build-config
 for lib in "${MESA_TARGETS[@]}"; do test -s "$mesa/build/$lib"; done
+if [[ "${NM_ALLOW_STALE_PREBUILT_MESA:-0}" != "1" ]]; then
+    verify_prebuilt_mesa_patches "$mesa"
+fi
 if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
     echo "Use a clean committed tree" >&2
     exit 1
@@ -25,7 +28,8 @@ out=$(realpath -e "$1")
 export CARGO_TARGET_DIR=$out/cargo-target
 air_tree=$(git rev-parse HEAD:cpp/air-to-nir HEAD:cpp/compiler-shim HEAD:schema/include HEAD:patches HEAD:tools/a830-build-config | sha256sum | cut -c1-40)
 tag=$(printf '%s %s\n' "$air_tree" "$MESA_TREE" | sha256sum | cut -c1-12)
-printf 'commit=%s\nmesa=%s\ntag=%s\nmode=%s\n' "$(git rev-parse HEAD)" "$MESA_TREE" "$tag" "$6" >"$out/build.txt"
+mesa_patches=$(mesa_patches_hash)
+printf 'commit=%s\nmesa=%s\nmesa_patches=%s\ntag=%s\nmode=%s\n' "$(git rev-parse HEAD)" "$MESA_TREE" "$mesa_patches" "$tag" "$6" >"$out/build.txt"
 MACOSX_DEPLOYMENT_TARGET=27.0 cargo +nightly build --locked --release -Z build-std \
     --target arm64e-apple-darwin -p native-metal-v2-ffi --features gpu-abi-v16
 docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/out \

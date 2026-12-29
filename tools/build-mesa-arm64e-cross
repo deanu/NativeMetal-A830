@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Reproducible offline cross-build of arm64e Mesa static compiler libraries
+# from the locked MESA_TREE + patches/00[0-9][0-9]-*.patch. Never writes to inputs.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 4 || $(id -u) == 0 ]]; then
+    echo "usage (non-root): $0 NEW_OUTPUT MESA_GIT_REPO SDK IMAGE" >&2
+    exit 2
+fi
+repo=$(realpath -e "$2")
+sdk=$(realpath -e "$3")
+image=$4
+test -d "$sdk/System/Library/Frameworks"
+source tools/a830-build-config
+got_tree=$(git -C "$repo" rev-parse --verify "${MESA_BASE}^{tree}" 2>/dev/null || git -C "$repo" rev-parse --verify "$MESA_TREE")
+if [[ "$got_tree" != "$MESA_TREE" ]]; then
+    echo "FAIL: Mesa repo tree $got_tree != expected $MESA_TREE" >&2
+    exit 1
+fi
+mkdir -p "$1"
+out=$(realpath -e "$1")
+if [[ -e "$out/src" || -e "$out/build" ]]; then
+    echo "FAIL: $out already contains src or build; use a fresh output directory" >&2
+    exit 1
+fi
+mkdir -p "$out/src" "$out/build"
+git -C "$repo" archive "$MESA_TREE" | tar -x -C "$out/src"
+for patch in patches/00[0-9][0-9]-*.patch; do
+    git -C "$out/src" apply "$PWD/$patch"
+done
+sha256sum patches/00[0-9][0-9]-*.patch >"$out/mesa-patches.sha256"
+
+cat >"$out/arm64e.ini" <<'EOF'
+[binaries]
+c = ['/usr/lib/llvm-21/bin/clang']
+cpp = ['/usr/lib/llvm-21/bin/clang++']
+objc = ['/usr/lib/llvm-21/bin/clang']
+objcpp = ['/usr/lib/llvm-21/bin/clang++']
+ar = '/usr/lib/llvm-21/bin/llvm-ar'
+strip = '/usr/lib/llvm-21/bin/llvm-strip'
+pkg-config = '/usr/bin/false'
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk']
+c_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+cpp_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk']
+cpp_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+objc_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk']
+objc_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+objcpp_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk']
+objcpp_link_args = ['-target', 'arm64e-apple-macos27.0', '-isysroot', '/sdk', '--ld-path=/opt/apple-toolchain/bin/aarch64-apple-darwin-ld']
+EOF
+
+docker run --rm -i --network none --user "$(id -u):$(id -g)" -e HOME=/out \
+    -e PYTHONDONTWRITEBYTECODE=1 -w /src \
+    --mount "type=bind,src=$PWD,dst=/src,readonly" \
+    --mount "type=bind,src=$sdk,dst=/sdk,readonly" \
+    --mount "type=bind,src=$out,dst=/out" "$image" bash -s <<'INNER'
+set -euo pipefail
+source tools/a830-build-config
+meson setup /out/build /out/src "${MESA_OPTIONS[@]}" -Dlibunwind=disabled --cross-file=/out/arm64e.ini
+ninja -C /out/build "${MESA_TARGETS[@]}"
+for target in "${MESA_TARGETS[@]}"; do
+    test -s "/out/build/$target"
+done
+INNER
+
+(cd "$out/build" && sha256sum "${MESA_TARGETS[@]}" >"$out/mesa-libs.sha256")
+printf 'mesa_base=%s\nmesa_tree=%s\nmesa_patches=%s\nimage=%s\n' \
+    "$MESA_BASE" "$MESA_TREE" "$(mesa_patches_hash)" "$image" >"$out/manifest.txt"
+echo "PASS: built arm64e Mesa static libraries in $out"
