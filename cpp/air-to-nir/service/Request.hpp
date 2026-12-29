@@ -11,7 +11,9 @@
 
 namespace nm::service {
 static_assert(std::endian::native == std::endian::little);
-constexpr size_t maxBytes = 16u << 20;
+// Apple system MPS default.metallib archives reach 17-83 MiB (MPSImage 17M,
+// MPSCore 33M, MPSNDArray 83M); keep headroom above 83 MiB for service requests.
+constexpr size_t maxBytes = 128u << 20;
 constexpr uint32_t version = 1;
 struct Invalid {};
 
