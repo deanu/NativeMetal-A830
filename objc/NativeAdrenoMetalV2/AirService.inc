@@ -105,6 +105,18 @@ static NMAirService *nm_air_service(id device) {
     NSURL *url = [bundle URLForResource:@"compiler" withExtension:@"identity"];
     NSData *identity = url ? [NSData dataWithContentsOfURL:url] : nil;
     if (!path || identity.length != 32) return nil;
+    // MTLCompilerService's Seatbelt sandbox only permits dlopen from system bundle paths.
+    // For L1 `--driver /var/tmp/...` tests, reuse the installed plugin iff its 32-byte
+    // compiler.identity matches identically.
+    if (![path hasPrefix:@"/System/Library/Extensions/"] && ![path hasPrefix:@"/Library/GPUBundles/"]) {
+        NSString *sysDir = @"/System/Library/Extensions/NMAdrenoMetal.bundle/Contents/Resources";
+        NSData *sysId = [NSData dataWithContentsOfFile:[sysDir stringByAppendingPathComponent:@"compiler.identity"]];
+        NSString *sysLib = [sysDir stringByAppendingPathComponent:@"libNMAirCompiler.dylib"];
+        if (sysId.length == 32 && [sysId isEqualToData:identity] &&
+            [[NSFileManager defaultManager] isReadableFileAtPath:sysLib]) {
+            path = sysLib;
+        }
+    }
     dispatch_data_t target = dispatch_data_create(&chip, sizeof chip, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
     return [[MTLCompiler alloc] initWithTargetData:target cacheUUID:(const uint8_t *)identity.bytes
         pluginPath:path device:(id<MTLDevice>)self compilerFlags:flags];
