@@ -1035,7 +1035,34 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
         }
     } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
 
-    IbWriter writer(limits, std::move(out));
+    IbLimits eff_limits = limits;
+    if constexpr (nm::kPm4Gen8) {
+        bool has_compute = false;
+        bool all_compute_safe = hdr.command_count > 0u;
+        for (uint32_t i = 0; i < hdr.command_count; ++i) {
+            switch (commands[i].opcode) {
+                case NM_CMD_BIND_COMPUTE_PIPELINE:
+                case NM_CMD_SET_COMPUTE_BINDLESS:
+                case NM_CMD_DISPATCH_COMPUTE:
+                case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
+                    has_compute = true;
+                    break;
+                case NM_CMD_BARRIER:
+                case NM_CMD_WRITE_TIMESTAMP:
+                case NM_CMD_SIGNAL_FENCE:
+                case NM_CMD_WAIT_FENCE:
+                case NM_CMD_NOP:
+                    break;
+                default:
+                    all_compute_safe = false;
+                    break;
+            }
+            if (!all_compute_safe) break;
+        }
+        eff_limits.compute_only_batch = (has_compute && all_compute_safe);
+    }
+
+    IbWriter writer(eff_limits, std::move(out));
     writer.reserve_words(std::min<size_t>(
         std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 262144u));
     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {

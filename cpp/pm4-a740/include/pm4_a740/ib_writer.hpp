@@ -39,6 +39,9 @@ struct IbLimits {
     /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
     uint64_t border_table_va = 0ULL;
     uint32_t border_table_bytes = 0u;
+    // M3-2: True when the entire command batch contains only compute/barrier/timestamp/fence ops
+    // (no render passes or 2D/3D blits), allowing gen8 IB1 preamble to skip 3D-only static regs.
+    bool compute_only_batch = false;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via

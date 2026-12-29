@@ -348,7 +348,10 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
         // otherwise discard uncleaned dirty 256-byte cache lines from A2D blits / compute!).
         // iceland NMUP7 (0047): gen8 keeps f884d7e's end-of-segment clean without the invalidate
         // (Mesa tu_EndCommandBuffer); upstream bd92010 went back to clean + invalidate for the A7XX.
-        NmEmitStatus st = emit_a740_barrier(true, !nm::kPm4Gen8, true);
+        // M3-2: A strictly compute-only gen8 batch never touches CCU color/depth or resolve caches,
+        // so skip CCU_CLEAN_* while keeping UCHE CACHE_CLEAN + WAIT_MEM_WRITES + WFI.
+        const bool clean_ccu = !(nm::kPm4Gen8 && limits_.compute_only_batch);
+        NmEmitStatus st = emit_a740_barrier(true, !nm::kPm4Gen8, clean_ccu);
         if (st != NM_EMIT_OK) return st;
     }
     segment_open_ = false;
@@ -1646,6 +1649,72 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         const uint32_t word = static_cast<uint32_t>(w0.value);
         return emit_pkt7(CP_EVENT_WRITE7, &word, 1);
     };
+
+    if constexpr (nm::kPm4Gen8) {
+        if (limits_.compute_only_batch) {
+            // M3-2: Lightweight gen8 compute-only IB1 static init. Skips 3D-only GRAS/RB/VPC/PC/VFD
+            // registers and CCU/LRZ invalidates (~320 dwords saved) while keeping UCHE invalidate,
+            // compute SP_UPDATE_CNTL, compute-relevant SP/TPL1 static state, and BR thread handoff.
+            NmEmitStatus st = emit_ev7(CACHE_INVALIDATE7);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
+            st = emit_reg32(SP_UPDATE_CNTL(
+                NM_PM4_CHIP,
+                .cs_state = true,
+                .cs_uav = true,
+                .cs_shared_const = true,
+                .cs_bindless = 0xFFu,
+            ));
+            if (st != NM_EMIT_OK) return st;
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+
+            static constexpr uint32_t kA8xxComputeMagic[][2] = {
+                {REG_A7XX_SP_UNKNOWN_AB01, 0u},
+                {REG_A7XX_SP_HLSQ_MODE_CNTL, 0u},
+                {REG_A8XX_SP_UNKNOWN_AB23, 0u},
+            };
+            for (const auto &rv : kA8xxComputeMagic) {
+                st = emit_pkt4(rv[0], &rv[1], 1);
+                if (st != NM_EMIT_OK) return st;
+            }
+            const struct fd_reg_pair cs_static[] = {
+                A6XX_SP_PERFCTR_SHADER_MASK(.dword = 0x3fu),
+                A6XX_SP_UNKNOWN_A9A8(.dword = 0u),
+                A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL,
+                                  .shared_consts_enable = false),
+                TPL1_MODE_CNTL(
+                    NM_PM4_CHIP,
+                    .isammode = ISAMMODE_GL,
+                    .texcoordroundmode = COORD_TRUNCATE,
+                    .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+                    .destdatatypeoverride = true,
+                    .clamp_disable = true,
+                ),
+                SP_REG_PROG_ID_3(NM_PM4_CHIP, .dword = 0xfcu),
+            };
+            for (const auto &r : cs_static) {
+                st = emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
+            if (limits_.border_table_va != 0ULL) {
+                const uint32_t base_words[2] = {
+                    static_cast<uint32_t>(limits_.border_table_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(limits_.border_table_va >> 32u),
+                };
+                st = emit_pkt4(REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, base_words, 2u);
+                if (st != NM_EMIT_OK) return st;
+            }
+            const uint32_t br_only = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                                     CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+            st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+            if (st != NM_EMIT_OK) return st;
+            hw_3d_init_emitted_ = true;
+            return NM_EMIT_OK;
+        }
+    }
 
     // 1. Invalidate CCU/LRZ/UCHE + reset SP stage/bindless caches + WFI
     //    (Mesa fd6_emit.cc:1116-1140, tu_cmd_buffer.cc:2468-2489, golden sub9.txt:9-31).
