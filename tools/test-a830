@@ -20,6 +20,8 @@ dir=$(mktemp -d)
     objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp -o "$dir/nm_shcache_files_test"
 "${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp -o "$dir/nm_ws_capture_skip_test"
+"${CXX:-c++}" -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -pthread objc/NativeAdrenoMetalV2/tests/nm_air_prewarm_test.cpp -o "$dir/nm_air_prewarm_test"
 cd "$dir"
 ./scanout
 echo "PASS: scanout view layout"
@@ -28,4 +30,5 @@ echo "PASS: scanout view layout"
 ./nm_border_color_test
 ./nm_shcache_files_test
 ./nm_ws_capture_skip_test
+./nm_air_prewarm_test
 ./test

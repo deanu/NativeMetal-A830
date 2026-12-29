@@ -1082,6 +1082,7 @@ struct AirLinkedCompileBundle {
 #include "AirService.inc"
 NMV2_PRIVATE bool nm_v2_air_service_is_enabled(void) { return nm_air_service_enabled(); }
 NMV2_PRIVATE Class nm_v2_air_device_callbacks_class(void) { return NMAirDeviceCallbacks.class; }
+NMV2_PRIVATE void nm_v2_air_service_prewarm(id device) { nm_air_service_prewarm(device); }
 #endif
 
 // Compile an NMV2Function from its raw AIR metallib bytes (or standalone stitched graph) + optional

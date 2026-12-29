@@ -2,6 +2,7 @@
 // Included by NativeAdrenoMetalV2.mm only in service builds.
 #include "../../cpp/air-to-nir/service/Request.hpp"
 #include "../../cpp/air-to-nir/service/Reply.hpp"
+#include "nm_air_prewarm.h"
 
 @interface MTLCompiler : NSObject
 - (instancetype)initWithTargetData:(dispatch_data_t)data cacheUUID:(const uint8_t *)identity
@@ -63,6 +64,7 @@ static constexpr NSUInteger nmAirFlags = (1u << 3) | (1u << 4) | (1u << 8);
     id<MTLFunction> _entries[kNmAirMaxWorkers];
     uint32_t _slotCount;
     uint32_t _freeSlotMask;
+    NmAirPrewarmState _prewarm;
 }
 @end
 @implementation NMAirService
@@ -323,3 +325,86 @@ static NmAirStatus nm_air_remote_compile(id device, uint32_t chip, const NmAirCo
                         slotIdx, (size_t)payload.length, (size_t)reply.length);
     return NM_AIR_OK;
 } catch (...) { return NM_AIR_ERR_BACKEND_UNAVAILABLE; }
+
+// Background async prewarm triggered after NMV2Device init (M6-2).
+// Warms MTLCompiler creation, headerless nm_air_req0..3 transport library, XPC
+// connection spawn, and dlopen(libNMAirCompiler.dylib) + MTLCompilerCreate() on a
+// low-priority queue without blocking MTLCreateSystemDefaultDevice() or allocating
+// Mesa/LLVM heap for processes that never compile a shader.
+static void nm_air_service_prewarm(id device) {
+    if (!device) return;
+    const uint32_t chip = nm_v2_device_chip_id(device);
+    if (!nm_air_prewarm_should_schedule(nm_air_service_enabled(),
+                                        nm_v2_cfg()->air_service_prewarm,
+                                        chip,
+#ifdef NM_V2_HOST_TEST
+                                        true
+#else
+                                        false
+#endif
+                                        )) {
+        return;
+    }
+    NMAirService *s = nm_air_service(device);
+    if (!s || !s->_prewarm.try_schedule()) return;
+    __weak id weakDev = device;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            id strongDev = weakDev;
+            if (!strongDev) {
+                s->_prewarm.mark_skipped();
+                return;
+            }
+            bool alreadyReady = false;
+            @synchronized (s) {
+                alreadyReady = (s->_compiler != nil);
+            }
+            if (!s->_prewarm.try_begin(alreadyReady)) return;
+            // Non-blocking slot acquire: if all worker slots are already occupied by
+            // foreground compiles, bail immediately so real compiles never wait.
+            if (dispatch_semaphore_wait(s->_available, DISPATCH_TIME_NOW) != 0) {
+                s->_prewarm.finish(false);
+                return;
+            }
+            uint32_t slotIdx = 0u;
+            bool gotSlot = false;
+            @synchronized (s) {
+                if (s->_compiler == nil && s->_freeSlotMask != 0u) {
+                    slotIdx = (uint32_t)__builtin_ctz(s->_freeSlotMask);
+                    s->_freeSlotMask &= ~(1u << slotIdx);
+                    gotSlot = true;
+                }
+            }
+            if (!gotSlot) {
+                dispatch_semaphore_signal(s->_available);
+                s->_prewarm.finish(false);
+                return;
+            }
+            bool warmed = false;
+            @try {
+                // 4-byte non-matching ping: reaches Plugin.cpp after XPC spawn and
+                // dlopen(libNMAirCompiler.dylib), then returns "Rejected NM AIR request"
+                // cleanly before nm_air_compiler_create().
+                static const uint8_t kPing[4] = {0u, 0u, 0u, 0u};
+                NSData *ping = [NSData dataWithBytesNoCopy:(void *)kPing
+                                                    length:sizeof(kPing)
+                                              freeWhenDone:NO];
+                NSError *err = nil;
+                MTLCompiler *used = nil;
+                (void)nm_air_service_request(s, strongDev, slotIdx, ping, &used, &err);
+                warmed = (used != nil && nm_air_is_plugin_diagnostic(err));
+                if (nm_v2_diag_trace_enabled()) {
+                    nm_v2_diag_logf("air-service prewarm done slot=%u warmed=%d err=%s",
+                                    slotIdx, warmed ? 1 : 0,
+                                    err.localizedDescription.UTF8String ?: "nil");
+                }
+            } @catch (NSException *) {
+                warmed = false;
+            } @finally {
+                @synchronized (s) { s->_freeSlotMask |= (1u << slotIdx); }
+                dispatch_semaphore_signal(s->_available);
+                s->_prewarm.finish(warmed);
+            }
+        }
+    });
+}

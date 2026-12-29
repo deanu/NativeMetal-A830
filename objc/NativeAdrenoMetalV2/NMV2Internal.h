@@ -4164,6 +4164,7 @@ static inline void nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Tex
 #if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
 NMV2_PRIVATE bool nm_v2_air_service_is_enabled(void);
 NMV2_PRIVATE Class nm_v2_air_device_callbacks_class(void);
+NMV2_PRIVATE void nm_v2_air_service_prewarm(id device);
 #endif
 
 NMV2_PRIVATE NMV2TransientBO *nm_v2_alloc_transient_bo_ex(id<MTLDevice> device, uint16_t kind,

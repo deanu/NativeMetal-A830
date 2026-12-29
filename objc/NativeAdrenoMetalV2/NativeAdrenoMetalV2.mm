@@ -14925,6 +14925,9 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
             expected, (__bridge void *)deviceObj, std::memory_order_release, std::memory_order_relaxed);
     }
     nm_v2_fill_base_limits(deviceObj);
+#if NM_V2_HAS_AIR_CACHE && defined(NM_ENABLE_AIR_SERVICE)
+    nm_v2_air_service_prewarm(deviceObj);
+#endif
     return deviceObj;
 }
 

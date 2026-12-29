@@ -48,6 +48,7 @@ typedef struct NMV2RuntimeConfig {
     bool force_sysmem_env;               // NATIVE_METAL_FORCE_SYSMEM (default: false)
     bool force_publish;                  // NATIVE_ADRENO_METAL_FORCE_PUBLISH (default: false)
     bool air_service_env;                // NM_A830_AIR_SERVICE (default: false)
+    bool air_service_prewarm;            // NM_A830_AIR_SERVICE_PREWARM (default: true; =0 disables)
     bool gcd_completion;                 // NM_V2_GCD_COMPLETION (default: false)
     bool disable_inline_commit;          // NM_V2_DISABLE_INLINE_COMMIT (default: false)
     bool gl_async_commit;                // NM_V2_GL_ASYNC_COMMIT (default: false)

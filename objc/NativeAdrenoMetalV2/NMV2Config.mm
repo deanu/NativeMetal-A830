@@ -227,6 +227,12 @@ static void nm_v2_config_populate(void) {
     c.air_service_env = nm_v2_env_is_exact_one("NM_A830_AIR_SERVICE");
     if (c.air_service_env) nm_v2_append_override(pos, overrides, "air_service=1");
 
+    {
+        const char *e = getenv("NM_A830_AIR_SERVICE_PREWARM");
+        c.air_service_prewarm = !(e && e[0] == '0' && e[1] == '\0');
+        if (!c.air_service_prewarm) nm_v2_append_override(pos, overrides, "air_service_prewarm=0");
+    }
+
     c.gcd_completion = nm_v2_env_is_one("NM_V2_GCD_COMPLETION");
     if (c.gcd_completion) nm_v2_append_override(pos, overrides, "gcd_completion=1");
 
