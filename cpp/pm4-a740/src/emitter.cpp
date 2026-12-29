@@ -906,6 +906,30 @@ NmEmitStatus emit_a8xx_gmem_bin_preamble(IbWriter &writer,
             const uint32_t one = 1u;
             st = pre.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &one, 1);
             if (st != NM_EMIT_OK) return st;
+        } else if (limits.vsc_bo_va != 0ULL) {
+            // Under A830 L1 SKIP_SAVE_RESTORE preemption, Ring 0 (WindowServer) can preempt
+            // Ring 1 between GMEM tiles and clobber CP VSC pseudo-registers. Per-tile
+            // emit_gmem_tile_begin only emits CP_SET_BIN_DATA5_OFFSET (relative to these
+            // pseudo-registers), so restore all 3 VSC bases and VPC_SO_OVERRIDE here (0%
+            // overhead on non-preempted tiles).
+            const uint64_t prim_base = limits.vsc_bo_va + NM_A740_VSC_PRIM_OFFSET;
+            const uint64_t draw_base = limits.vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
+            const uint64_t size_base = limits.vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
+            const uint32_t pseudo_pkt[9] = {
+                A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
+                static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
+                static_cast<uint32_t>((draw_base >> 32u) & 0xFFFFFFFFu),
+                A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE),
+                static_cast<uint32_t>(size_base & 0xFFFFFFFFu),
+                static_cast<uint32_t>((size_base >> 32u) & 0xFFFFFFFFu),
+                A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE),
+                static_cast<uint32_t>(prim_base & 0xFFFFFFFFu),
+                static_cast<uint32_t>((prim_base >> 32u) & 0xFFFFFFFFu),
+            };
+            st = pre.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
+            if (st != NM_EMIT_OK) return st;
+            st = pre.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
+            if (st != NM_EMIT_OK) return st;
         }
         st = pre.emit_a8xx_ccu_vpc(true, true);
         if (st != NM_EMIT_OK) return st;

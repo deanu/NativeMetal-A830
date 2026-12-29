@@ -85,6 +85,7 @@
 
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
+#include "pm4_a740/gmem_a740.h"
 #include "pm4_a740/mesa_a740_regs.hpp"  // packet and event numbers (adreno_pm4.xml.h)
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
@@ -1642,6 +1643,58 @@ void test_a830_msaa() {
                 nm_pm4_a8xx_release_borrowed();
             }
         }
+    }
+
+    // A830 HW VSC + L1 SKIP_SAVE_RESTORE preemption: BIN_PREAMBLE must restore all 3 VSC
+    // CP_SET_PSEUDO_REG bases and VPC_SO_OVERRIDE(disable=true) so a Ring 0 preemption between
+    // GMEM tiles cannot clobber CP_SET_BIN_DATA5_OFFSET on subsequent tiles.
+    {
+        Pass vsc_pass{NM_RENDER_MODE_GMEM, 2880u, 1440u, 18u, NM_LOAD_ACTION_CLEAR};
+        vsc_pass.msaa = true;
+        const auto b = make_batch(vsc_pass);
+        auto cfg = live_cfg(NM_ADRENO830_CHIP_ID);
+        constexpr uint64_t kVscVa = 0x38000000ULL;
+        cfg.vsc_bo_va = kVscVa;
+        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+        NmPm4SegmentedResult r{};
+        const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(b.data(), b.size(), kAsGen, &cfg, &r);
+        CHECK(rc == NM_EMIT_OK && r.segment_count == 1u, "HW VSC BIN_PREAMBLE emit failed");
+        if (rc == NM_EMIT_OK && r.segment_count == 1u) {
+            const uint32_t amble_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_AMBLE), 3u);
+            const uint32_t pseudo_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_PSEUDO_REG), 9u);
+            const auto want_so = VPC_SO_OVERRIDE(A8XX, .disable = true);
+            bool found_vsc_amble = false;
+            bool has_pseudo = false;
+            bool has_so_disable = false;
+            for (uint32_t i = 0; i < r.ib2_patch_count; ++i) {
+                const auto &p = r.ib2_patches[i];
+                if (p.ib1_word_offset == 0u || p.ib1_word_offset + 2u >= r.word_count) continue;
+                if (r.words[p.ib1_word_offset - 1u] != amble_hdr) continue;
+                found_vsc_amble = true;
+                std::vector<uint32_t> amble_words(
+                    r.ib2_words + p.ib2_word_offset,
+                    r.ib2_words + p.ib2_word_offset + p.ib2_word_count);
+                for (size_t k = 0; k + 9u < amble_words.size(); ++k) {
+                    if (amble_words[k] == pseudo_hdr &&
+                        amble_words[k + 1u] == A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE) &&
+                        amble_words[k + 2u] == static_cast<uint32_t>((kVscVa + NM_A740_VSC_DRAW_OFFSET) & 0xFFFFFFFFu) &&
+                        amble_words[k + 4u] == A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_SIZE_BASE) &&
+                        amble_words[k + 5u] == static_cast<uint32_t>((kVscVa + NM_A740_VSC_SIZE_OFFSET) & 0xFFFFFFFFu) &&
+                        amble_words[k + 7u] == A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_PRIM_BASE) &&
+                        amble_words[k + 8u] == static_cast<uint32_t>((kVscVa + NM_A740_VSC_PRIM_OFFSET) & 0xFFFFFFFFu)) {
+                        has_pseudo = true;
+                        break;
+                    }
+                }
+                for (auto [ar, av] : reg_writes(amble_words)) {
+                    if (ar == want_so.reg && av == static_cast<uint32_t>(want_so.value)) has_so_disable = true;
+                }
+            }
+            CHECK(found_vsc_amble, "HW VSC GMEM pass missing BIN_PREAMBLE");
+            CHECK(has_pseudo, "HW VSC BIN_PREAMBLE missing CP_SET_PSEUDO_REG VSC base restore");
+            CHECK(has_so_disable, "HW VSC BIN_PREAMBLE missing VPC_SO_OVERRIDE(disable=true)");
+        }
+        nm_pm4_a8xx_release_borrowed();
     }
 }
 
