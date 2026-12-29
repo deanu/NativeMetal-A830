@@ -486,7 +486,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVisibilityResultMode: unsupported mode"];
         return;
     }
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return;
     const int32_t rc = nm_v2_batch_set_visibility_result(_cmdBuf->_batch, mappedMode, mappedOffset);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_visibility_result failed"];
@@ -601,7 +601,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
             return;
         }
     }
-    if (![self _flushPendingIndexedDraws]) return;
+    if (![self _flushPendingDraws]) return;
     const int32_t rc = nm_v2_batch_set_color_store_action(
         _cmdBuf->_batch, (uint32_t)colorAttachmentIndex, mapped, resolvePtr);
     if (rc != NM_V2_OK) {
@@ -653,7 +653,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
             return;
         }
     }
-    if (![self _flushPendingIndexedDraws]) return;
+    if (![self _flushPendingDraws]) return;
     const int32_t rc = nm_v2_batch_set_depth_store_action(_cmdBuf->_batch, mapped);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_depth_store_action failed"];
@@ -697,7 +697,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
             return;
         }
     }
-    if (![self _flushPendingIndexedDraws]) return;
+    if (![self _flushPendingDraws]) return;
     const int32_t rc = nm_v2_batch_set_stencil_store_action(_cmdBuf->_batch, mapped);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_set_stencil_store_action failed"];
@@ -719,7 +719,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
             (scope == MTLBarrierScopeRenderTargets) &&
             (after == MTLRenderStageFragment) &&
             (before == MTLRenderStageFragment);
-        if (![self _flushPendingIndexedDraws]) return;
+        if (![self _flushPendingDraws]) return;
         // iceland NMX (0039): on the Adreno 840 every render-encoder barrier is a full drain (see
         // nm_v2_rb_drain_enabled). Counted, and logged at the 1st, 8th, 64th, 512th, then every 1024th barrier as
         //   nmv2-rb-drain on=<0|1> barriers=<render-encoder barriers> rt=<of them fragment -> fragment RT barriers>
@@ -922,7 +922,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         entries[i].viewport_index = i;
         entries[i].flags = vpFlags;
     }
-    if (![self _flushPendingIndexedDraws]) return;
+    if (![self _flushPendingDraws]) return;
     const int32_t rc = nm_v2_batch_set_viewports_scissors(_cmdBuf->_batch, entries, count);
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"setViewports/setScissorRects failed"];
@@ -1102,6 +1102,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         _slots->vertexBuffers[index] = nil;
         _slots->vertexOffsets[index] = 0;
         _slots->vertexSizes[index] = 0;
+        _slots->vertexInlineShadowLen[index] = 0u;
         _vsBufMask &= ~bit;
         _vertexBuffersDirty = YES;
         _vsDirtyBufMask |= bit;
@@ -1119,6 +1120,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     _slots->vertexBuffers[index] = b;
     _slots->vertexOffsets[index] = (uint64_t)offset;
     _slots->vertexSizes[index] = newSize;
+    _slots->vertexInlineShadowLen[index] = 0u;
     _vsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _vertexBuffersDirty = YES;
@@ -1134,6 +1136,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         if (_slots->vertexOffsets[index] == (uint64_t)offset && _slots->vertexSizes[index] == newSize) return;
         _slots->vertexOffsets[index] = (uint64_t)offset;
         _slots->vertexSizes[index] = newSize;
+        _slots->vertexInlineShadowLen[index] = 0u;
         _vertexBuffersDirty = YES;
         _vsDirtyBufMask |= bit;
     }
@@ -1149,44 +1152,101 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     }
 }
 
-- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+static inline void nm_v2_render_set_stage_bytes(
+    __unsafe_unretained NMV2RenderCommandEncoder *enc,
+    const void *bytes,
+    NSUInteger length,
+    NSUInteger index,
+    BOOL isVertex) {
+    if (enc->_ended || !enc->_slots || !enc->_cmdBuf || !enc->_cmdBuf->_batch ||
+        index >= kNMV2MaxComputeBufferSlots) return;
     const uint32_t bit = 1u << (uint32_t)index;
-    _slots->vertexBuffers[index] = nil;
-    _slots->vertexTransientBuffers[index] = nil;
-    _slots->vertexOffsets[index] = 0;
-    _slots->vertexSizes[index] = 0;
+    __unsafe_unretained NMV2Buffer **bufs = isVertex ? enc->_slots->vertexBuffers : enc->_slots->fragmentBuffers;
+    __unsafe_unretained NMV2TransientBO **tbufs = isVertex ? enc->_slots->vertexTransientBuffers : enc->_slots->fragmentTransientBuffers;
+    uint64_t *offs = isVertex ? enc->_slots->vertexOffsets : enc->_slots->fragmentOffsets;
+    uint64_t *szs = isVertex ? enc->_slots->vertexSizes : enc->_slots->fragmentSizes;
+    uint8_t (*shadow)[NMV2RenderSlotTable::kInlineShadowBytes] =
+        isVertex ? enc->_slots->vertexInlineShadow : enc->_slots->fragmentInlineShadow;
+    uint8_t *shadowLen = isVertex ? enc->_slots->vertexInlineShadowLen : enc->_slots->fragmentInlineShadowLen;
+
+    // M5-1 (P0-4): L1-cached dedup for <= 64 B uniform payloads (avoids reading uncached
+    // Write-Combined dataArena GPU memory back on CPU and preserves 64-draw batching when
+    // consecutive draws re-upload identical uniforms).
+    if (bytes && length > 0 && length <= NMV2RenderSlotTable::kInlineShadowBytes &&
+        !bufs[index] && tbufs[index] && shadowLen[index] == (uint8_t)length &&
+        memcmp(shadow[index], bytes, (size_t)length) == 0) {
+        return;
+    }
+
+    bufs[index] = nil;
+    tbufs[index] = nil;
+    offs[index] = 0ULL;
+    szs[index] = 0ULL;
+    shadowLen[index] = 0u;
     if (!bytes || length == 0) {
-        _vsBufMask &= ~bit;
-        _vertexBuffersDirty = YES;
-        _vsDirtyBufMask |= bit;
+        if (isVertex) {
+            enc->_vsBufMask &= ~bit;
+            enc->_vertexBuffersDirty = YES;
+            enc->_vsDirtyBufMask |= bit;
+        } else {
+            enc->_fsBufMask &= ~bit;
+            enc->_fsDirtyBufMask |= bit;
+        }
         return;
     }
     if (length > 4096) {
-        _vsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setVertexBytes exceeds 4096-byte Metal limit"];
+        if (isVertex) {
+            enc->_vsBufMask &= ~bit;
+            [enc _recordError:NM_V2_ERR_INVALID_ARG message:@"setVertexBytes exceeds 4096-byte Metal limit"];
+        } else {
+            enc->_fsBufMask &= ~bit;
+            [enc _recordError:NM_V2_ERR_INVALID_ARG message:@"setFragmentBytes exceeds 4096-byte Metal limit"];
+        }
         return;
     }
-    // Sub-allocate into CB linear data arena so multiple setVertexBytes indices NEVER clobber
+    // Sub-allocate into CB linear data arena so multiple set*Bytes indices NEVER clobber
     // and desktop frames avoid per-draw BO_ALLOC/BO_MAP/BO_FREE churn (#199.4 + Phase 5).
     const size_t allocLen = ((size_t)length + 63u) & ~63u;
     uint64_t sliceOff = 0ULL;
     __unsafe_unretained NMV2TransientBO *tbo = nil;
-    (void)nm_v2_cb_data_arena_slice_fast(
-        _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &_renderBytes);
+    if (!isVertex && length <= 64 && enc->_fragmentDataCache.lookup(bytes, length, &tbo, &sliceOff)) {
+        // Hit existing fragment data cache entry.
+    } else {
+        (void)nm_v2_cb_data_arena_slice_fast(
+            enc->_cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &enc->_renderBytes);
+        if (!isVertex && tbo && length <= 64) {
+            enc->_fragmentDataCache.remember(bytes, tbo, sliceOff, length);
+        }
+    }
     if (!tbo) {
-        _vsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
+        if (isVertex) {
+            enc->_vsBufMask &= ~bit;
+            [enc _recordError:NM_V2_ERR_BACKEND message:@"setVertexBytes transient arena alloc failed"];
+        } else {
+            enc->_fsBufMask &= ~bit;
+            [enc _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
+        }
         return;
     }
-    if (_slots->vertexTransientBuffers[index] != tbo) {
-        _slots->vertexTransientBuffers[index] = tbo;
+    tbufs[index] = tbo;
+    offs[index] = sliceOff;
+    szs[index] = (uint64_t)length;
+    if (length <= NMV2RenderSlotTable::kInlineShadowBytes) {
+        memcpy(shadow[index], bytes, (size_t)length);
+        shadowLen[index] = (uint8_t)length;
     }
-    _slots->vertexOffsets[index] = sliceOff;
-    _slots->vertexSizes[index] = (uint64_t)length;
-    _vsBufMask |= bit;
-    _vertexBuffersDirty = YES;
-    _vsDirtyBufMask |= bit;
+    if (isVertex) {
+        enc->_vsBufMask |= bit;
+        enc->_vertexBuffersDirty = YES;
+        enc->_vsDirtyBufMask |= bit;
+    } else {
+        enc->_fsBufMask |= bit;
+        enc->_fsDirtyBufMask |= bit;
+    }
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
+    nm_v2_render_set_stage_bytes(self, bytes, length, index, YES);
 }
 
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -1272,6 +1332,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         _slots->fragmentBuffers[index] = nil;
         _slots->fragmentOffsets[index] = 0;
         _slots->fragmentSizes[index] = 0;
+        _slots->fragmentInlineShadowLen[index] = 0u;
         _fsBufMask &= ~bit;
         _fsDirtyBufMask |= bit;
         return;
@@ -1288,6 +1349,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     _slots->fragmentBuffers[index] = b;
     _slots->fragmentOffsets[index] = (uint64_t)offset;
     _slots->fragmentSizes[index] = newSize;
+    _slots->fragmentInlineShadowLen[index] = 0u;
     _fsBufMask |= bit;
     nm_v2_cb_retain_fast(_cmdBuf, b);
     _fsDirtyBufMask |= bit;
@@ -1302,6 +1364,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
         if (_slots->fragmentOffsets[index] == (uint64_t)offset && _slots->fragmentSizes[index] == newSize) return;
         _slots->fragmentOffsets[index] = (uint64_t)offset;
         _slots->fragmentSizes[index] = newSize;
+        _slots->fragmentInlineShadowLen[index] = 0u;
         _fsDirtyBufMask |= bit;
     }
 }
@@ -1317,44 +1380,7 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
-    if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
-    const uint32_t bit = 1u << (uint32_t)index;
-    _slots->fragmentBuffers[index] = nil;
-    _slots->fragmentTransientBuffers[index] = nil;
-    _slots->fragmentOffsets[index] = 0;
-    _slots->fragmentSizes[index] = 0;
-    if (!bytes || length == 0) {
-        _fsBufMask &= ~bit;
-        _fsDirtyBufMask |= bit;
-        return;
-    }
-    if (length > 4096) {
-        _fsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"setFragmentBytes exceeds 4096-byte Metal limit"];
-        return;
-    }
-    // Sub-allocate into CB linear data arena so multiple setFragmentBytes indices NEVER clobber
-    // and desktop frames avoid per-draw BO_ALLOC/BO_MAP/BO_FREE churn (#199.4 + Phase 5).
-    const size_t allocLen = ((size_t)length + 63u) & ~63u;
-    uint64_t sliceOff = 0ULL;
-    __unsafe_unretained NMV2TransientBO *tbo = nil;
-    if (length > 64 || !_fragmentDataCache.lookup(bytes, length, &tbo, &sliceOff)) {
-        (void)nm_v2_cb_data_arena_slice_fast(
-            _cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff, &_renderBytes);
-        if (tbo && length <= 64) _fragmentDataCache.remember(bytes, tbo, sliceOff, length);
-    }
-    if (!tbo) {
-        _fsBufMask &= ~bit;
-        [self _recordError:NM_V2_ERR_BACKEND message:@"setFragmentBytes transient arena alloc failed"];
-        return;
-    }
-    if (_slots->fragmentTransientBuffers[index] != tbo) {
-        _slots->fragmentTransientBuffers[index] = tbo;
-    }
-    _slots->fragmentOffsets[index] = sliceOff;
-    _slots->fragmentSizes[index] = (uint64_t)length;
-    _fsBufMask |= bit;
-    _fsDirtyBufMask |= bit;
+    nm_v2_render_set_stage_bytes(self, bytes, length, index, NO);
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
@@ -1462,31 +1488,45 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     }
 }
 
-- (BOOL)_flushPendingIndexedDraws {
-    if (_pendingIndexedDrawCount == 0u) return YES;
-    const uint32_t n = _pendingIndexedDrawCount;
-    _pendingIndexedDrawCount = 0u;
+- (BOOL)_flushPendingDraws {
+    if (_pendingDrawCount == 0u) return YES;
+    const uint32_t n = _pendingDrawCount;
+    const BOOL isDirect = _pendingDrawIsDirect;
+    const uint64_t sliceSz = _pendingDrawUboSliceSize;
+    _pendingDrawCount = 0u;
+    _pendingDrawIsDirect = NO;
+    _pendingDrawUboSliceSize = 0ULL;
     _lastPendingDrawIb = nil;
-    if (!_cmdBuf || !_cmdBuf->_batch) return NO;
-    const int32_t rc = nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingIndexedDraws, n);
+    if (!_cmdBuf || !_cmdBuf->_batch) {
+        _pendingDrawUniform = {};
+        return NO;
+    }
+    int32_t rc = NM_V2_OK;
+    if (isDirect) {
+        rc = _pendingDrawUniform.buf_id
+            ? nm_v2_batch_draw_primitives_multi_ubo(_cmdBuf->_batch, _pendingDraws.direct, n,
+                                                    &_pendingDrawUniform, _pendingDrawOffsets, sliceSz)
+            : nm_v2_batch_draw_primitives_multi(_cmdBuf->_batch, _pendingDraws.direct, n);
+    } else {
+        rc = _pendingDrawUniform.buf_id
+            ? nm_v2_batch_draw_indexed_multi_ubo_ex(_cmdBuf->_batch, _pendingDraws.indexed, n,
+                                                    &_pendingDrawUniform, _pendingDrawOffsets, sliceSz)
+            : nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingDraws.indexed, n);
+    }
+    _pendingDrawUniform = {};
     if (rc != NM_V2_OK) {
-        [self _recordError:rc message:@"nm_v2_batch_draw_indexed_multi failed"];
+        [self _recordError:rc
+                   message:(isDirect ? @"nm_v2_batch_draw_primitives_multi failed"
+                                     : @"nm_v2_batch_draw_indexed_multi failed")];
         return NO;
     }
     _cmdBuf->_hasGpuCommands = YES;
     return YES;
 }
 
-// The A830 macOS compositor can change buffer bindings that are not covered by
-// the pipeline's reflected slot mask. Use the encoder's binding state for both
-// descriptor packing and change detection so indexed batching cannot reuse it.
-static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
-    return nm_v2_is_window_server_proc() && nm_v2_chip_is_a830_gen1();
-}
-
 - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return NO;
     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED
                    message:@"draw issued without valid compiled render pipeline state"];
@@ -1760,8 +1800,14 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
     const uint32_t fsReflBufMask = useAllBufferSlots
         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
-    const BOOL needVsBindless = nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u);
-    const BOOL needFsBindless = nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u);
+    // Guardrail #3: _vsZeroBindlessFast / _fsZeroBindlessFast are already forced NO for WindowServer on A830,
+    // and additionally gated by !useAllBufferSlots here.
+    const BOOL vsZeroBindless = !useAllBufferSlots && _pipeline->_vsZeroBindlessFast;
+    const BOOL fsZeroBindless = !useAllBufferSlots && _pipeline->_fsZeroBindlessFast;
+    const BOOL needVsBindless = !vsZeroBindless &&
+        (nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u));
+    const BOOL needFsBindless = !fsZeroBindless &&
+        (nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u));
     BOOL preparedVsBindless = NO;
     BOOL preparedFsBindless = NO;
     if (needVsBindless || needFsBindless) {
@@ -2552,17 +2598,78 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     return [self _flushDrawStateAndCommitDraw:nullptr];
 }
 
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
-           vertexStart:(NSUInteger)vertexStart
-           vertexCount:(NSUInteger)vertexCount
-         instanceCount:(NSUInteger)instanceCount
-          baseInstance:(NSUInteger)baseInstance {
+// M5-1 (P0-4): Shared 64-draw batch gate for both direct and indexed draws.
+// Guardrail #3: WindowServer on A830 forces all 31 buffer slots and disables zero-bindless skip.
+static inline BOOL nm_v2_render_try_stage_batch_draw(
+    __unsafe_unretained NMV2RenderCommandEncoder *enc,
+    BOOL isDirect,
+    BOOL *outFatal) {
+    *outFatal = NO;
+    const bool sLogDrawsFast = nm_v2_cfg()->log_all_submits;
+    __unsafe_unretained NMV2RenderPipelineState *pso = enc->_pipeline;
+    if (nm_v2_disable_multi_draw() || !enc->_hasDrawnInPass || enc->_ended ||
+        !enc->_slots || !enc->_cmdBuf || !enc->_cmdBuf->_batch || !pso ||
+        pso->_vsRes.token_id == 0 || pso->_fsRes.token_id == 0 ||
+        enc->_pipelineStateDirty || enc->_viewportScissorDirty || enc->_blendColorDirty ||
+        enc->_depthBiasDirty || enc->_depthStencilDirty ||
+        ((enc->_vsBindlessDirty || !enc->_hasEmittedVsBindless) && !pso->_vsZeroBindlessFast) ||
+        ((enc->_fsBindlessDirty || !enc->_hasEmittedFsBindless) && !pso->_fsZeroBindlessFast) ||
+        pso->_fsFbFetchMask != 0u ||
+        (enc->_vertexBuffersDirty && pso->_vertexAttrCount != 0u && pso->_vertexBindingCount != 0u) ||
+        sLogDrawsFast) {
+        return NO;
+    }
+    const BOOL useAllBufferSlots = nm_v2_a830_compositor_uses_all_buffer_slots();
+    const uint32_t vsReflMask = useAllBufferSlots
+        ? 0xFFFFFFFFu : (pso->_fsUsesDescSet1 ? pso->_vsUsedBufSlotMask : pso->_usedBufSlotMask);
+    const uint32_t fsReflMask = useAllBufferSlots
+        ? 0xFFFFFFFFu : (pso->_fsUsesDescSet1 ? pso->_fsUsedBufSlotMask : pso->_usedBufSlotMask);
+    if (((enc->_vsDirtyBufMask & vsReflMask) != 0u) || ((enc->_fsDirtyBufMask & fsReflMask) != 0u)) {
+        return NO;
+    }
+    if (enc->_pendingDrawCount &&
+        (enc->_pendingDrawIsDirect != isDirect || enc->_pendingDrawUniform.buf_id != 0ULL)) {
+        if (![enc _flushPendingDraws]) {
+            *outFatal = YES;
+            return NO;
+        }
+    }
+    if (!enc->_pendingDrawCount) {
+        enc->_pendingDrawIsDirect = isDirect;
+    }
+    return YES;
+}
+
+static inline void nm_v2_render_draw_primitives(
+    __unsafe_unretained NMV2RenderCommandEncoder *enc,
+    MTLPrimitiveType primitiveType,
+    NSUInteger vertexStart,
+    NSUInteger vertexCount,
+    NSUInteger instanceCount,
+    NSUInteger baseInstance) {
     if (vertexCount == 0 || instanceCount == 0) return;
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+        [enc _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
+    BOOL fatal = NO;
+    if (nm_v2_render_try_stage_batch_draw(enc, YES, &fatal)) {
+        NmV2DrawDirectItem &item = enc->_pendingDraws.direct[enc->_pendingDrawCount++];
+        item.primitive_type = pt;
+        item.vertex_start = (uint32_t)vertexStart;
+        item.vertex_count = (uint32_t)vertexCount;
+        item.instance_count = (uint32_t)instanceCount;
+        item.base_instance = (uint32_t)baseInstance;
+        enc->_cmdBuf->_diagDrawCount += 1u;
+        enc->_cmdBuf->_hasGpuCommands = YES;
+        if (enc->_pendingDrawCount == 64u) {
+            (void)[enc _flushPendingDraws];
+        }
+        return;
+    }
+    if (fatal) return;
+
     NmV2DrawBundle drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
     drawTail.draw_prim_type = pt;
@@ -2570,45 +2677,50 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    if (![enc _flushDrawStateAndCommitDraw:&drawTail]) return;
+    enc->_hasDrawnInPass = YES;
+    enc->_cmdBuf->_diagDrawCount += 1u;
+    enc->_cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance {
+    nm_v2_render_draw_primitives(self, primitiveType, vertexStart, vertexCount, instanceCount, baseInstance);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount {
-    [self drawPrimitives:primitiveType
-             vertexStart:vertexStart
-             vertexCount:vertexCount
-           instanceCount:instanceCount
-            baseInstance:0];
+    nm_v2_render_draw_primitives(self, primitiveType, vertexStart, vertexCount, instanceCount, 0u);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount {
-    [self drawPrimitives:primitiveType
-             vertexStart:vertexStart
-             vertexCount:vertexCount
-           instanceCount:1
-            baseInstance:0];
+    nm_v2_render_draw_primitives(self, primitiveType, vertexStart, vertexCount, 1u, 0u);
 }
 
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
-                   indexCount:(NSUInteger)indexCount
-                    indexType:(MTLIndexType)indexType
-                  indexBuffer:(id<MTLBuffer>)indexBuffer
-            indexBufferOffset:(NSUInteger)indexBufferOffset
-                instanceCount:(NSUInteger)instanceCount
-                   baseVertex:(NSInteger)baseVertex
-                 baseInstance:(NSUInteger)baseInstance {
-    if (indexCount == 0 || instanceCount == 0) return;
-    __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
+static inline void nm_v2_render_draw_indexed(
+    __unsafe_unretained NMV2RenderCommandEncoder *enc,
+    MTLPrimitiveType primitiveType,
+    NSUInteger indexCount,
+    MTLIndexType indexType,
+    id<MTLBuffer> indexBuffer,
+    NSUInteger indexBufferOffset,
+    NSUInteger instanceCount,
+    NSInteger baseVertex,
+    NSUInteger baseInstance) {
+    if (indexCount == 0 || instanceCount == 0 || enc->_ended || !enc->_slots) return;
+    __unsafe_unretained NMV2Buffer *ib =
+        (indexBuffer && (__bridge void *)indexBuffer == (__bridge void *)enc->_lastPendingDrawIb)
+            ? enc->_lastPendingDrawIb
+            : nm_v2_as_buffer(indexBuffer);
     if (!ib) {
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
+        [enc _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
         return;
     }
     const uint32_t it = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
@@ -2616,93 +2728,76 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     // Pass D2 P2: Check alignment and multiplication overflow on direct indexed draw!
     if ((indexBufferOffset & (elemBytes - 1ULL)) != 0ULL ||
         (uint64_t)indexCount > (UINT64_MAX / elemBytes)) {
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer offset misaligned or indexCount overflow"];
+        [enc _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer offset misaligned or indexCount overflow"];
         return;
     }
     const uint64_t reqBytes = (uint64_t)indexCount * elemBytes;
     if (ib->_res.token_id == 0 || indexBufferOffset > ib->_length ||
         reqBytes > (uint64_t)(ib->_length - indexBufferOffset)) {
-        [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer range out of bounds"];
+        [enc _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer range out of bounds"];
         return;
     }
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
-        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+        [enc _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
         return;
     }
     if (ib->_physRange.byteExtent != 0ULL) {
         const uint64_t reqStart = (uint64_t)indexBufferOffset;
         const uint64_t reqEnd = reqStart + reqBytes;
-        const BOOL covered = (ib == _lastRecordedReadIb &&
-                              reqStart >= _lastRecordedReadIbOff &&
-                              reqEnd <= _lastRecordedReadIbEnd);
+        const BOOL covered = (ib == enc->_lastRecordedReadIb &&
+                              reqStart >= enc->_lastRecordedReadIbOff &&
+                              reqEnd <= enc->_lastRecordedReadIbEnd);
         if (!covered) {
-            _scratchPhysAcc.clear();
-            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, ib, reqStart, reqBytes, NO);
-            if (![_cmdBuf _recordCommandAccesses:_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
+            enc->_scratchPhysAcc.clear();
+            nm_v2_append_buffer_subrange_access(enc->_scratchPhysAcc, ib, reqStart, reqBytes, NO);
+            if (![enc->_cmdBuf _recordCommandAccesses:enc->_scratchPhysAcc allowSplit:NO outDidSplit:nullptr]) return;
             // Merge `_lastRecordedReadIbOff..End` ONLY when overlapping or contiguous; never widen
             // across an unrecorded gap (e.g. if an earlier write entry prevented read coalescing).
-            if (ib == _lastRecordedReadIb &&
-                reqStart <= _lastRecordedReadIbEnd &&
-                reqEnd >= _lastRecordedReadIbOff) {
-                if (reqStart < _lastRecordedReadIbOff) _lastRecordedReadIbOff = reqStart;
-                if (reqEnd > _lastRecordedReadIbEnd) _lastRecordedReadIbEnd = reqEnd;
+            if (ib == enc->_lastRecordedReadIb &&
+                reqStart <= enc->_lastRecordedReadIbEnd &&
+                reqEnd >= enc->_lastRecordedReadIbOff) {
+                if (reqStart < enc->_lastRecordedReadIbOff) enc->_lastRecordedReadIbOff = reqStart;
+                if (reqEnd > enc->_lastRecordedReadIbEnd) enc->_lastRecordedReadIbEnd = reqEnd;
             } else {
-                _lastRecordedReadIb = ib;
-                _lastRecordedReadIbOff = reqStart;
-                _lastRecordedReadIbEnd = reqEnd;
+                enc->_lastRecordedReadIb = ib;
+                enc->_lastRecordedReadIbOff = reqStart;
+                enc->_lastRecordedReadIbEnd = reqEnd;
             }
         }
     }
-    if (ib != _lastPendingDrawIb) {
-        nm_v2_cb_retain_fast(_cmdBuf, ib);
+    if (ib != enc->_lastPendingDrawIb) {
+        nm_v2_cb_retain_fast(enc->_cmdBuf, ib);
     }
     uint32_t prFlags = 0u;
-    if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
-    if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+    if (!enc->_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
+    if (enc->_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
 
-    // R14-2 fast-path: consecutive pure indexed draws with zero dirty render state (e.g. Sodium
-    // `glMultiDrawElementsBaseVertex`) batch inline into `_pendingIndexedDraws[64]`, avoiding 4 KiB
-    // stack zero-init and per-draw FFI mutex lock/unlock!
-    const bool sLogDrawsFast = nm_v2_cfg()->log_all_submits;
-    if (!nm_v2_disable_multi_draw() && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
-        _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
-        !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
-        !_depthBiasDirty && !_depthStencilDirty &&
-        !_vsBindlessDirty && !_fsBindlessDirty &&
-        _hasEmittedVsBindless && _hasEmittedFsBindless &&
-        _pipeline->_fsFbFetchMask == 0u &&
-        (!_vertexBuffersDirty || _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
-        !sLogDrawsFast) {
-        const BOOL useAllBufferSlots = nm_v2_a830_compositor_uses_all_buffer_slots();
-        const uint32_t vsReflMask = useAllBufferSlots
-            ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
-        const uint32_t fsReflMask = useAllBufferSlots
-            ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
-        if (((_vsDirtyBufMask & vsReflMask) == 0u) && ((_fsDirtyBufMask & fsReflMask) == 0u)) {
-            NmV2DrawIndexedItem &item = _pendingIndexedDraws[_pendingIndexedDrawCount++];
-            item.primitive_type = pt;
-            item.index_count = (uint32_t)indexCount;
-            item.index_type = it;
-            item.instance_count = (uint32_t)instanceCount;
-            item.base_vertex = (int32_t)baseVertex;
-            item.base_instance = (uint32_t)baseInstance;
-            item.prim_restart_flags = prFlags;
-            item.prim_restart_index = _primitiveRestartIndex;
-            item.index_buffer_offset = (uint64_t)indexBufferOffset;
-            item.index_token_id = ib->_res.token_id;
-            item.index_token_gen = ib->_res.token_generation;
-            item.index_token_kind = ib->_res.token_kind;
-            item.index_token_flags = ib->_res.token_flags;
-            _lastPendingDrawIb = ib;
-            _cmdBuf->_diagDrawCount += 1u;
-            _cmdBuf->_hasGpuCommands = YES;
-            if (_pendingIndexedDrawCount == 64u) {
-                (void)[self _flushPendingIndexedDraws];
-            }
-            return;
+    BOOL fatal = NO;
+    if (nm_v2_render_try_stage_batch_draw(enc, NO, &fatal)) {
+        NmV2DrawIndexedItem &item = enc->_pendingDraws.indexed[enc->_pendingDrawCount++];
+        item.primitive_type = pt;
+        item.index_count = (uint32_t)indexCount;
+        item.index_type = it;
+        item.instance_count = (uint32_t)instanceCount;
+        item.base_vertex = (int32_t)baseVertex;
+        item.base_instance = (uint32_t)baseInstance;
+        item.prim_restart_flags = prFlags;
+        item.prim_restart_index = enc->_primitiveRestartIndex;
+        item.index_buffer_offset = (uint64_t)indexBufferOffset;
+        item.index_token_id = ib->_res.token_id;
+        item.index_token_gen = ib->_res.token_generation;
+        item.index_token_kind = ib->_res.token_kind;
+        item.index_token_flags = ib->_res.token_flags;
+        enc->_lastPendingDrawIb = ib;
+        enc->_cmdBuf->_diagDrawCount += 1u;
+        enc->_cmdBuf->_hasGpuCommands = YES;
+        if (enc->_pendingDrawCount == 64u) {
+            (void)[enc _flushPendingDraws];
         }
+        return;
     }
+    if (fatal) return;
 
     NmV2DrawBundle drawTail;
     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
@@ -2718,11 +2813,23 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
     drawTail.draw_idx_flags = ib->_res.token_flags;
     drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
     drawTail.draw_prim_restart_flags = prFlags;
-    drawTail.draw_prim_restart_index = _primitiveRestartIndex;
-    if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
-    _hasDrawnInPass = YES;
-    _cmdBuf->_diagDrawCount += 1u;
-    _cmdBuf->_hasGpuCommands = YES;
+    drawTail.draw_prim_restart_index = enc->_primitiveRestartIndex;
+    if (![enc _flushDrawStateAndCommitDraw:&drawTail]) return;
+    enc->_hasDrawnInPass = YES;
+    enc->_cmdBuf->_diagDrawCount += 1u;
+    enc->_cmdBuf->_hasGpuCommands = YES;
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance {
+    nm_v2_render_draw_indexed(self, primitiveType, indexCount, indexType, indexBuffer,
+                              indexBufferOffset, instanceCount, baseVertex, baseInstance);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -2731,14 +2838,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                   indexBuffer:(id<MTLBuffer>)indexBuffer
             indexBufferOffset:(NSUInteger)indexBufferOffset
                 instanceCount:(NSUInteger)instanceCount {
-    [self drawIndexedPrimitives:primitiveType
-                     indexCount:indexCount
-                      indexType:indexType
-                    indexBuffer:indexBuffer
-              indexBufferOffset:indexBufferOffset
-                  instanceCount:instanceCount
-                     baseVertex:0
-                   baseInstance:0];
+    nm_v2_render_draw_indexed(self, primitiveType, indexCount, indexType, indexBuffer,
+                              indexBufferOffset, instanceCount, 0, 0u);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -2861,7 +2962,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return;
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
     const uint32_t isWrite = isWriteBool ? 1u : 0u;
@@ -2985,7 +3086,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || ![heap isKindOfClass:[NMV2Heap class]]) return;
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return;
     NMV2Heap *h = (NMV2Heap *)heap;
     if (h->_res.token_id != 0) {
         // Metal spec: useHeap: makes heap resources resident for read-only shader access;
@@ -3016,7 +3117,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return;
     [_cmdBuf->_retainedObjects addObject:fence];
     nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
     _cmdBuf->_hasGpuCommands = YES;
@@ -3024,7 +3125,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     (void)stages;
     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
-    if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    if (_pendingDrawCount > 0u && ![self _flushPendingDraws]) return;
     [_cmdBuf->_retainedObjects addObject:fence];
     nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
     _cmdBuf->_hasGpuCommands = YES;
@@ -3135,6 +3236,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 stbl->vertexTransientBuffers[i] = nil;
                 stbl->vertexOffsets[i] = 0ULL;
                 stbl->vertexSizes[i] = 0ULL;
+                stbl->vertexInlineShadowLen[i] = 0u;
             }
             m = _vsStrideMask;
             while (m != 0u) {
@@ -3174,6 +3276,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 stbl->fragmentTransientBuffers[i] = nil;
                 stbl->fragmentOffsets[i] = 0ULL;
                 stbl->fragmentSizes[i] = 0ULL;
+                stbl->fragmentInlineShadowLen[i] = 0u;
             }
             m = _fsVftMask;
             while (m != 0u) {
@@ -3206,8 +3309,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         _slots = nullptr;
         _ownsSlots = NO;
     }
-    if (_pendingIndexedDrawCount > 0u) {
-        (void)[self _flushPendingIndexedDraws];
+    if (_pendingDrawCount > 0u) {
+        (void)[self _flushPendingDraws];
     }
     if (_visibilityMode != MTLVisibilityResultModeDisabled) {
         if (_cmdBuf && _cmdBuf->_batch) {
@@ -3431,8 +3534,8 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
 
 - (void)_resetSubEncoderState {
     if (_ended) return;
-    if (_pendingIndexedDrawCount > 0u) {
-        (void)[self _flushPendingIndexedDraws];
+    if (_pendingDrawCount > 0u) {
+        (void)[self _flushPendingDraws];
     }
     if (_visibilityMode != MTLVisibilityResultModeDisabled) {
         if (_cmdBuf && _cmdBuf->_batch) {

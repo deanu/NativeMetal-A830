@@ -31,3 +31,8 @@ credited below:
    - Commit e6186dbd ("air-to-nir/v2: enable driver-param-free CS preamble consts and pow2 TPG specialization"):
      Referenced for `cs_uses_driver_params()` and fail-closed driver-param-free Compute Shader
      preamble constant lowering in `cpp/air-to-nir/src/ir3_pipeline.cpp` and `air_to_nir_cabi.cpp`.
+   - Commit 8131758b ("objc/rust: unify direct/indexed 64-draw batching and transient UBO slice fast path"):
+     Referenced for `draw_primitives_multi` / `draw_primitives_multi_with_ubo` / `draw_indexed_multi_with_ubo_slice`
+     in `rust/metal-plan/src/batch_builder.rs` & `rust/native-metal-v2-ffi/src/lib.rs`, unified 64-draw direct/indexed
+     batching (`_flushPendingDraws`), L1 64 B `set*Bytes:` inline shadow dedup, and PSO-time `_vsZeroBindlessFast` /
+     `_fsZeroBindlessFast` precomputation (strictly gated off for WindowServer on A830 per Guardrail #3).

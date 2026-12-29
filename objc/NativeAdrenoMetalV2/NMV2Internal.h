@@ -1299,6 +1299,12 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
     });
     return sIsWs;
 }
+// Guardrail #3: The A830 macOS compositor (WindowServer) can change buffer bindings that
+// are not covered by the pipeline's reflected slot mask. Keep all 31 buffer slots bound and
+// disable zero-bindless fast-skipping for WindowServer on A830.
+static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
+    return nm_v2_is_window_server_proc() && nm_v2_chip_is_a830_gen1();
+}
 // S18 F160: replayd also hands capture IOSurfaces back over IPC at scheduled time.
 static inline BOOL nm_v2_is_replayd_proc(void) {
     static BOOL sIsReplayd = NO;
@@ -2858,6 +2864,8 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 32;
     BOOL _fsUsesBufferVaTable;
     BOOL _fsUsesDescSet1;
     BOOL _hasBindingReflection;
+    BOOL _vsZeroBindlessFast;
+    BOOL _fsZeroBindlessFast;
     BOOL _vsHasBindingReflection;
     BOOL _fsHasBindingReflection;
     NMV2InlineSamplerSlot _inlineSamplers[kNMV2MaxInlineSamplers];
@@ -3299,6 +3307,13 @@ struct NMV2RenderSlotTable {
     __unsafe_unretained NMV2Texture *fragmentTextures[kNMV2MaxTextureSlots];
     __unsafe_unretained NMV2SamplerState *fragmentSamplers[kNMV2MaxSamplerSlots];
     __unsafe_unretained NMV2VisibleFunctionTable *fragmentVFTs[kNMV2MaxComputeBufferSlots];
+    // M5-1 (P0-4): L1-cached shadows for <= 64 B setVertexBytes/setFragmentBytes dedup without
+    // reading uncached Write-Combined (WC) dataArena memory back on CPU.
+    static constexpr size_t kInlineShadowBytes = 64u;
+    uint8_t vertexInlineShadow[kNMV2MaxComputeBufferSlots][kInlineShadowBytes];
+    uint8_t vertexInlineShadowLen[kNMV2MaxComputeBufferSlots];
+    uint8_t fragmentInlineShadow[kNMV2MaxComputeBufferSlots][kInlineShadowBytes];
+    uint8_t fragmentInlineShadowLen[kNMV2MaxComputeBufferSlots];
 };
 
 @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {

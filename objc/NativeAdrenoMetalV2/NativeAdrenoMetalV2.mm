@@ -13905,6 +13905,22 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             pso->_inlineSamplers[pso->_inlineSamplerCount++] = fsFn->_inlineSamplers[i];
         }
     }
+    // M5-1 (P0-4) + Guardrail #3: Precompute zero-bindless fast gates at PSO creation, but NEVER
+    // enable them for WindowServer on A830 (must keep all 31 buffer slots bound).
+    const BOOL allowZeroBindlessFast = !nm_v2_a830_compositor_uses_all_buffer_slots();
+    pso->_vsZeroBindlessFast = (allowZeroBindlessFast && pso->_fsUsesDescSet1 &&
+        pso->_vsHasBindingReflection && pso->_vsHasReflectedSlotMask &&
+        !pso->_vsUsesArgbufSlots && !pso->_vsUsesBufferVaTable &&
+        (pso->_vsReflectedSlotMask[0] | pso->_vsReflectedSlotMask[1] |
+         pso->_vsReflectedSlotMask[2] | pso->_vsReflectedSlotMask[3]) == 0ULL &&
+        pso->_vsInlineSamplerCount == 0u);
+    pso->_fsZeroBindlessFast = (allowZeroBindlessFast && pso->_fsUsesDescSet1 &&
+        pso->_fsHasBindingReflection && pso->_fsHasReflectedSlotMask &&
+        !pso->_fsUsesArgbufSlots && !pso->_fsUsesBufferVaTable &&
+        (pso->_fsReflectedSlotMask[0] | pso->_fsReflectedSlotMask[1] |
+         pso->_fsReflectedSlotMask[2] | pso->_fsReflectedSlotMask[3]) == 0ULL &&
+        pso->_fsInlineSamplerCount == 0u &&
+        pso->_fsFbFetchMask == 0u);
     pso->_vertexBindingCount = bindingCount;
     pso->_vertexBindingDynamicStrideMask = bindingDynamicStrideMask;
     for (uint32_t i = 0; i < bindingCount; ++i) {

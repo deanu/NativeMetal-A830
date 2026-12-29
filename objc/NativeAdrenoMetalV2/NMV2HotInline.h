@@ -865,9 +865,16 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         uint32_t plane1TokenGen;
         uint32_t usageBits;
     } _useMemo[32];
-    // R14-2: Inline batch buffer for consecutive pure indexed draws (zero state change between draws).
-    NmV2DrawIndexedItem _pendingIndexedDraws[64];
-    uint32_t _pendingIndexedDrawCount;
+    // R14-2 + M5-1 (P0-4): Unified 64-slot batch buffer for consecutive pure direct or indexed draws.
+    union {
+        NmV2DrawIndexedItem indexed[64];
+        NmV2DrawDirectItem direct[64];
+    } _pendingDraws;
+    NmV2ShaderUboBinding _pendingDrawUniform;
+    uint64_t _pendingDrawUboSliceSize;
+    uint64_t _pendingDrawOffsets[64];
+    uint32_t _pendingDrawCount;
+    BOOL _pendingDrawIsDirect;
     __unsafe_unretained NMV2Buffer *_lastPendingDrawIb;
     __unsafe_unretained NMV2Buffer *_lastRecordedReadIb;
     uint64_t _lastRecordedReadIbOff;
@@ -877,7 +884,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     NSUInteger _visibilityOffset;
 }
 @property(copy, nullable) NSString *label;
-- (BOOL)_flushPendingIndexedDraws;
+- (BOOL)_flushPendingDraws;
 - (void)_flushViewportsAndScissors;
 - (void)_resetSubEncoderState;
 @end
