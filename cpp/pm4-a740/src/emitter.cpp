@@ -1047,6 +1047,14 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                 case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
                     has_compute = true;
                     break;
+                case NM_CMD_SET_SHADER_UBO:
+                case NM_CMD_SET_GRAPHICS_CONSTANTS:
+                    if (commands[i].inline_args[0] == 5u) {
+                        has_compute = true;
+                    } else {
+                        all_compute_safe = false;
+                    }
+                    break;
                 case NM_CMD_BARRIER:
                 case NM_CMD_WRITE_TIMESTAMP:
                 case NM_CMD_SIGNAL_FENCE:
