@@ -3495,6 +3495,9 @@ struct NMV2RenderBytes {
     uint32_t _cachedCsPushConstBytes;
     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
+    // A useResource: declaration lasts beyond the dispatch that first registered
+    // the resource. Argument-buffer pointees are absent from ordinary slot tracking.
+    BOOL _pendingDeclaredBufferWrite;
     NSMutableArray<NMV2Heap *> *_declaredHeaps;
     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.

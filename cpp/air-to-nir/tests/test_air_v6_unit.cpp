@@ -6148,6 +6148,269 @@ static bool test_stage_input(ir3_compiler *ir3, bool pair) {
     input.region_buffer = 2;
     return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, m.mod, ep, opts).status == NM_AIR_ERR_INVALID_ARGUMENT;
 }
+
+// M5-1 regression (snwct@904dfa3): Nullable PtrKind::GlobalAddr pointers spilled across
+// SpillSlot, LocalPtrSlot alloca, and pointer PHI MUST preserve their dynamic `va == 0`
+// null check (never fold `if (p != nullptr)` to constant true).
+static bool test_m5_1_global_addr_spill_phi_localptr_null_check(struct ir3_compiler *ir3) {
+    auto verify_guarded_global_load = [](const char *tag, const LoweringResult &res) -> bool {
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] %s compile failed: st=%d err=%s\n",
+                         tag, res.status, res.error_detail.c_str());
+            return false;
+        }
+        const size_t pos_if = res.nir_text.find("if ");
+        const size_t pos_lg = res.nir_text.find("load_global");
+        const bool has_cmp = (res.nir_text.find("ieq") != std::string::npos ||
+                              res.nir_text.find("ine") != std::string::npos);
+        if (pos_if == std::string::npos || pos_lg == std::string::npos ||
+            pos_if > pos_lg || !has_cmp) {
+            std::fprintf(stderr,
+                         "[FAIL] %s folded GlobalAddr null check (pos_if=%zu pos_lg=%zu has_cmp=%d)!\n%s\n",
+                         tag, pos_if, pos_lg, (int)has_cmp, res.nir_text.c_str());
+            return false;
+        }
+        return true;
+    };
+
+    auto make_global_ptr_from_u64_buf = [](ModBuilder &mb, uint32_t fidx, uint32_t bb,
+                                           uint32_t u64_buf, uint32_t idx_val,
+                                           uint32_t tp_u64d, uint32_t ti64, uint32_t tp_f32d) -> uint32_t {
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_u64d; gep.aux_type_id = ti64;
+        gep.operands = {u64_buf, idx_val};
+        const uint32_t p64 = mb.emit(fidx, bb, gep);
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti64; ld.operands = {p64}; ld.alignment = 8;
+        const uint32_t va = mb.emit(fidx, bb, ld);
+        AirInst itp{}; itp.kind = InstKind::Cast; itp.opcode = 10; /* inttoptr */ itp.type_id = tp_f32d;
+        itp.operands = {va};
+        return mb.emit(fidx, bb, itp);
+    };
+
+    // 1. GlobalAddr Select(..., nullptr) -> cross-BB SpillSlot -> if (psrc2 != nullptr)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_u64d = mb.t_ptr(ti64, 1);
+        const uint32_t tp_f32d = mb.t_ptr(tf32, 1);
+
+        const uint32_t fidx = mb.add_func("m5_1_ga_spill_null_cs",
+                                          mb.t_fn(tv, {tp_u64d, tp_f32d, ti32}), false);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i1 = mb.add_const_int(ti32, 1);
+        const uint32_t c_null = mb.add_const_null(tp_f32d);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.0f);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const uint32_t src0 = make_global_ptr_from_u64_buf(mb, fidx, 0, args[0], c_i0, tp_u64d, ti64, tp_f32d);
+        const uint32_t src2 = make_global_ptr_from_u64_buf(mb, fidx, 0, args[0], c_i1, tp_u64d, ti64, tp_f32d);
+
+        AirInst cmp_diff{}; cmp_diff.kind = InstKind::Cmp; cmp_diff.opcode = 33; cmp_diff.type_id = ti1;
+        cmp_diff.operands = {src2, src0};
+        const uint32_t is_diff = mb.emit(fidx, 0, cmp_diff);
+        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tp_f32d;
+        sel.operands = {is_diff, src2, c_null};
+        const uint32_t psrc2 = mb.emit(fidx, 0, sel);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_true_bb = 1;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst cmp_nn{}; cmp_nn.kind = InstKind::Cmp; cmp_nn.opcode = 33; cmp_nn.type_id = ti1;
+        cmp_nn.operands = {psrc2, c_null};
+        const uint32_t has_sink = mb.emit(fidx, 1, cmp_nn);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = has_sink; br1.br_true_bb = 2; br1.br_false_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {psrc2}; ld.alignment = 4;
+        const uint32_t sink_v = mb.emit(fidx, 2, ld);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tf32;
+        phi.phi = {{c_f0, 1}, {sink_v, 2}};
+        const uint32_t out_v = mb.emit(fidx, 3, phi);
+        AirInst dgp{}; dgp.kind = InstKind::Gep; dgp.type_id = tp_f32d; dgp.aux_type_id = tf32;
+        dgp.operands = {args[1], args[2]};
+        const uint32_t dp = mb.emit(fidx, 3, dgp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dp, out_v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m5_1_ga_spill_null_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 8),
+            make_buf_arg(1, 1, 1, 0, 4),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (!verify_guarded_global_load("m5_1_ga_spill_null_cs", res)) return false;
+    }
+
+    // 2. LocalPtrSlot alloca storing GlobalAddr Select(..., nullptr) -> cross-BB reload -> if (p != nullptr)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_u64d = mb.t_ptr(ti64, 1);
+        const uint32_t tp_f32d = mb.t_ptr(tf32, 1);
+        const uint32_t tp_slot = mb.t_ptr(tp_f32d, 0);
+
+        const uint32_t fidx = mb.add_func("m5_1_ga_localptr_null_cs",
+                                          mb.t_fn(tv, {tp_u64d, tp_f32d, ti32}), false);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_i1 = mb.add_const_int(ti32, 1);
+        const uint32_t c_null = mb.add_const_null(tp_f32d);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.0f);
+
+        mb.begin_func_body(fidx, 4);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const uint32_t src0 = make_global_ptr_from_u64_buf(mb, fidx, 0, args[0], c_i0, tp_u64d, ti64, tp_f32d);
+        const uint32_t src2 = make_global_ptr_from_u64_buf(mb, fidx, 0, args[0], c_i1, tp_u64d, ti64, tp_f32d);
+        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_slot; al.aux_type_id = tp_f32d; al.alignment = 8;
+        const uint32_t slot = mb.emit(fidx, 0, al);
+        AirInst cmp_diff{}; cmp_diff.kind = InstKind::Cmp; cmp_diff.opcode = 33; cmp_diff.type_id = ti1;
+        cmp_diff.operands = {src2, src0};
+        const uint32_t is_diff = mb.emit(fidx, 0, cmp_diff);
+        AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tp_f32d;
+        sel.operands = {is_diff, src2, c_null};
+        const uint32_t psrc2 = mb.emit(fidx, 0, sel);
+        AirInst stp{}; stp.kind = InstKind::Store; stp.type_id = tv; stp.operands = {slot, psrc2}; stp.alignment = 8;
+        mb.emit(fidx, 0, stp, false);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_true_bb = 1;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst ldp{}; ldp.kind = InstKind::Load; ldp.type_id = tp_f32d; ldp.operands = {slot}; ldp.alignment = 8;
+        const uint32_t lp = mb.emit(fidx, 1, ldp);
+        AirInst cmp_nn{}; cmp_nn.kind = InstKind::Cmp; cmp_nn.opcode = 33; cmp_nn.type_id = ti1;
+        cmp_nn.operands = {lp, c_null};
+        const uint32_t has_p = mb.emit(fidx, 1, cmp_nn);
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_is_cond = true;
+        br1.br_cond_val = has_p; br1.br_true_bb = 2; br1.br_false_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {lp}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 2, ld);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tf32;
+        phi.phi = {{c_f0, 1}, {v, 2}};
+        const uint32_t out_v = mb.emit(fidx, 3, phi);
+        AirInst dgp{}; dgp.kind = InstKind::Gep; dgp.type_id = tp_f32d; dgp.aux_type_id = tf32;
+        dgp.operands = {args[1], args[2]};
+        const uint32_t dp = mb.emit(fidx, 3, dgp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dp, out_v}; st.alignment = 4;
+        mb.emit(fidx, 3, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 3, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m5_1_ga_localptr_null_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 8),
+            make_buf_arg(1, 1, 1, 0, 4),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (!verify_guarded_global_load("m5_1_ga_localptr_null_cs", res)) return false;
+    }
+
+    // 3. Pointer PHI merging GlobalAddr and nullptr -> if (p != nullptr)
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti1 = mb.t_int(1);
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t ti64 = mb.t_int(64);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_u64d = mb.t_ptr(ti64, 1);
+        const uint32_t tp_f32d = mb.t_ptr(tf32, 1);
+
+        const uint32_t fidx = mb.add_func("m5_1_ga_phi_null_cs",
+                                          mb.t_fn(tv, {tp_u64d, tp_f32d, ti32}), false);
+        const uint32_t c_null = mb.add_const_null(tp_f32d);
+        const uint32_t c_i0 = mb.add_const_int(ti32, 0);
+        const uint32_t c_f0 = mb.add_const_float(tf32, 0.0f);
+
+        mb.begin_func_body(fidx, 6);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        const uint32_t gp = make_global_ptr_from_u64_buf(mb, fidx, 0, args[0], c_i0, tp_u64d, ti64, tp_f32d);
+        AirInst cmp0{}; cmp0.kind = InstKind::Cmp; cmp0.opcode = 33; cmp0.type_id = ti1;
+        cmp0.operands = {args[2], c_i0};
+        const uint32_t nz = mb.emit(fidx, 0, cmp0);
+        AirInst br0{}; br0.kind = InstKind::Br; br0.br_is_cond = true;
+        br0.br_cond_val = nz; br0.br_true_bb = 1; br0.br_false_bb = 2;
+        mb.emit(fidx, 0, br0, false);
+
+        AirInst br1{}; br1.kind = InstKind::Br; br1.br_true_bb = 3;
+        mb.emit(fidx, 1, br1, false);
+        AirInst br2{}; br2.kind = InstKind::Br; br2.br_true_bb = 3;
+        mb.emit(fidx, 2, br2, false);
+
+        AirInst pphi{}; pphi.kind = InstKind::Phi; pphi.type_id = tp_f32d;
+        pphi.phi = {{gp, 1}, {c_null, 2}};
+        const uint32_t pv = mb.emit(fidx, 3, pphi);
+        AirInst cmp_nn{}; cmp_nn.kind = InstKind::Cmp; cmp_nn.opcode = 33; cmp_nn.type_id = ti1;
+        cmp_nn.operands = {pv, c_null};
+        const uint32_t has_p = mb.emit(fidx, 3, cmp_nn);
+        AirInst br3{}; br3.kind = InstKind::Br; br3.br_is_cond = true;
+        br3.br_cond_val = has_p; br3.br_true_bb = 4; br3.br_false_bb = 5;
+        mb.emit(fidx, 3, br3, false);
+
+        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {pv}; ld.alignment = 4;
+        const uint32_t v = mb.emit(fidx, 4, ld);
+        AirInst br4{}; br4.kind = InstKind::Br; br4.br_true_bb = 5;
+        mb.emit(fidx, 4, br4, false);
+
+        AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = tf32;
+        phi.phi = {{c_f0, 3}, {v, 4}};
+        const uint32_t out_v = mb.emit(fidx, 5, phi);
+        AirInst dgp{}; dgp.kind = InstKind::Gep; dgp.type_id = tp_f32d; dgp.aux_type_id = tf32;
+        dgp.operands = {args[1], args[2]};
+        const uint32_t dp = mb.emit(fidx, 5, dgp);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {dp, out_v}; st.alignment = 4;
+        mb.emit(fidx, 5, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 5, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m5_1_ga_phi_null_cs";
+        ep.inputs = {
+            make_buf_arg(0, 0, 1, 0, 8),
+            make_buf_arg(1, 1, 1, 0, 4),
+            make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions opts{};
+        opts.bindless = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+        if (!verify_guarded_global_load("m5_1_ga_phi_null_cs", res)) return false;
+    }
+
+    std::printf("[PASS] m5_1 GlobalAddr null-flag across SpillSlot / LocalPtrSlot / PHI (va==0 preserved, 0 false fold)\n");
+    return true;
+}
 #endif
 
 int main() {
@@ -6526,11 +6789,12 @@ int main() {
         bool bin_ok = true;
         struct fd_dev_id dev830{};
         dev830.chip_id = NM_AIR_CHIP_ADRENO_830;
+        const struct fd_dev_info *info830 = fd_dev_info_raw(&dev830);
         struct ir3_compiler_options c830_opts{};
         c830_opts.bindless_fb_read_descriptor = -1;
         c830_opts.bindless_fb_read_slot = -1;
         c830_opts.imm_consts_via_preamble = true;
-        struct ir3_compiler *ir3_830 = ir3_compiler_create(nullptr, &dev830, &c830_opts);
+        struct ir3_compiler *ir3_830 = info830 ? ir3_compiler_create(nullptr, &dev830, info830, &c830_opts) : nullptr;
         if (!ir3_830) {
             std::fprintf(stderr, "[FAIL] m3_4_a830_binning_vs: ir3_compiler_create(A830) returned null\n");
             bin_ok = false;
@@ -6560,13 +6824,13 @@ int main() {
                 return m.emit(f, 0, ld);
             };
             const uint32_t pos = load_at(vid);
-            AirInst i1{}; i1.kind = InstKind::BinOp; i1.binop = BinOp::Add; i1.type_id = u32; i1.operands = {vid, c1};
+            AirInst i1{}; i1.kind = InstKind::BinOp; i1.opcode = 0; /* Add */ i1.type_id = u32; i1.operands = {vid, c1};
             const uint32_t v1 = load_at(m.emit(f, 0, i1));
-            AirInst i2{}; i2.kind = InstKind::BinOp; i2.binop = BinOp::Add; i2.type_id = u32; i2.operands = {vid, c2};
+            AirInst i2{}; i2.kind = InstKind::BinOp; i2.opcode = 0; /* Add */ i2.type_id = u32; i2.operands = {vid, c2};
             const uint32_t v2 = load_at(m.emit(f, 0, i2));
-            AirInst m1{}; m1.kind = InstKind::BinOp; m1.binop = BinOp::FMul; m1.type_id = v4; m1.operands = {v1, c_scale4};
+            AirInst m1{}; m1.kind = InstKind::BinOp; m1.opcode = 2; /* FMul */ m1.type_id = v4; m1.operands = {v1, c_scale4};
             const uint32_t col = m.emit(f, 0, m1);
-            AirInst m2{}; m2.kind = InstKind::BinOp; m2.binop = BinOp::FAdd; m2.type_id = v4; m2.operands = {v2, c_bias4};
+            AirInst m2{}; m2.kind = InstKind::BinOp; m2.opcode = 0; /* FAdd */ m2.type_id = v4; m2.operands = {v2, c_bias4};
             const uint32_t nrm = m.emit(f, 0, m2);
 
             uint32_t agg = m.add_const_undef(out_ty);
@@ -6575,7 +6839,7 @@ int main() {
             ep.stage = AirStage::Vertex;
             ep.func_name = "a830_binvs_test";
             ep.func_val_id = m.mod.functions[f].value_id;
-            AirArgMeta bmeta{}; bmeta.arg_index = 0; bmeta.kind = AirArgKind::Buffer; bmeta.location_index = 0; bmeta.addr_space = 1;
+            AirArgMeta bmeta{}; bmeta.arg_index = 0; bmeta.kind = AirArgKind::Buffer; bmeta.location_index = 0; bmeta.address_space = 1;
             AirArgMeta vmeta{}; vmeta.arg_index = 1; vmeta.kind = AirArgKind::VertexId;
             ep.inputs = {bmeta, vmeta};
             for (uint32_t fld : {pos, col, nrm}) {
@@ -6681,6 +6945,8 @@ int main() {
             ++failures;
         }
     }
+
+    if (!test_m5_1_global_addr_spill_phi_localptr_null_check(ir3)) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

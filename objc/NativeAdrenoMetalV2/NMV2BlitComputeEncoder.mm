@@ -2345,6 +2345,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             }
             return;
         }
+        if (scope & MTLBarrierScopeBuffers) _pendingDeclaredBufferWrite = NO;
         _cmdBuf->_hasGpuCommands = YES;
     }
 }
@@ -2712,6 +2713,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 }
 - (void)_resetComputeBatchStateOnSplit {
+    _pendingDeclaredBufferWrite = NO;
     if (_pipeline) _computePipelineDirty = YES;
     _csBindlessDirty = YES;
     _csHasEmittedBindless = NO;
@@ -3068,6 +3070,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch via bitmasks (reusing
     // _scratchPhysAcc with zero heap allocs!) and record them ATOMICALLY in one call.
+    bool declaresWritableBuffer = false;
     {
         auto computeTexWritable = [&](__unsafe_unretained NMV2Texture *tex, uint32_t t) -> BOOL {
             if (!_pipeline->_hasBindingReflection) {
@@ -3113,6 +3116,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
+                    declaresWritableBuffer |= (dw != NO);
                     if (db->_physRange.byteExtent != 0ULL) {
                         nm_v2_append_buffer_subrange_access(_scratchPhysAcc, db, 0ULL, (uint64_t)db->_length, dw);
                     }
@@ -3146,6 +3150,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             return;
         }
         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
+    }
+
+    // Serial dispatches must see writes through persistent useResource: buffers
+    // even when the next argument table has a different token. One buffer
+    // barrier covers all such pointees. Keep concurrent encoders caller-ordered.
+    if (_pendingDeclaredBufferWrite) {
+        [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (_pendingDeclaredBufferWrite) return; // barrier failed, command buffer carries the error
     }
 
     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
@@ -3909,6 +3921,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
             _hasLastDpWords = YES;
         }
     }
+    _pendingDeclaredBufferWrite = (declaresWritableBuffer && _dispatchType == MTLDispatchTypeSerial) ? YES : NO;
     _cmdBuf->_diagDispatchCount += 1u;
     if (_pipeline) {
         const uint64_t gWork = (uint64_t)threadgroupsPerGrid.width * (uint64_t)threadgroupsPerGrid.height;

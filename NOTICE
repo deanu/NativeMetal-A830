@@ -1,0 +1,22 @@
+NativeMetal-A830 Third-Party & Community Attribution Notice
+===========================================================
+
+This repository (NativeMetal-A830) builds on UniXNU/NativeMetal and incorporates
+selected bug fixes, architectural patterns, and Adreno 830 (SM8750) optimizations
+adapted from community projects. All referenced upstream/community sources are
+credited below:
+
+1. UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal)
+   - Commit e162c42b ("fix(objc): order writes to declared buffers across serial dispatches"):
+     Referenced for tracking `_pendingDeclaredBufferWrite` in `NMV2BlitComputeEncoder.mm`
+     to insert `MTLBarrierScopeBuffers` between serial compute dispatches using writable
+     `useResource:` buffers.
+   - Commit 044b9cec ("fix(objc): keep UBO specialization metadata when cloning cached functions"):
+     Audited against `nm_v2_clone_compiled_function` in `NMV2PipelineCompiler.mm` (UBO
+     constant specialization ivars are not yet present in this branch).
+
+2. snwct/NativeMetal_SM8750 (https://github.com/snwct/NativeMetal_SM8750)
+   - Commit 904dfa3c ("fix(air): evaluate GlobalAddr va==0 null flag across SpillSlot, LocalPtrSlot, and VFT"):
+     Referenced for evaluating `effective_global_va(p) == 0` in `eval_ptr_null_flag_rec()`
+     and propagating 64-bit `GlobalAddr` VA/null state across `SpillSlot`, `LocalPtrSlot`,
+     `combine_selected_ptrs()`, `cmp_ptrs_eq()`, and VFT store/load in `cpp/air-to-nir/src/air_to_nir.cpp`.

@@ -685,6 +685,7 @@ private:
         nir_variable *base_id_var = nullptr;
         nir_variable *offset_var = nullptr;
         nir_variable *null_var = nullptr;
+        nir_variable *global_va_var = nullptr;
         bool has_null_state = false;
         std::vector<PointerRef> bases;
     };
@@ -864,11 +865,31 @@ private:
             }
             return r;
         }
+        if (t_inv && f.kind == PtrKind::GlobalAddr) {
+            PointerRef r = f;
+            if (ptid) r.pointee_tid = ptid;
+            r.global_va = nir_bcsel(&b_, cond, nir_imm_int64(&b_, 0), effective_global_va(f));
+            r.byte_offset = nir_imm_int(&b_, 0);
+            r.null_tex_cond = f.null_tex_cond
+                                  ? nir_bcsel(&b_, cond, nir_imm_true(&b_), f.null_tex_cond)
+                                  : nullptr;
+            return r;
+        }
+        if (f_inv && t.kind == PtrKind::GlobalAddr) {
+            PointerRef r = t;
+            if (ptid) r.pointee_tid = ptid;
+            r.global_va = nir_bcsel(&b_, cond, effective_global_va(t), nir_imm_int64(&b_, 0));
+            r.byte_offset = nir_imm_int(&b_, 0);
+            r.null_tex_cond = t.null_tex_cond
+                                  ? nir_bcsel(&b_, cond, t.null_tex_cond, nir_imm_true(&b_))
+                                  : nullptr;
+            return r;
+        }
         if (t_inv || (t.kind == PtrKind::Texture && t.is_null_tex && !t.null_tex_cond &&
                       f.kind == PtrKind::Texture && !f.is_null_tex)) {
             PointerRef r = f;
             if (ptid) r.pointee_tid = ptid;
-            nir_def *fn = f.null_tex_cond ? f.null_tex_cond : nir_imm_bool(&b_, f.is_null_tex);
+            nir_def *fn = eval_ptr_null_flag_rec(f);
             r.null_tex_cond = nir_bcsel(&b_, cond, nir_imm_true(&b_), fn);
             return r;
         }
@@ -876,7 +897,7 @@ private:
                       t.kind == PtrKind::Texture && !t.is_null_tex)) {
             PointerRef r = t;
             if (ptid) r.pointee_tid = ptid;
-            nir_def *tn = t.null_tex_cond ? t.null_tex_cond : nir_imm_bool(&b_, t.is_null_tex);
+            nir_def *tn = eval_ptr_null_flag_rec(t);
             r.null_tex_cond = nir_bcsel(&b_, cond, tn, nir_imm_true(&b_));
             return r;
         }
@@ -897,8 +918,8 @@ private:
                 }
             }
             if (t.null_tex_cond || f.null_tex_cond || t.is_null_tex || f.is_null_tex) {
-                nir_def *tn = t.null_tex_cond ? t.null_tex_cond : nir_imm_bool(&b_, t.is_null_tex);
-                nir_def *fn = f.null_tex_cond ? f.null_tex_cond : nir_imm_bool(&b_, f.is_null_tex);
+                nir_def *tn = eval_ptr_null_flag_rec(t);
+                nir_def *fn = eval_ptr_null_flag_rec(f);
                 r.null_tex_cond = nir_bcsel(&b_, cond, tn, fn);
             }
             return r;
@@ -914,8 +935,8 @@ private:
         tp->byte_offset = nullptr;
         fp->byte_offset = nullptr;
         if (tp->null_tex_cond || fp->null_tex_cond || tp->is_null_tex || fp->is_null_tex) {
-            nir_def *tn = tp->null_tex_cond ? tp->null_tex_cond : nir_imm_bool(&b_, tp->is_null_tex);
-            nir_def *fn = fp->null_tex_cond ? fp->null_tex_cond : nir_imm_bool(&b_, fp->is_null_tex);
+            nir_def *tn = eval_ptr_null_flag_rec(t);
+            nir_def *fn = eval_ptr_null_flag_rec(f);
             sel.null_tex_cond = nir_bcsel(&b_, cond, tn, fn);
             tp->null_tex_cond = nullptr;
             fp->null_tex_cond = nullptr;
@@ -943,7 +964,12 @@ private:
         nir_def *loaded_bo = lps.offset_var ? nir_load_var(&b_, lps.offset_var) : nir_imm_int(&b_, 0);
         if (lps.bases.size() == 1u) {
             p = lps.bases[0];
-            p.byte_offset = loaded_bo;
+            if (p.kind == PtrKind::GlobalAddr && lps.global_va_var) {
+                p.global_va = nir_load_var(&b_, lps.global_va_var);
+                p.byte_offset = nir_imm_int(&b_, 0);
+            } else {
+                p.byte_offset = loaded_bo;
+            }
             p.pointee_tid = ptid;
         } else {
             nir_def *bid = nir_load_var(&b_, lps.base_id_var);
@@ -961,10 +987,13 @@ private:
             lps.offset_var = create_temp_var(glsl_uint_type(), "lptr_off");
             lps.null_var = create_temp_var(glsl_bool_type(), "lptr_null");
         }
+        if (ptr_has_global_addr_rec(p) && !lps.global_va_var) {
+            lps.global_va_var = create_temp_var(glsl_uint64_t_type(), "lptr_gva");
+        }
         if (!collect_ptr_active_bases(p, lps.bases)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
         }
-        if (p.null_tex_cond || p.is_null_tex || p.kind == PtrKind::Invalid) {
+        if (p.null_tex_cond || p.is_null_tex || p.kind == PtrKind::Invalid || ptr_has_global_addr_rec(p)) {
             lps.has_null_state = true;
         }
         nir_def *bid = nir_imm_int(&b_, 0);
@@ -973,6 +1002,7 @@ private:
         }
         nir_def *poff = p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0);
         nir_def *pnull = eval_ptr_null_flag_rec(p);
+        nir_def *pgva = lps.global_va_var ? eval_ptr_global_va_rec(p) : nullptr;
         if (cond) {
             nir_def *old_bid = nir_load_var(&b_, lps.base_id_var);
             nir_def *old_off = nir_load_var(&b_, lps.offset_var);
@@ -980,20 +1010,37 @@ private:
             nir_store_var(&b_, lps.base_id_var, nir_bcsel(&b_, cond, bid, old_bid), 1);
             nir_store_var(&b_, lps.offset_var, nir_bcsel(&b_, cond, poff, old_off), 1);
             nir_store_var(&b_, lps.null_var, nir_bcsel(&b_, cond, pnull, old_null), 1);
+            if (lps.global_va_var) {
+                nir_def *old_gva = nir_load_var(&b_, lps.global_va_var);
+                nir_store_var(&b_, lps.global_va_var, nir_bcsel(&b_, cond, pgva, old_gva), 1);
+            }
         } else {
             nir_store_var(&b_, lps.base_id_var, bid, 1);
             nir_store_var(&b_, lps.offset_var, poff, 1);
             nir_store_var(&b_, lps.null_var, pnull, 1);
+            if (lps.global_va_var) {
+                nir_store_var(&b_, lps.global_va_var, pgva, 1);
+            }
         }
         return true;
     }
 
+    // B1-P0.4: Check null_tex_cond FIRST before recursing into Selected leaves!
+    // Also evaluate GlobalAddr (va == 0) so nullable GlobalAddr pointers spilled through
+    // SpillSlot / LocalPtrSlot / VFT / Selected retain their true 64-bit VA null state.
     nir_def *eval_ptr_null_flag_rec(const PointerRef &p) {
         if (p.null_tex_cond) return p.null_tex_cond;
-        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
-            return nir_bcsel(&b_, p.sel_cond, eval_ptr_null_flag_rec(*p.sel_true), eval_ptr_null_flag_rec(*p.sel_false));
+        if (p.kind == PtrKind::GlobalAddr) {
+            return nir_ieq_imm(&b_, effective_global_va(p), 0);
         }
-        return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            PointerRef t = *p.sel_true;
+            PointerRef f = *p.sel_false;
+            if (!t.byte_offset) t.byte_offset = p.byte_offset;
+            if (!f.byte_offset) f.byte_offset = p.byte_offset;
+            return nir_bcsel(&b_, p.sel_cond, eval_ptr_null_flag_rec(t), eval_ptr_null_flag_rec(f));
+        }
+        return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid || p.kind == PtrKind::PredicatedOff);
     }
 
     bool resolve_ptr_base_id_rec(const PointerRef &p,
@@ -1299,6 +1346,26 @@ private:
             }
         }
         return base;
+    }
+
+    bool ptr_has_global_addr_rec(const PointerRef &p) const {
+        if (p.kind == PtrKind::GlobalAddr) return true;
+        if (p.kind == PtrKind::Selected && p.sel_true && p.sel_false) {
+            return ptr_has_global_addr_rec(*p.sel_true) || ptr_has_global_addr_rec(*p.sel_false);
+        }
+        return false;
+    }
+
+    nir_def *eval_ptr_global_va_rec(const PointerRef &p) {
+        if (p.kind == PtrKind::GlobalAddr) return effective_global_va(p);
+        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
+            PointerRef t = *p.sel_true;
+            PointerRef f = *p.sel_false;
+            if (!t.byte_offset) t.byte_offset = p.byte_offset;
+            if (!f.byte_offset) f.byte_offset = p.byte_offset;
+            return nir_bcsel(&b_, p.sel_cond, eval_ptr_global_va_rec(t), eval_ptr_global_va_rec(f));
+        }
+        return nir_imm_int64(&b_, 0);
     }
 
     bool can_materialize_buffer_va(const PointerRef &p) const {
@@ -5833,17 +5900,8 @@ private:
             return true;
         }
         if (starts_with(name, "air.is_null_texture_")) {
-            // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
-            // PHIs (T0, T1, null) properly report true when null!
-            auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
-                if (tp.null_tex_cond) return tp.null_tex_cond;
-                if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
-                    return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
-                }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
-            };
             if (!args.empty() && args[0].is_ptr) {
-                out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
+                out.ssa = eval_ptr_null_flag_rec(args[0].ptr);
             } else {
                 out.ssa = nir_imm_true(&b_);
             }
@@ -7469,8 +7527,8 @@ private:
                             }
                             if (!base_eq) return nullptr;
                             if (a.null_tex_cond || b.null_tex_cond) {
-                                nir_def *an = a.null_tex_cond ? a.null_tex_cond : nir_imm_false(&b_);
-                                nir_def *bn = b.null_tex_cond ? b.null_tex_cond : nir_imm_false(&b_);
+                                nir_def *an = eval_ptr_null_flag_rec(a);
+                                nir_def *bn = eval_ptr_null_flag_rec(b);
                                 nir_def *both_null = nir_iand(&b_, an, bn);
                                 nir_def *either_null = nir_ior(&b_, an, bn);
                                 return nir_bcsel(&b_, either_null, both_null, base_eq);
@@ -8156,14 +8214,22 @@ private:
                         if (!ss.has_ptr_tmpl && v.ptr.kind != PtrKind::Invalid) {
                             ss.ptr_tmpl = v.ptr;
                             ss.ptr_tmpl.byte_offset = nullptr;
+                            ss.ptr_tmpl.global_va = nullptr;
                             ss.ptr_tmpl.null_tex_cond = nullptr;
                             ss.has_ptr_tmpl = true;
                         }
                         nir_store_var(&b_, ss.var, v.ptr.byte_offset ? v.ptr.byte_offset : nir_imm_int(&b_, 0), 1);
+                        if (ss.global_va_var) {
+                            if (v.ptr.kind == PtrKind::GlobalAddr) {
+                                nir_store_var(&b_, ss.global_va_var, effective_global_va(v.ptr), 1);
+                            } else if (v.ptr.kind == PtrKind::Selected && ptr_has_global_addr_rec(v.ptr)) {
+                                nir_store_var(&b_, ss.global_va_var, eval_ptr_global_va_rec(v.ptr), 1);
+                            } else if (v.ptr.kind == PtrKind::Invalid) {
+                                nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
+                            }
+                        }
                         if (ss.null_tex_var) {
-                            nir_def *nf = v.ptr.null_tex_cond
-                                              ? v.ptr.null_tex_cond
-                                              : nir_imm_bool(&b_, v.ptr.is_null_tex || v.ptr.kind == PtrKind::Invalid);
+                            nir_def *nf = eval_ptr_null_flag_rec(v.ptr);
                             if (v.ptr.null_tex_cond || v.ptr.is_null_tex || v.ptr.kind == PtrKind::Invalid) {
                                 ss.has_null_state = true;
                             }
@@ -8183,7 +8249,12 @@ private:
                     } else if (ss.is_ptr_offset && ss.has_ptr_tmpl) {
                         out_v.is_ptr = true;
                         out_v.ptr = ss.ptr_tmpl;
-                        out_v.ptr.byte_offset = nir_load_var(&b_, ss.var);
+                        if (out_v.ptr.kind == PtrKind::GlobalAddr && ss.global_va_var) {
+                            out_v.ptr.global_va = nir_load_var(&b_, ss.global_va_var);
+                            out_v.ptr.byte_offset = nir_imm_int(&b_, 0);
+                        } else {
+                            out_v.ptr.byte_offset = nir_load_var(&b_, ss.var);
+                        }
                         if (ss.null_tex_var && ss.has_null_state) {
                             out_v.ptr.null_tex_cond = nir_load_var(&b_, ss.null_tex_var);
                         }
@@ -10511,14 +10582,7 @@ private:
             }
         }
 
-        // B1-P0.4: Check null_tex_cond FIRST before recursing into Selected leaves!
-        auto eval_ptr_null_flag = [&](auto &self, const PointerRef &p) -> nir_def * {
-            if (p.null_tex_cond) return p.null_tex_cond;
-            if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
-                return nir_bcsel(&b_, p.sel_cond, self(self, *p.sel_true), self(self, *p.sel_false));
-            }
-            return nir_imm_bool(&b_, p.is_null_tex || p.kind == PtrKind::Invalid);
-        };
+
         auto resolve_ptr_base_id = [&](auto &self, const PointerRef &p,
                                        const std::vector<PointerRef> &bases,
                                        nir_def *&out_id) -> bool {
@@ -10592,6 +10656,8 @@ private:
                 if (ss.global_va_var) {
                     if (dv.ptr.kind == PtrKind::GlobalAddr) {
                         nir_store_var(&b_, ss.global_va_var, effective_global_va(dv.ptr), 1);
+                    } else if (dv.ptr.kind == PtrKind::Selected && ptr_has_global_addr_rec(dv.ptr)) {
+                        nir_store_var(&b_, ss.global_va_var, eval_ptr_global_va_rec(dv.ptr), 1);
                     } else if (dv.ptr.kind == PtrKind::Invalid) {
                         nir_store_var(&b_, ss.global_va_var, nir_imm_int64(&b_, 0), 1);
                     }
@@ -10601,14 +10667,14 @@ private:
                     if (!resolve_ptr_base_id(resolve_ptr_base_id, dv.ptr, ss.multi_bases, bid)) return false;
                     nir_store_var(&b_, ss.base_id_var, bid, 1);
                     if (ss.null_tex_var) {
-                        nir_store_var(&b_, ss.null_tex_var, eval_ptr_null_flag(eval_ptr_null_flag, dv.ptr), 1);
+                        nir_store_var(&b_, ss.null_tex_var, eval_ptr_null_flag_rec(dv.ptr), 1);
                     }
                 } else if (ss.null_tex_var) {
                     nir_def *flag = nullptr;
                     if (dv.ptr.kind == PtrKind::Selected) {
                         flag = dv.ptr.sel_cond ? dv.ptr.sel_cond : nir_imm_false(&b_);
                     } else {
-                        flag = eval_ptr_null_flag(eval_ptr_null_flag, dv.ptr);
+                        flag = eval_ptr_null_flag_rec(dv.ptr);
                     }
                     nir_store_var(&b_, ss.null_tex_var, flag, 1);
                 }
