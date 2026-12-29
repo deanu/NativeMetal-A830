@@ -86,6 +86,8 @@ typedef struct NMV2RuntimeConfig {
     uint32_t compiler_workers;           // NATIVE_METAL_COMPILER_WORKERS (valid iff compiler_workers_set)
     bool compiler_workers_set;
     uint64_t air_compiler_idle_ns;       // NATIVE_METAL_AIR_COMPILER_IDLE_MS (default: 10s, 10ms..600s)
+    uint32_t air_service_workers;        // NM_A830_AIR_SERVICE_WORKERS (default: 2, range 1..4)
+    uint64_t air_service_timeout_ms;     // NM_A830_AIR_SERVICE_TIMEOUT_MS (default: 15000, range 1000..60000)
     double log_slow_submit_ms;           // NATIVE_METAL_LOG_SLOW_SUBMIT_MS (default: 0.0)
     bool disable_seed_cache;             // NATIVE_METAL_DISABLE_SEED_CACHE == '1' (default: false)
     const char *seed_cache_dir;          // NATIVE_METAL_SEED_CACHE_DIR (default: NULL)

@@ -34,6 +34,22 @@ static bool nm_air_service_enabled() {
 #endif
 }
 
+static constexpr uint32_t kNmAirMaxWorkers = 4u;
+
+static uint32_t nm_air_service_worker_count() {
+    uint32_t w = nm_v2_cfg()->air_service_workers;
+    if (w < 1u) w = 2u;
+    if (w > kNmAirMaxWorkers) w = kNmAirMaxWorkers;
+    return w;
+}
+
+static uint64_t nm_air_service_timeout_ns() {
+    uint64_t ms = nm_v2_cfg()->air_service_timeout_ms;
+    if (ms < 1000ULL) ms = 15000ULL;
+    if (ms > 60000ULL) ms = 60000ULL;
+    return ms * 1000000ULL;
+}
+
 static char nmAirKey;
 static char nmAirContext;
 static constexpr NSUInteger nmAirFlags = (1u << 3) | (1u << 4) | (1u << 8);
@@ -43,14 +59,19 @@ static constexpr NSUInteger nmAirFlags = (1u << 3) | (1u << 4) | (1u << 8);
     dispatch_semaphore_t _available;
     dispatch_queue_t _worker;
     MTLCompiler *_compiler;
-    id<MTLFunction> _entry;
+    id<MTLLibrary> _lib;
+    id<MTLFunction> _entries[kNmAirMaxWorkers];
+    uint32_t _slotCount;
+    uint32_t _freeSlotMask;
 }
 @end
 @implementation NMAirService
 - (instancetype)init {
     if ((self = [super init])) {
-        _available = dispatch_semaphore_create(1);
-        _worker = dispatch_queue_create("org.deanu.nm.air", DISPATCH_QUEUE_SERIAL);
+        _slotCount = nm_air_service_worker_count();
+        _freeSlotMask = (1u << _slotCount) - 1u;
+        _available = dispatch_semaphore_create((long)_slotCount);
+        _worker = dispatch_queue_create("org.deanu.nm.air", DISPATCH_QUEUE_CONCURRENT);
     }
     return self;
 }
@@ -74,7 +95,7 @@ static NMAirService *nm_air_service(id device) {
 @implementation NMAirDeviceCallbacks
 - (int)llvmVersion { return 32023; }
 - (int)threadsPerCompilerProcess { return 1; }
-- (int)maximumCompilerProcessesCount { return 1; }
+- (int)maximumCompilerProcessesCount { return (int)nm_air_service_worker_count(); }
 - (int)defaultCompilerProcessesCount { return 1; }
 - (MTLCompiler *)newCompilerWithFlags:(NSUInteger)flags {
     const uint32_t chip = nm_v2_device_chip_id(self);
@@ -132,35 +153,73 @@ static NMAirService *nm_air_service(id device) {
 }
 @end
 
+static bool nm_air_is_plugin_diagnostic(NSError *err) {
+    NSString *desc = err.localizedDescription;
+    if (!desc.length) return false;
+    return [desc containsString:@"NM AIR ("] ||
+           [desc containsString:@"Invalid NM AIR"] ||
+           [desc containsString:@"Rejected NM AIR"] ||
+           [desc containsString:@"NM AIR reply still in use"];
+}
+
+// Headerless minimal transport kernels avoid parsing metal_stdlib on cold start,
+// and give each concurrent worker slot a distinct id<MTLFunction> for key attachment.
+static id<MTLFunction> nm_air_service_entry(NMAirService *s, id device, uint32_t slotIdx, NSError **error) {
+    if (slotIdx >= kNmAirMaxWorkers) return nil;
+    @synchronized (s) {
+        if (s->_entries[slotIdx]) return s->_entries[slotIdx];
+        if (!s->_lib) {
+            Class base = nm_v2_device_superclass();
+            SEL sel = @selector(newLibraryWithSource:options:error:);
+            if (!base || !class_respondsToSelector(base, sel)) return nil;
+            struct objc_super sup = {device, base};
+            auto send = (void *(*)(struct objc_super *, SEL, NSString *, MTLCompileOptions *, NSError **))objc_msgSendSuper;
+            id<MTLLibrary> lib = CFBridgingRelease(send(&sup, sel,
+                @"kernel void nm_air_req0(){}\n"
+                 "kernel void nm_air_req1(){}\n"
+                 "kernel void nm_air_req2(){}\n"
+                 "kernel void nm_air_req3(){}\n",
+                nil, error));
+            if (!lib || [lib isKindOfClass:NMV2Library.class]) return nil;
+            s->_lib = lib;
+        }
+        static NSString *const kNames[kNmAirMaxWorkers] = {
+            @"nm_air_req0", @"nm_air_req1", @"nm_air_req2", @"nm_air_req3"
+        };
+        s->_entries[slotIdx] = [s->_lib newFunctionWithName:kNames[slotIdx]];
+        return s->_entries[slotIdx];
+    }
+}
+
+static void nm_air_service_reset_compiler(NMAirService *s, MTLCompiler *stale) {
+    @synchronized (s) {
+        if (stale && s->_compiler == stale) {
+            s->_compiler = nil;
+        }
+    }
+}
+
 // Metal owns the service connection. A private compute entry transports the
 // driver key for any AIR stage. It never enters an application pipeline or IB.
-static NSData *nm_air_service_request(NMAirService *s, id device, NSData *data, NSError **error) {
+static NSData *nm_air_service_request(NMAirService *s, id device, uint32_t slotIdx, NSData *data,
+                                      MTLCompiler **outCompiler, NSError **error) {
     MTLCompiler *compiler = [(NMAirDeviceCallbacks *)device compiler];
+    if (outCompiler) *outCompiler = compiler;
     if (!compiler || ![compiler respondsToSelector:
         @selector(newComputePipelineStateWithDescriptorInternal:options:pipelineCache:destinationBinaryArchive:reflection:error:compilerTask:completionHandler:)])
         return nil;
-    if (!s->_entry) {
-        Class base = nm_v2_device_superclass();
-        SEL sel = @selector(newLibraryWithSource:options:error:);
-        if (!base || !class_respondsToSelector(base, sel)) return nil;
-        struct objc_super sup = {device, base};
-        auto send = (void *(*)(struct objc_super *, SEL, NSString *, MTLCompileOptions *, NSError **))objc_msgSendSuper;
-        id<MTLLibrary> lib = CFBridgingRelease(send(&sup, sel,
-            @"#include <metal_stdlib>\nusing namespace metal;\nkernel void nm_air_request() {}", nil, error));
-        if (!lib || [lib isKindOfClass:NMV2Library.class]) return nil;
-        s->_entry = [lib newFunctionWithName:@"nm_air_request"];
-        if (!s->_entry) return nil;
-    }
+    id<MTLFunction> entry = nm_air_service_entry(s, device, slotIdx, error);
+    if (!entry) return nil;
     MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
-    desc.computeFunction = s->_entry;
-    objc_setAssociatedObject(s->_entry, &nmAirKey, data, OBJC_ASSOCIATION_RETAIN);
+    desc.computeFunction = entry;
+    objc_setAssociatedObject(entry, &nmAirKey, data, OBJC_ASSOCIATION_RETAIN);
     @try {
         id result = [compiler newComputePipelineStateWithDescriptorInternal:desc options:0
             pipelineCache:nil destinationBinaryArchive:nil reflection:nullptr error:error
             compilerTask:nil completionHandler:nil];
         return [result isKindOfClass:NMAirResult.class] ? ((NMAirResult *)result).blob : nil;
     } @finally {
-        objc_setAssociatedObject(s->_entry, &nmAirKey, nil, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(entry, &nmAirKey, nil, OBJC_ASSOCIATION_RETAIN);
     }
 }
 
@@ -168,36 +227,76 @@ static NmAirStatus nm_air_remote_compile(id device, uint32_t chip, const NmAirCo
                                          const NmAirCacheKey &key, NmAirCompiledShader &out) try {
     if (!device) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
     NMAirService *s = nm_air_service(device);
-    // Bound both admission and service time. A stalled worker keeps its slot
-    // until it exits; late replies cannot touch the caller's shader or cache.
-    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC);
+    const uint64_t timeoutNs = nm_air_service_timeout_ns();
+    const auto deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutNs);
     if (dispatch_semaphore_wait(s->_available, deadline)) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    uint32_t slotIdx = 0u;
+    bool gotSlot = false;
+    @synchronized (s) {
+        if (s->_freeSlotMask != 0u) {
+            slotIdx = (uint32_t)__builtin_ctz(s->_freeSlotMask);
+            s->_freeSlotMask &= ~(1u << slotIdx);
+            gotSlot = true;
+        }
+    }
+    if (!gotSlot) {
+        dispatch_semaphore_signal(s->_available);
+        return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    }
     __block NSData *reply = nil;
     __block NSError *failure = nil;
+    __block MTLCompiler *activeCompiler = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSData *payload;
     try {
         auto wire = nm::service::encode(chip, req);
         payload = [NSData dataWithBytes:wire.data() length:wire.size()];
     } catch (...) {
+        @synchronized (s) { s->_freeSlotMask |= (1u << slotIdx); }
         dispatch_semaphore_signal(s->_available);
         return NM_AIR_ERR_INVALID_ARGUMENT;
     }
     dispatch_async(s->_worker, ^{
         @autoreleasepool {
             @try {
-                NSError *err = nil;
-                reply = nm_air_service_request(s, device, payload, &err);
-                failure = err;
+                for (unsigned attempt = 0; attempt < 2u; ++attempt) {
+                    NSError *err = nil;
+                    MTLCompiler *used = nil;
+                    NSData *res = nm_air_service_request(s, device, slotIdx, payload, &used, &err);
+                    @synchronized (s) { activeCompiler = used; }
+                    if (res) {
+                        reply = res;
+                        failure = nil;
+                        break;
+                    }
+                    failure = err;
+                    if (nm_air_is_plugin_diagnostic(err) || attempt > 0u) {
+                        break;
+                    }
+                    // Service disconnect/crash recovery: drop stale compiler handle and retry once.
+                    if (nm_v2_diag_trace_enabled()) {
+                        nm_v2_diag_logf("air-service transport retry slot=%u err=%s",
+                                        slotIdx, err.localizedDescription.UTF8String ?: "nil");
+                    }
+                    nm_air_service_reset_compiler(s, used);
+                }
             } @catch (NSException *e) {
                 failure = nm_make_error(NM_V2_ERR_BACKEND, e.reason ?: @"Metal compiler exception");
             } @finally {
+                @synchronized (s) { s->_freeSlotMask |= (1u << slotIdx); }
                 dispatch_semaphore_signal(done);
                 dispatch_semaphore_signal(s->_available);
             }
         }
     });
-    if (dispatch_semaphore_wait(done, deadline)) return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    if (dispatch_semaphore_wait(done, deadline)) {
+        @synchronized (s) {
+            if (activeCompiler && s->_compiler == activeCompiler) {
+                s->_compiler = nil;
+            }
+        }
+        return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    }
     if (!reply) {
         NSString *message = failure.localizedDescription ?: @"Metal compiler service unavailable";
         out.error_detail_utf8 = strdup(message.UTF8String ?: "NM AIR service error");
@@ -208,6 +307,7 @@ static NmAirStatus nm_air_remote_compile(id device, uint32_t chip, const NmAirCo
     if (!nm::service::unpack(chip, key, bytes, out))
         return NM_AIR_ERR_INVALID_ARGUMENT;
     if (nm_v2_diag_trace_enabled())
-        nm_v2_diag_logf("air-service validated request=%zu reply=%zu", (size_t)payload.length, (size_t)reply.length);
+        nm_v2_diag_logf("air-service validated slot=%u request=%zu reply=%zu",
+                        slotIdx, (size_t)payload.length, (size_t)reply.length);
     return NM_AIR_OK;
 } catch (...) { return NM_AIR_ERR_BACKEND_UNAVAILABLE; }

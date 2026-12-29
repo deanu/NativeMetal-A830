@@ -361,6 +361,36 @@ static void nm_v2_config_populate(void) {
     if (c.air_compiler_idle_ns != 10000ULL * 1000ULL * 1000ULL) {
         nm_v2_append_override(pos, overrides, "air_idle_ms=set");
     }
+    c.air_service_workers = 2u;
+    {
+        const char *env = nm_v2_env_nonempty("NM_A830_AIR_SERVICE_WORKERS");
+        if (env) {
+            char *endp = nullptr;
+            unsigned long w = strtoul(env, &endp, 10);
+            if (endp && endp != env && w >= 1ul) {
+                if (w > 4ul) w = 4ul;
+                c.air_service_workers = (uint32_t)w;
+                if (c.air_service_workers != 2u) {
+                    nm_v2_append_override(pos, overrides, "air_service_workers=set");
+                }
+            }
+        }
+    }
+    c.air_service_timeout_ms = 15000ULL;
+    {
+        const char *env = nm_v2_env_nonempty("NM_A830_AIR_SERVICE_TIMEOUT_MS");
+        if (env) {
+            char *endp = nullptr;
+            unsigned long long ms = strtoull(env, &endp, 10);
+            if (endp && endp != env && ms >= 1000ULL) {
+                if (ms > 60000ULL) ms = 60000ULL;
+                c.air_service_timeout_ms = ms;
+                if (c.air_service_timeout_ms != 15000ULL) {
+                    nm_v2_append_override(pos, overrides, "air_service_timeout_ms=set");
+                }
+            }
+        }
+    }
     {
         const char *e = nm_v2_env_nonempty("NATIVE_METAL_LOG_SLOW_SUBMIT_MS");
         c.log_slow_submit_ms = e ? strtod(e, nullptr) : 0.0;
