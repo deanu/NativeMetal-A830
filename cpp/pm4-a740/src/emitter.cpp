@@ -1174,6 +1174,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
         uint32_t dyn_precomp_next = 0u;
         // VS-only pipeline dedup for VSC binning IB2 (skips FS-only pipeline switches completely).
         bool last_bin_pipe_valid = false;
+        bool last_bin_used_bin_sds = false;
         uint64_t last_bin_vs_va = 0ULL;
         uint64_t last_bin_vs_pvt_va = 0ULL;
         uint32_t last_bin_vs_cl = 0u;
@@ -1495,14 +1496,27 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                     return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_payload_bytes", c.payload_bytes,
                                               sizeof(NmRenderPipelinePayload));
                 }
-                const uint64_t sds_va = c.inline_args[2];
-                const uint64_t sds_dw_raw = c.inline_args[3];
-                if ((sds_va != 0ULL || sds_dw_raw != 0ULL) &&
-                    (sds_va == 0ULL || (sds_va & 0xFULL) != 0ULL ||
-                     sds_dw_raw == 0ULL || sds_dw_raw > 0xFFFFULL)) {
-                    return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_sds_dwords", sds_dw_raw, 0xFFFFu);
+                const uint64_t full_sds_va = c.inline_args[2];
+                const uint64_t sds_meta = c.inline_args[3];
+                const uint64_t bin_sds_va = c.inline_args[4];
+                if ((sds_meta >> 37u) != 0ULL) {
+                    return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_sds_meta", sds_meta, 0xFFFFu);
                 }
-                const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
+                const uint32_t full_sds_dwords = static_cast<uint32_t>(sds_meta & 0xFFFFULL);
+                const uint32_t bin_sds_dwords = static_cast<uint32_t>((sds_meta >> 16u) & 0xFFFFULL);
+                const uint32_t bin_sb_cnt = static_cast<uint32_t>((sds_meta >> 32u) & 0xFULL);
+                const bool bin_sb_valid = ((sds_meta >> 36u) & 1ULL) != 0ULL;
+                if ((full_sds_va != 0ULL || full_sds_dwords != 0u) &&
+                    (full_sds_va == 0ULL || (full_sds_va & 0xFULL) != 0ULL || full_sds_dwords == 0u)) {
+                    return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_sds_dwords", full_sds_dwords, 0xFFFFu);
+                }
+                if ((bin_sds_va != 0ULL || bin_sds_dwords != 0u) &&
+                    (bin_sds_va == 0ULL || (bin_sds_va & 0xFULL) != 0ULL || bin_sds_dwords == 0u)) {
+                    return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_bin_sds_dwords", bin_sds_dwords, 0xFFFFu);
+                }
+                const bool use_bin_sds = (pstate.binning_only && bin_sds_va != 0ULL && bin_sds_dwords != 0u);
+                const uint64_t sds_va = use_bin_sds ? bin_sds_va : full_sds_va;
+                const uint32_t sds_dwords = use_bin_sds ? bin_sds_dwords : full_sds_dwords;
                 const uint8_t *cur_pipe_ptr = payload_base + c.payload_offset;
                 if (pstate.last_pipe_valid &&
                     c.payload_bytes == pstate.last_pipe_len &&
@@ -1551,6 +1565,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                 const uint32_t cur_vs_dp_off = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
                 const uint32_t cur_vs_dp_dw = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
                 if (pstate.binning_only && sds_va != 0ULL && pstate.last_bin_pipe_valid &&
+                    use_bin_sds == pstate.last_bin_used_bin_sds &&
                     !pstate.lrz.active &&
                     rp_pl.vs_va == pstate.last_bin_vs_va &&
                     cur_vs_pvt_va == pstate.last_bin_vs_pvt_va &&
@@ -1617,10 +1632,19 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                     rs = emit_render_pipeline_state_dynamic_precomp(
                         dst_writer, *hit_pre, &pstate.dyn_pipe_cache);
                     if (rs != NM_EMIT_OK) return rs;
+                    if constexpr (nm::kPm4Gen8) {
+                        if (use_bin_sds && bin_sb_valid && bin_sb_cnt != gen8_vs_sideband_cnt(rp_pl)) {
+                            rs = dst_writer.emit_reg32(
+                                PC_VS_INPUT_CNTL(NM_PM4_CHIP, .instr_cnt = 0u, .sideband_cnt = bin_sb_cnt));
+                            if (rs != NM_EMIT_OK) return rs;
+                            pstate.dyn_pipe_cache.reset();
+                        }
+                    }
                     pstate.last_sds_va = sds_va;
                     pstate.last_sds_dwords = sds_dwords;
                     if (pstate.binning_only) {
                         pstate.last_bin_pipe_valid = true;
+                        pstate.last_bin_used_bin_sds = use_bin_sds;
                         pstate.last_bin_vs_va = rp_pl.vs_va;
                         pstate.last_bin_vs_pvt_va = cur_vs_pvt_va;
                         pstate.last_bin_vs_cl = rp_pl.vs_constlen_vec4s;
@@ -1741,7 +1765,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                 pstate.last_dbias_valid = false;
                 pstate.last_pf_valid = false;
                 pstate.last_vi_valid = false;
-                pstate.vs_sideband_cnt = gen8_vs_sideband_cnt(rp_pl);
+                pstate.vs_sideband_cnt = (use_bin_sds && bin_sb_valid) ? bin_sb_cnt : gen8_vs_sideband_cnt(rp_pl);
                 if (pstate.lrz.active || (pstate.has_depth_plane && !pstate.ds_is_s8_only)) {
                     pstate.lrz.pipe_force_late_z =
                         pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);

@@ -1736,6 +1736,120 @@ void test_a830_msaa() {
         }
         nm_pm4_a8xx_release_borrowed();
     }
+
+    // A830 M3-4 independent BinningVS SDS routing:
+    // - BINNING_PASS body IB2 must bind bin_sds_va (inline_args[4]) + bin_sds_dwords (inline_args[3][31:16])
+    //   and override Gen8 PC_VS_INPUT_CNTL.sideband_cnt when bin_sideband_valid (bit 36) is set.
+    // - Tile body IB2 must bind full sds_va (inline_args[2]) + full sds_dwords (inline_args[3][15:0]).
+    // - CP_SET_DRAW_STATE(disable_all_groups=true) must clear binning SDS before Tile #0.
+    {
+        Pass bin_pass{NM_RENDER_MODE_GMEM, 2880u, 1440u, 18u, NM_LOAD_ACTION_CLEAR};
+        bin_pass.msaa = true;
+        auto b = make_batch(bin_pass);
+        constexpr uint64_t kFullSdsVa = 0x0000000118200000ULL;
+        constexpr uint32_t kFullSdsDw = 48u;
+        constexpr uint64_t kBinSdsVa  = 0x0000000118210000ULL;
+        constexpr uint32_t kBinSdsDw  = 28u;
+        constexpr uint32_t kBinSideband = 1u;
+        // Patch the NM_CMD_BIND_RENDER_PIPELINE record inside `b`:
+        // give full VS 2 sidebands (vertex_id + instance_id) and BinningVS 1 sideband.
+        NmCommandBatchHeader hdr{};
+        std::memcpy(&hdr, b.data(), sizeof(hdr));
+        bool patched = false;
+        for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+            const size_t coff = hdr.commands_offset + static_cast<size_t>(ci) * sizeof(NmCommandRecord);
+            NmCommandRecord rec{};
+            std::memcpy(&rec, b.data() + coff, sizeof(rec));
+            if (rec.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+                rec.inline_args[2] = kFullSdsVa;
+                rec.inline_args[3] = static_cast<uint64_t>(kFullSdsDw) |
+                                     (static_cast<uint64_t>(kBinSdsDw) << 16u) |
+                                     (static_cast<uint64_t>(kBinSideband) << 32u) |
+                                     (1ULL << 36u);
+                rec.inline_args[4] = kBinSdsVa;
+                std::memcpy(b.data() + coff, &rec, sizeof(rec));
+                NmRenderPipelinePayload rp_pl{};
+                std::memcpy(&rp_pl, b.data() + hdr.payload_offset + rec.payload_offset, sizeof(rp_pl));
+                rp_pl.vfd_vertex_regid = 0u;
+                rp_pl.vfd_instance_regid = 1u; // full VS sideband_cnt = 2
+                std::memcpy(b.data() + hdr.payload_offset + rec.payload_offset, &rp_pl, sizeof(rp_pl));
+                patched = true;
+                break;
+            }
+        }
+        CHECK(patched, "failed to locate NM_CMD_BIND_RENDER_PIPELINE in test batch");
+        const uint32_t crc = nm_command_batch_compute_checksum(b.data(), b.size());
+        std::memcpy(b.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
+
+        auto cfg = live_cfg(NM_ADRENO830_CHIP_ID);
+        cfg.vsc_bo_va = 0x38000000ULL;
+        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+        NmPm4SegmentedResult r{};
+        const auto rc = nm_pm4_a8xx_emit_batch_inprocess_borrowed(b.data(), b.size(), kAsGen, &cfg, &r);
+        CHECK(rc == NM_EMIT_OK && r.segment_count == 1u, "BinningVS SDS emit failed rc=%d", int(rc));
+        if (rc == NM_EMIT_OK && r.segment_count == 1u) {
+            const uint32_t sds_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_SET_DRAW_STATE), 3u);
+            const auto want_bin_pc = PC_VS_INPUT_CNTL(A8XX, .instr_cnt = 0u, .sideband_cnt = kBinSideband);
+            const auto want_full_pc = PC_VS_INPUT_CNTL(A8XX, .instr_cnt = 0u, .sideband_cnt = 2u);
+            bool saw_bin_sds_ib2 = false;
+            bool saw_full_sds_ib2 = false;
+            bool saw_bin_sideband = false;
+            bool saw_full_sideband = false;
+            bool saw_mixed_ib2 = false;
+            for (uint32_t i = 0; i < r.ib2_patch_count; ++i) {
+                const auto &p = r.ib2_patches[i];
+                std::vector<uint32_t> w(
+                    r.ib2_words + p.ib2_word_offset,
+                    r.ib2_words + p.ib2_word_offset + p.ib2_word_count);
+                bool has_bin = false, has_full = false;
+                for (size_t k = 0; k + 3u < w.size(); ++k) {
+                    if (w[k] != sds_hdr) continue;
+                    const uint32_t cnt = w[k + 1u] & 0xFFFFu;
+                    const uint64_t va = static_cast<uint64_t>(w[k + 2u]) | (static_cast<uint64_t>(w[k + 3u]) << 32u);
+                    if (va == kBinSdsVa && cnt == kBinSdsDw) has_bin = true;
+                    if (va == kFullSdsVa && cnt == kFullSdsDw) has_full = true;
+                }
+                if (has_bin && has_full) saw_mixed_ib2 = true;
+                if (has_bin) {
+                    saw_bin_sds_ib2 = true;
+                    for (auto [ar, av] : reg_writes(w)) {
+                        if (ar == want_bin_pc.reg && av == static_cast<uint32_t>(want_bin_pc.value)) {
+                            saw_bin_sideband = true;
+                        }
+                    }
+                }
+                if (has_full) {
+                    saw_full_sds_ib2 = true;
+                    for (auto [ar, av] : reg_writes(w)) {
+                        if (ar == want_full_pc.reg && av == static_cast<uint32_t>(want_full_pc.value)) {
+                            saw_full_sideband = true;
+                        }
+                    }
+                }
+            }
+            // Also verify CP_SET_DRAW_STATE(disable_all_groups=true) appears in IB1 after VSC_BINNING_END.
+            const uint32_t ev7_hdr = pm4_pkt7_hdr(static_cast<uint8_t>(CP_EVENT_WRITE7), 1u);
+            bool past_bin_end = false;
+            bool saw_disable_all = false;
+            for (size_t k = 0; k + 3u < r.word_count; ++k) {
+                if (r.words[k] == ev7_hdr && (r.words[k + 1u] & 0xFFu) == static_cast<uint32_t>(VSC_BINNING_END)) {
+                    past_bin_end = true;
+                }
+                if (past_bin_end && r.words[k] == sds_hdr &&
+                    (r.words[k + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u) {
+                    saw_disable_all = true;
+                    break;
+                }
+            }
+            CHECK(saw_bin_sds_ib2, "binning body IB2 must bind bin_sds_va (kBinSdsVa)");
+            CHECK(saw_full_sds_ib2, "tile body IB2 must bind full sds_va (kFullSdsVa)");
+            CHECK(!saw_mixed_ib2, "a single IB2 must never mix BinningVS SDS and full SDS");
+            CHECK(saw_bin_sideband, "binning body IB2 must override Gen8 PC_VS_INPUT_CNTL.sideband_cnt to 1");
+            CHECK(saw_full_sideband, "tile body IB2 must keep Gen8 PC_VS_INPUT_CNTL.sideband_cnt at 2");
+            CHECK(saw_disable_all, "IB1 must emit CP_SET_DRAW_STATE(disable_all_groups) after VSC_BINNING_END");
+        }
+        nm_pm4_a8xx_release_borrowed();
+    }
 }
 
 } // namespace
