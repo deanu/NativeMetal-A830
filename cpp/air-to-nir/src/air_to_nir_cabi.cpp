@@ -39,6 +39,14 @@ bool preamble_consts_disabled() {
     return sDisabled;
 }
 
+bool cs_preamble_consts_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_CS_PREAMBLE_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
 constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
 constexpr const char *kRevisionNoAliasRtPre =
@@ -254,18 +262,22 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     if (is_a8xx || alias_rt_disabled()) {
         ctx->dev_info.props.has_alias_rt = false;
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a8xx) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
         // On Adreno 750 (a7xx_gen3), keep standard wave-0 preambles (`has_early_preamble = false`)
         // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
-        // M3b: A830 / A840 inherit a7xx_gen3 (freedreno_devices.py: [a7xx_base, a7xx_gen3, a8xx_base, ...]).
         ctx->dev_info.props.has_early_preamble = false;
+    } else if (is_a8xx) {
+        // M5-1 (ref snwct/NativeMetal_SM8750@769c8c8a): unlock Gen8 early_preamble with static
+        // ACCESS_CAN_SPECULATE descriptor tagging (kill-switch: NM_A830_EARLY_PREAMBLE=0).
+        ctx->dev_info.props.has_early_preamble = (nm_air_a830_early_preamble_enabled() != 0);
     }
     ctx->dev_info_gfx = ctx->dev_info;
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true:
-    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader preamble
-    // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
-    // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !preamble_consts_disabled()) {
+    // Adreno 750 / Gen8 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true:
+    // ir3_imm_const_to_preamble() lowers shader immediates into the shader preamble (mov + stsc),
+    // eliminating CP_LOAD_STATE6(ST6_CONSTANTS) uploads while leaving VS driver params unchanged.
+    // On Gen8 this works alongside Guardrail #1 (opts.imm_consts_via_preamble = true) and also
+    // serves driver-param-free Compute Shaders via cs_uses_driver_params() (M5-1).
+    if ((chip_id == NM_AIR_CHIP_ADRENO_750 || is_a8xx) && !preamble_consts_disabled()) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
@@ -398,6 +410,31 @@ int nm_air_a840_imm_preamble_enabled(void) {
 #endif
         const char *e = std::getenv("NATIVE_METAL_DISABLE_IMM_PREAMBLE");
         return (e && e[0] == '1') ? 0 : 1;
+    }();
+    return on;
+}
+
+int nm_air_a830_early_preamble_enabled(void) {
+    static const int on = []() -> int {
+#if defined(__APPLE__)
+        char args[2048];
+        size_t len = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+            static const char kOffWord[] = "nm-early-preamble=0";
+            const size_t wordLen = sizeof(kOffWord) - 1;
+            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+                const bool startsWord = (w == args) || (w[-1] == ' ');
+                const char after = w[wordLen];
+                if (startsWord && (after == '\0' || after == ' ')) return 0;
+            }
+        }
+#endif
+        const char *e = std::getenv("NM_A830_EARLY_PREAMBLE");
+        if (e && e[0] == '0' && e[1] == '\0') return 0;
+        const char *d = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
+        if (d && d[0] != '\0' && d[0] != '0') return 0;
+        return 1;
     }();
     return on;
 }
@@ -2257,12 +2294,23 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
     void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
     void *ir3_safe_handle = use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe;
+    // M5-1 (ref snwct/NativeMetal_SM8750@e6186dbd): for Compute shaders without CS driver params,
+    // ir3_pipeline.cpp can switch to the load_shader_consts_via_preamble compiler.
+    void *ir3_cs_pre_handle =
+        (entry->stage == nm::air::AirStage::Compute &&
+         !cs_preamble_consts_disabled() && compiler->ir3_gfx != nullptr)
+            ? compiler->ir3_gfx
+            : nullptr;
+    void *ir3_cs_pre_safe_handle = ir3_cs_pre_handle ? compiler->ir3_gfx_safe : nullptr;
 #else
     void *ir3_handle = nullptr;
     void *ir3_safe_handle = nullptr;
+    void *ir3_cs_pre_handle = nullptr;
+    void *ir3_cs_pre_safe_handle = nullptr;
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle,
+        ir3_cs_pre_handle, ir3_cs_pre_safe_handle);
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);

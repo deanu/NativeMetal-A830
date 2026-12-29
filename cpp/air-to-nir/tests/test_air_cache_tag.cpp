@@ -20,6 +20,7 @@ extern "C" const char *nm_air_compiler_revision(void) { return NM_AIR_COMPILER_R
 // iceland RENDER (0044): the cache key reads the A840 preamble-immediates switch (air_to_nir_cabi.cpp's); the keys
 // this test compares are A740 keys, which never contain it.
 extern "C" int nm_air_a840_imm_preamble_enabled(void) { return 1; }
+extern "C" int nm_air_a830_early_preamble_enabled(void) { return 1; }
 
 extern "C" void nm_air_shader_free(NmAirCompiledShader *shader) {   // = air_to_nir_cabi.cpp's
     if (!shader) return;

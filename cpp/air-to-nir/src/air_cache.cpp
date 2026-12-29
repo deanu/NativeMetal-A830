@@ -627,6 +627,25 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         nm_air_a840_imm_preamble_enabled()) {
         put_lstr(buf, "iceland-imm-preamble");
     }
+    // Guardrail #8 (M5-1): isolate AIR cache keys for ACCESS_CAN_SPECULATE + Gen8 early_preamble
+    // and driver-param-free CS preamble lowering so A/B runs on a single BOOT.BIN never collide.
+    if ((chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL ||
+         chip_id == NM_AIR_CHIP_ADRENO_840) &&
+        nm_air_a830_early_preamble_enabled()) {
+        put_lstr(buf, "m5-1-early-preamble-spec");
+    }
+    {
+        const char *no_spec = std::getenv("NM_AIR_NO_DESC_SPECULATE");
+        if (no_spec && no_spec[0] != '\0' && no_spec[0] != '0') {
+            put_lstr(buf, "no-desc-spec");
+        }
+        const char *no_cspre = std::getenv("NM_AIR_DISABLE_CS_PREAMBLE_CONSTS");
+        if (no_cspre && no_cspre[0] != '\0' && no_cspre[0] != '0') {
+            put_lstr(buf, "no-cs-pre");
+        } else {
+            put_lstr(buf, "m5-1-cs-pre-v1");
+        }
+    }
     put_u32(buf, req->cubic_sampler_mask);
     put_u32(buf, req->stage_input != nullptr);
     if (auto *input = req->stage_input) {

@@ -6411,6 +6411,209 @@ static bool test_m5_1_global_addr_spill_phi_localptr_null_check(struct ir3_compi
     std::printf("[PASS] m5_1 GlobalAddr null-flag across SpillSlot / LocalPtrSlot / PHI (va==0 preserved, 0 false fold)\n");
     return true;
 }
+
+// M5-1 #3 (P0-3 + P1-2, Guardrail #7): verify ACCESS_CAN_SPECULATE activates Gen8 early_preamble
+// for static desc_set <= 1 UBO/SSBO descriptors, NEVER tags desc_set=2/3 or load_global, and
+// driver-param-free CS lowers immediates via preamble.
+static bool test_m5_1_a830_early_preamble_and_speculate_guardrail7() {
+    struct fd_dev_id dev_id{};
+    dev_id.chip_id = NM_AIR_CHIP_ADRENO_830;
+    const struct fd_dev_info *raw_info = fd_dev_info_raw(&dev_id);
+    if (!raw_info) return false;
+
+    struct fd_dev_info info_ep = *raw_info;
+    info_ep.props.has_early_preamble = true;
+    info_ep.props.load_shader_consts_via_preamble = false;
+    struct fd_dev_info info_noep = info_ep;
+    info_noep.props.has_early_preamble = false;
+    struct fd_dev_info info_cspre = info_ep;
+    info_cspre.props.load_shader_consts_via_preamble = true;
+
+    struct ir3_compiler_options c_opts{};
+    c_opts.disable_cache = true;
+    c_opts.push_ubo_with_preamble = true;
+    c_opts.bindless_fb_read_descriptor = -1;
+    c_opts.bindless_fb_read_slot = -1;
+    c_opts.storage_16bit = info_ep.props.storage_16bit;
+    c_opts.storage_8bit = false;
+    c_opts.uche_trap_base = 0x0001fffffffff000ull;
+    c_opts.imm_consts_via_preamble = true;
+
+    struct ir3_compiler *ir3_ep = ir3_compiler_create(nullptr, &dev_id, &info_ep, &c_opts);
+    struct ir3_compiler *ir3_noep = ir3_compiler_create(nullptr, &dev_id, &info_noep, &c_opts);
+    struct ir3_compiler *ir3_cspre = ir3_compiler_create(nullptr, &dev_id, &info_cspre, &c_opts);
+    if (!ir3_ep || !ir3_noep || !ir3_cspre) {
+        if (ir3_ep) ir3_compiler_destroy(ir3_ep);
+        if (ir3_noep) ir3_compiler_destroy(ir3_noep);
+        if (ir3_cspre) ir3_compiler_destroy(ir3_cspre);
+        return false;
+    }
+
+    bool ok = true;
+
+    // (A) Static desc_set=0 UBO + SSBO compute kernel: desc_set<=1 MUST receive can_speculate and
+    // activate early_preamble when has_early_preamble=true, and 0 early-preamble when disabled.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_ubo = mb.t_ptr(tv4f, 2);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fidx = mb.add_func("m5_1_a830_ep_cs",
+                                          mb.t_fn(tv, {tp_ubo, tp_dev, tp_dev, ti32}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        mb.begin_func_body(fidx, 1);
+        const auto &a = mb.mod.functions[fidx].arg_value_ids;
+        AirInst lu{}; lu.kind = InstKind::Load; lu.type_id = tv4f; lu.operands = {a[0]}; lu.alignment = 16;
+        const uint32_t uv = mb.emit(fidx, 0, lu);
+        AirInst ex{}; ex.kind = InstKind::ExtractElement; ex.type_id = tf32; ex.operands = {uv, c0};
+        const uint32_t scale = mb.emit(fidx, 0, ex);
+        AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev; gi.aux_type_id = tf32; gi.operands = {a[1], a[3]};
+        const uint32_t pi = mb.emit(fidx, 0, gi);
+        AirInst li{}; li.kind = InstKind::Load; li.type_id = tf32; li.operands = {pi}; li.alignment = 4;
+        const uint32_t xv = mb.emit(fidx, 0, li);
+        AirInst fm{}; fm.kind = InstKind::BinOp; fm.type_id = tf32; fm.opcode = 2; fm.operands = {xv, scale};
+        const uint32_t mv = mb.emit(fidx, 0, fm);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {a[2], a[3]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, mv}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(fidx, 0, rt, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m5_1_a830_ep_cs";
+        AirArgMeta ubo_arg = make_buf_arg(0, 0, 2, 16u, 16u);
+        ubo_arg.access = NM_AIR_ACCESS_READ;
+        ep.inputs = {
+            ubo_arg,
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 2, 1),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+        LoweringOptions lopts{};
+        lopts.capture_nir = true;
+        lopts.capture_disasm = true;
+        lopts.local_size_override[0] = 64u;
+        lopts.local_size_override[1] = 1u;
+        lopts.local_size_override[2] = 1u;
+
+        LoweringResult r_ep = compile_air_entry_to_ir3(ir3_ep, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts, nullptr, ir3_cspre, nullptr);
+        LoweringResult r_noep = compile_air_entry_to_ir3(ir3_noep, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+        const bool has_spec_nir = (r_ep.nir_text.find("speculatable") != std::string::npos ||
+                                   r_ep.nir_text.find("can_speculate") != std::string::npos);
+        const bool ep_flag = (r_ep.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) != 0u;
+        const bool ep_disasm = r_ep.disasm_text.find("1 early-preamble") != std::string::npos;
+        const bool noep_clear = (r_noep.reflection.flags & NM_AIR_REFL_EARLY_PREAMBLE) == 0u &&
+                                r_noep.disasm_text.find("1 early-preamble") == std::string::npos;
+        if (r_ep.status != NM_AIR_OK || r_noep.status != NM_AIR_OK ||
+            !has_spec_nir || !ep_flag || !ep_disasm || !noep_clear || !r_ep.imm_words.empty()) {
+            std::fprintf(stderr,
+                         "[FAIL] m5_1 A830 early_preamble: st=%d/%d spec_nir=%d ep_flag=%d ep_dis=%d noep_clr=%d imm=%zu\nNIR:\n%s\nDISASM:\n%s\n",
+                         r_ep.status, r_noep.status, (int)has_spec_nir, (int)ep_flag,
+                         (int)ep_disasm, (int)noep_clear, r_ep.imm_words.size(),
+                         r_ep.nir_text.c_str(), r_ep.disasm_text.c_str());
+            ok = false;
+        }
+    }
+
+    // (B) Guardrail #7 negative test: raw 64-bit load_global MUST NEVER receive can_speculate.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t t_ab = mb.t_struct({tp_dev, tp_dev}, "M51Tier2Pair");
+        const uint32_t tp_ab = mb.t_ptr(t_ab, 2);
+        const uint32_t fidx = mb.add_func("m5_1_guardrail7_load_global_cs",
+                                          mb.t_fn(tv, {tp_ab, ti32}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        mb.begin_func_body(fidx, 1);
+        const auto &a = mb.mod.functions[fidx].arg_value_ids;
+        AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = mb.t_ptr(tp_dev, 2); g0.aux_type_id = t_ab; g0.operands = {a[0], c0, c0};
+        const uint32_t p0_slot = mb.emit(fidx, 0, g0);
+        AirInst lp0{}; lp0.kind = InstKind::Load; lp0.type_id = tp_dev; lp0.operands = {p0_slot}; lp0.alignment = 8;
+        const uint32_t p0 = mb.emit(fidx, 0, lp0);
+        AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = mb.t_ptr(tp_dev, 2); g1.aux_type_id = t_ab; g1.operands = {a[0], c0, c1};
+        const uint32_t p1_slot = mb.emit(fidx, 0, g1);
+        AirInst lp1{}; lp1.kind = InstKind::Load; lp1.type_id = tp_dev; lp1.operands = {p1_slot}; lp1.alignment = 8;
+        const uint32_t p1 = mb.emit(fidx, 0, lp1);
+        AirInst gi{}; gi.kind = InstKind::Gep; gi.type_id = tp_dev; gi.aux_type_id = tf32; gi.operands = {p0, a[1]};
+        const uint32_t pi = mb.emit(fidx, 0, gi);
+        AirInst li{}; li.kind = InstKind::Load; li.type_id = tf32; li.operands = {pi}; li.alignment = 4;
+        const uint32_t xv = mb.emit(fidx, 0, li);
+        AirInst go{}; go.kind = InstKind::Gep; go.type_id = tp_dev; go.aux_type_id = tf32; go.operands = {p1, a[1]};
+        const uint32_t po = mb.emit(fidx, 0, go);
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {po, xv}; st.alignment = 4;
+        mb.emit(fidx, 0, st, false);
+        AirInst rt{}; rt.kind = InstKind::Ret; rt.type_id = tv;
+        mb.emit(fidx, 0, rt, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "m5_1_guardrail7_load_global_cs";
+        AirArgMeta ab{};
+        ab.arg_index = 0;
+        ab.kind = AirArgKind::ArgumentBuffer;
+        ab.location_index = 0;
+        ab.has_location_index = true;
+        ab.address_space = 2;
+        ab.access = NM_AIR_ACCESS_READ;
+        ab.arg_name = "tier2_ab";
+        AirArgBufField f0{}; f0.byte_offset = 0; f0.byte_size = 8; f0.location_index = 0; f0.kind = AirArgKind::Buffer;
+        f0.address_space = 1; f0.access = NM_AIR_ACCESS_READ; f0.field_name = "src";
+        AirArgBufField f1 = f0; f1.byte_offset = 8; f1.location_index = 1; f1.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE; f1.field_name = "dst";
+        ab.argbuf_fields = {f0, f1};
+        ep.inputs = {ab, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+        LoweringOptions lopts{};
+        lopts.capture_nir = true;
+        lopts.tier2_argbuf = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3_ep, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+        bool saw_load_global = false;
+        bool bad_global_spec = false;
+        bool bad_tier2_spec = false;
+        size_t pos = 0;
+        while (pos < res.nir_text.size()) {
+            const size_t eol = res.nir_text.find('\n', pos);
+            const std::string line = res.nir_text.substr(pos, (eol == std::string::npos) ? std::string::npos : (eol - pos));
+            const bool has_spec = (line.find("speculatable") != std::string::npos ||
+                                   line.find("can_speculate") != std::string::npos);
+            if (line.find("load_global") != std::string::npos) {
+                saw_load_global = true;
+                if (has_spec) bad_global_spec = true;
+            }
+            if (line.find("@bindless_resource_ir3") != std::string::npos &&
+                (line.find("desc_set=2") != std::string::npos || line.find("desc_set=3") != std::string::npos) &&
+                has_spec) {
+                bad_tier2_spec = true;
+            }
+            if (eol == std::string::npos) break;
+            pos = eol + 1;
+        }
+        if (res.status != NM_AIR_OK || !saw_load_global || bad_global_spec || bad_tier2_spec) {
+            std::fprintf(stderr,
+                         "[FAIL] m5_1 Guardrail #7 negative test: st=%d saw_lg=%d bad_lg=%d bad_t2=%d\n%s\n",
+                         res.status, (int)saw_load_global, (int)bad_global_spec, (int)bad_tier2_spec,
+                         res.nir_text.c_str());
+            ok = false;
+        }
+    }
+
+    ir3_compiler_destroy(ir3_ep);
+    ir3_compiler_destroy(ir3_noep);
+    ir3_compiler_destroy(ir3_cspre);
+    if (ok) {
+        std::printf("[PASS] m5_1 A830 early_preamble + ACCESS_CAN_SPECULATE Guardrail #7 (desc_set<=1 tagged, load_global & desc_set 2/3 never tagged, CS preamble consts)\n");
+    }
+    return ok;
+}
 #endif
 
 int main() {
@@ -6947,6 +7150,7 @@ int main() {
     }
 
     if (!test_m5_1_global_addr_spill_phi_localptr_null_check(ir3)) ++failures;
+    if (!test_m5_1_a830_early_preamble_and_speculate_guardrail7()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

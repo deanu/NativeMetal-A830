@@ -21,6 +21,7 @@ typedef struct NMV2RuntimeConfig {
     bool zero_ddr_memless;               // NM_A830_ZERO_DDR_MEMLESS (default: true)
     bool gmem_linear_load;               // NM_A830_GMEM_LINEAR_LOAD (default: true)
     bool binning_vs;                     // NM_A830_BINNING_VS (default: true)
+    bool early_preamble;                 // NM_A830_EARLY_PREAMBLE (default: true)
     bool desc_page_align;                // NATIVE_METAL_DESC_PAGE_ALIGN (default: false)
     bool disable_bindless_skip;          // NATIVE_METAL_DISABLE_BINDLESS_SKIP (default: false)
     bool disable_multi_draw;             // NATIVE_METAL_DISABLE_MULTI_DRAW (default: false)

@@ -133,6 +133,14 @@ static void nm_v2_config_populate(void) {
         c.binning_vs = !(e && e[0] == '0' && e[1] == '\0');
         if (!c.binning_vs) nm_v2_append_override(pos, overrides, "binning_vs=0");
     }
+    {
+        const char *e = getenv("NM_A830_EARLY_PREAMBLE");
+        const char *d = getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
+        c.early_preamble = !((e && e[0] == '0' && e[1] == '\0') ||
+                             (d && d[0] != '\0' && d[0] != '0') ||
+                             nm_v2_bootargs_has_word("nm-early-preamble=0"));
+        if (!c.early_preamble) nm_v2_append_override(pos, overrides, "early_preamble=0");
+    }
 
     c.desc_page_align = nm_v2_env_is_nonzero("NATIVE_METAL_DESC_PAGE_ALIGN");
     if (c.desc_page_align) nm_v2_append_override(pos, overrides, "desc_page_align=1");

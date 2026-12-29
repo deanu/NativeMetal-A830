@@ -24,3 +24,10 @@ credited below:
      Referenced for evaluating `effective_global_va(p) == 0` in `eval_ptr_null_flag_rec()`
      and propagating 64-bit `GlobalAddr` VA/null state across `SpillSlot`, `LocalPtrSlot`,
      `combine_selected_ptrs()`, `cmp_ptrs_eq()`, and VFT store/load in `cpp/air-to-nir/src/air_to_nir.cpp`.
+   - Commit 769c8c8a ("air-to-nir: tag static bounds-checked descriptors ACCESS_CAN_SPECULATE for early_preamble"):
+     Referenced for `mark_speculatable_descriptor_intrinsics()` in `cpp/air-to-nir/src/ir3_pipeline.cpp`
+     (strictly limited to `desc_set <= 1`, compile-time constant slots, non-`ACCESS_NON_UNIFORM`,
+     read-only/metadata intrinsics; never tagging `desc_set 2/3` or `load_global`).
+   - Commit e6186dbd ("air-to-nir/v2: enable driver-param-free CS preamble consts and pow2 TPG specialization"):
+     Referenced for `cs_uses_driver_params()` and fail-closed driver-param-free Compute Shader
+     preamble constant lowering in `cpp/air-to-nir/src/ir3_pipeline.cpp` and `air_to_nir_cabi.cpp`.

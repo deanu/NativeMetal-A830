@@ -661,7 +661,101 @@ bool has_illegal_8bit_or_unaligned_ssbo(const nir_shader *nir, std::string &deta
 // or `ACCESS_NON_UNIFORM` is set in NIR. Without it, Adreno A7xx executes `.uniform.base2`
 // fetches using a single lane's descriptor index (including stale GPR contents from inactive lanes
 // inside divergent control flow), causing out-of-bounds descriptor table reads / SMMU faults.
-void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+// M5-1 (ref snwct/NativeMetal_SM8750@769c8c8a, Guardrail #7):
+// Tag statically in-bounds, hardware-bounds-checked descriptor intrinsics with
+// ACCESS_CAN_SPECULATE so Mesa's ir3_nir_analyze_ubo_ranges(), ir3_nir_opt_prefetch_descriptors(),
+// and ir3_nir_is_preamble_speculatable() can legally enable hardware early_preamble on Gen8.
+//
+// Safety invariant (SMMU fault freedom even with 0 active shader invocations):
+//   - Only static compile-time descriptor slots in stage descriptor sets 0/1 (which NativeMetal
+//     allocates up to maxSlot+1 and zero-fills unbound slots as valid null descriptors) are tagged.
+//   - Dynamic descriptor handles (e.g. Tier-2 argument buffer sets 2/3, dynamic LOD slots) and
+//     non-uniform handles are NEVER tagged.
+//   - Raw 64-bit pointer accesses (`load_global*`), stores, and atomics are NEVER touched here.
+void mark_speculatable_descriptor_intrinsics(nir_shader *nir) {
+    static const bool s_disabled = []() {
+        const char *e = std::getenv("NM_AIR_NO_DESC_SPECULATE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (s_disabled) return;
+
+    auto is_static_speculatable_desc_handle = [](const nir_src &src) -> bool {
+        if (nir_src_is_const(src)) return true;
+        if (!src.ssa) return false;
+        nir_instr *ins = nir_def_instr(src.ssa);
+        if (!ins || ins->type != nir_instr_type_intrinsic) return false;
+        const nir_intrinsic_instr *bi = nir_instr_as_intrinsic(ins);
+        if (bi->intrinsic != nir_intrinsic_bindless_resource_ir3) return false;
+        const unsigned bacc = static_cast<unsigned>(nir_intrinsic_access(bi));
+        return nir_src_is_const(bi->src[0]) &&
+               nir_intrinsic_desc_set(bi) <= 1u &&
+               (bacc & ACCESS_NON_UNIFORM) == 0u &&
+               (bacc & ACCESS_CAN_SPECULATE) != 0u;
+    };
+
+    // Pass 1: tag static stage bindless_resource_ir3 handles (sets 0/1, const slot, uniform).
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic != nir_intrinsic_bindless_resource_ir3) continue;
+                const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                if ((acc & ACCESS_NON_UNIFORM) != 0u) continue;
+                if (nir_src_is_const(intr->src[0]) && nir_intrinsic_desc_set(intr) <= 1u) {
+                    nir_intrinsic_set_access(
+                        intr,
+                        static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
+                }
+            }
+        }
+    }
+
+    // Pass 2: tag hardware-bounds-checked / metadata-only descriptor reads backed by static handles.
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (!nir_intrinsic_has_access(intr)) continue;
+                const unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                if ((acc & (ACCESS_NON_UNIFORM | ACCESS_CAN_SPECULATE)) != 0u) continue;
+
+                bool can_spec = false;
+                switch (intr->intrinsic) {
+                    case nir_intrinsic_load_ubo:
+                    case nir_intrinsic_load_ubo_vec4:
+                    case nir_intrinsic_get_ssbo_size:
+                    case nir_intrinsic_bindless_image_size:
+                    case nir_intrinsic_bindless_image_levels:
+                    case nir_intrinsic_bindless_image_samples:
+                    case nir_intrinsic_image_size:
+                    case nir_intrinsic_image_levels:
+                    case nir_intrinsic_image_samples:
+                        can_spec = is_static_speculatable_desc_handle(intr->src[0]);
+                        break;
+                    case nir_intrinsic_load_ssbo:
+                    case nir_intrinsic_load_ssbo_ir3:
+                    case nir_intrinsic_bindless_image_load:
+                    case nir_intrinsic_image_load:
+                        can_spec = ((acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                                    (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) &&
+                                   is_static_speculatable_desc_handle(intr->src[0]);
+                        break;
+                    default:
+                        break;
+                }
+                if (can_spec) {
+                    nir_intrinsic_set_access(
+                        intr,
+                        static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_SPECULATE));
+                }
+            }
+        }
+    }
+}
+
+void mark_nonuniform_bindless_accesses(nir_shader *nir, bool mark_speculatable = true) {
     for (int iter = 0; iter < 4; ++iter) {
         nir_divergence_analysis(nir);
         bool changed = false;
@@ -732,6 +826,42 @@ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
         }
         if (!changed) break;
     }
+    if (mark_speculatable) {
+        mark_speculatable_descriptor_intrinsics(nir);
+    }
+}
+
+// M5-1 (ref snwct/NativeMetal_SM8750@e6186dbd):
+// Returns true if a finalized Compute NIR shader (or post-finalize subgroup lowering) may read
+// any IR3_DP_CS driver parameter. When false, enabling load_shader_consts_via_preamble safely
+// lowers CS shader constants into the preamble without introducing a $driver_params UBO.
+bool cs_uses_driver_params(const nir_shader *nir, const LoweredReflectionMeta &meta) {
+    if (!nir || nir->info.stage != MESA_SHADER_COMPUTE) return true;
+    if (nir->info.workgroup_size_variable) return true;
+    if (meta.uses_subgroups) return true;
+    nir_foreach_function_impl (impl, nir) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                switch (intr->intrinsic) {
+                case nir_intrinsic_load_base_workgroup_id:
+                case nir_intrinsic_load_num_workgroups:
+                case nir_intrinsic_load_workgroup_size:
+                case nir_intrinsic_load_subgroup_size:
+                case nir_intrinsic_load_subgroup_id_shift_ir3:
+                case nir_intrinsic_load_work_dim:
+                case nir_intrinsic_load_subgroup_id:
+                case nir_intrinsic_load_num_subgroups:
+                case nir_intrinsic_load_subgroup_invocation:
+                    return true;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // Detect Adreno cat1 relative GPR mov (`mov-relgpr`: `r<a0.x+k>` src or DST_REL dst) in
@@ -760,11 +890,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler) {
+                                        void *mesa_ir3_safe_compiler,
+                                        void *mesa_ir3_cs_preamble_compiler,
+                                        void *mesa_ir3_cs_preamble_safe_compiler) {
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
     (void)mesa_ir3_safe_compiler;
+    (void)mesa_ir3_cs_preamble_compiler;
+    (void)mesa_ir3_cs_preamble_safe_compiler;
     (void)chip_id;
     (void)mod;
     (void)entry;
@@ -775,6 +909,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 #else
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
     auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
+    auto *cs_preamble_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_cs_preamble_compiler);
+    auto *cs_preamble_safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_cs_preamble_safe_compiler);
     if (!compiler) {
         res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
         res.error_detail = "null Mesa ir3_compiler handle";
@@ -810,14 +946,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
     lower_ssbo_sub16_and_unaligned(nir);
-    mark_nonuniform_bindless_accesses(nir);
+    mark_nonuniform_bindless_accesses(nir, /*mark_speculatable=*/false);
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir post-frontend");
 #endif
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
-    mark_nonuniform_bindless_accesses(nir);
+    mark_nonuniform_bindless_accesses(nir, /*mark_speculatable=*/true);
 
     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
@@ -965,10 +1101,28 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         s_single_on_spill &&
         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
+    // M5-1 (P1-2): for driver-param-free Compute Shaders, switch to the preamble-consts compiler
+    // so constants lower into the preamble alongside Guardrail #1 (imm_consts_via_preamble).
+    struct ir3_compiler *const base_cs_compiler = compiler;
+    if (entry.stage == AirStage::Compute &&
+        cs_preamble_compiler != nullptr &&
+        !compiler->info->props.load_shader_consts_via_preamble &&
+        cs_preamble_compiler->info->props.load_shader_consts_via_preamble &&
+        !cs_uses_driver_params(nir, res.meta)) {
+        compiler = cs_preamble_compiler;
+        if (cs_preamble_safe_compiler) {
+            safe_compiler = cs_preamble_safe_compiler;
+        }
+    }
+
     nir_shader *spill_retry_nir =
         eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
     nir_shader *safe_delay_nir =
         (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
+            ? nir_shader_clone(nullptr, nir)
+            : nullptr;
+    nir_shader *cs_pre_guard_nir =
+        (compiler == cs_preamble_compiler && cs_preamble_compiler != nullptr)
             ? nir_shader_clone(nullptr, nir)
             : nullptr;
 
@@ -978,6 +1132,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ralloc_free(nir);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);
         if (safe_delay_nir) ralloc_free(safe_delay_nir);
+        if (cs_pre_guard_nir) ralloc_free(cs_pre_guard_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -989,6 +1144,26 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     key.safe_constlen = opts.safe_constlen ? 1u : 0u;
     struct ir3_shader_variant *v =
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+    // Fail-closed guard: if Mesa ever creates a $driver_params UBO under cs_preamble_compiler,
+    // transparently fall back to base_cs_compiler.
+    if (v && cs_pre_guard_nir) {
+        const struct ir3_const_state *guard_cs = ir3_const_state(v);
+        if (guard_cs && guard_cs->driver_params_ubo.idx >= 0) {
+            ir3_shader_destroy(shader);
+            compiler = base_cs_compiler;
+            shader = ir3_shader_from_nir(compiler, cs_pre_guard_nir, &sh_opts);
+            cs_pre_guard_nir = nullptr;
+            v = shader ? ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr)
+                       : nullptr;
+        } else {
+            ralloc_free(cs_pre_guard_nir);
+            cs_pre_guard_nir = nullptr;
+        }
+    }
+    if (cs_pre_guard_nir) {
+        ralloc_free(cs_pre_guard_nir);
+        cs_pre_guard_nir = nullptr;
+    }
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
         if (spill_retry_nir) ralloc_free(spill_retry_nir);

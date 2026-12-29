@@ -527,6 +527,9 @@ const char *nm_air_compiler_revision(void);
 /* iceland RENDER (0044): 1 while Adreno 840 shaders store their immediates from the preamble (built in; the boot
  * word nm-imm-preamble=0 or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 turns it off: CP_LOAD_STATE6 immediates as before). */
 int         nm_air_a840_imm_preamble_enabled(void);
+/* M5-1: 1 while Adreno 830/840 enable Gen8 early_preamble with static ACCESS_CAN_SPECULATE descriptor tagging
+ * (built in; boot word nm-early-preamble=0, NM_A830_EARLY_PREAMBLE=0, or NM_AIR_DISABLE_EARLY_PREAMBLE=1 disables). */
+int         nm_air_a830_early_preamble_enabled(void);
 
 NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            size_t metallib_size,
