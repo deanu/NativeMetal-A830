@@ -1956,6 +1956,7 @@ struct NMV2AirInFlightCompile {
                                  outError:(NSError **)outErr;
 - (void)_markDirectRootsCpuWrittenOverlappingRange:(const NMV2PhysRange &)range;
 - (BOOL)_hasCommittedDirectWriteOverlappingLocked:(const NMV2PhysRange &)range;
+- (BOOL)_hasFaultedDirectRangeOverlappingLocked:(const NMV2PhysRange &)range;
 - (BOOL)_hasInFlightDirectAccessOverlappingLocked:(const NMV2PhysRange &)range
                                        writesOnly:(BOOL)writesOnly
                                       skipLeaseId:(uint64_t)skipLeaseId;
@@ -3436,6 +3437,7 @@ struct NMV2RenderSlotTable {
 - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
                                      outOffset:(uint64_t *)outOffset;
 - (void)_executeCommitOnSubmitQueue;
+- (BOOL)commitAndWaitUntilSubmitted;
 - (void)_runCommitTimeUboCopies;
 - (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
 - (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
@@ -4117,7 +4119,7 @@ NMV2_PRIVATE NMV2TransientBO *nm_v2_alloc_transient_bo(id<MTLDevice> device, uin
                                                        size_t allocBytes);
 NMV2_PRIVATE NMV2TransientBO *nm_v2_alloc_pooled_staging_bo(id<MTLDevice> device,
                                                             const void *initBytes, size_t byteLen,
-                                                            size_t allocBytes);
+                                                            size_t allocBytes, BOOL zeroInit);
 NMV2_PRIVATE BOOL nm_v2_cb_has_write_to_buffer(NMV2DeviceState *st,
                                                NMV2CommandBuffer *cb,
                                                NMV2Buffer *buf,
@@ -4130,13 +4132,14 @@ NMV2_PRIVATE BOOL nm_v2_cb_has_write_to_buffer_in_current_batch(NMV2DeviceState 
                                                                 uint64_t len);
 NMV2_PRIVATE BOOL nm_v2_cb_has_unsatisfied_event_wait(NMV2CommandBuffer *cb);
 NMV2_PRIVATE NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
-                                                  NMV2CommandBuffer *cb,
-                                                  uint64_t va,
-                                                  uint64_t size,
-                                                  const void *cpuPtr,
-                                                  NMV2Buffer *srcBuf,
-                                                  uint64_t srcOff,
-                                                  uint32_t out[16]);
+                                                  NMV2CommandBuffer *cmdBuf,
+                                                  NMV2Buffer *buf,
+                                                  uint64_t offset,
+                                                  uint64_t sz,
+                                                  uint32_t *outSlotDwords,
+                                                  NmV2ResourceInfo *outBoundRes,
+                                                  uint64_t *outBoundOffset = nullptr,
+                                                  BOOL inRenderPass = NO);
 
 // Pipeline compiler / library / reflection cross-TU helpers (NMV2PipelineCompiler.mm)
 NMV2_PRIVATE NSData *nm_v2_extract_contiguous_data(id obj);

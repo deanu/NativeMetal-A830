@@ -894,4 +894,6 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
 - (void)_resetSubEncoderState;
 @end
 
+#include "IndirectCommandBuffer.h"
+
 #pragma clang diagnostic pop

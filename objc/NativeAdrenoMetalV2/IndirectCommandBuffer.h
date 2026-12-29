@@ -1,5 +1,8 @@
+#ifndef NMV2_INDIRECT_COMMAND_BUFFER_H_DECLS
+#define NMV2_INDIRECT_COMMAND_BUFFER_H_DECLS
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-completeness"
 // SPDX-License-Identifier: MIT
-#pragma once
 #include <map>
 
 #pragma clang diagnostic push
@@ -34,16 +37,42 @@ struct NMV2ICBRecord {
 - (void)setBarrier;
 - (void)clearBarrier;
 @end
+@interface NMV2IndirectRenderCommand : NMV2IndirectCommand <MTLIndirectRenderCommand>
+@end
+@interface NMV2IndirectComputeCommand : NMV2IndirectCommand <MTLIndirectComputeCommand>
+@end
+@interface NMV2IndirectCommandBuffer : NMV2Object <MTLIndirectCommandBuffer> {
+@public
+    NMV2Lock _lock;
+    id<MTLDevice> _device;
+    MTLResourceOptions _options;
+    NSUInteger _count;
+    MTLIndirectCommandBufferDescriptor *_desc;
+    BOOL _compute;
+    std::map<NSUInteger, NMV2IndirectCommand *> _commands;
+}
+@property(atomic, copy) NSString *label;
+@end
+
+using NMV2ICBRange = std::vector<NMV2ICBRecord>;
+
+NMV2_PRIVATE NMV2IndirectCommandBuffer *nm_v2_icb(id<MTLDevice> device,
+                                                  MTLIndirectCommandBufferDescriptor *desc,
+                                                  NSUInteger maxCommandCount,
+                                                  MTLResourceOptions options);
+NMV2_PRIVATE NMV2ICBRange nm_v2_icb_snapshot(id<MTLIndirectCommandBuffer> object, NSRange range, BOOL compute);
+NMV2_PRIVATE void nm_v2_icb_render(NMV2RenderCommandEncoder *e, const NMV2ICBRange &commands);
+NMV2_PRIVATE void nm_v2_icb_compute(NMV2ComputeCommandEncoder *e, const NMV2ICBRange &commands);
+#pragma clang diagnostic pop
+#endif // NMV2_INDIRECT_COMMAND_BUFFER_H_DECLS
+
+#ifdef NMV2_ICB_IMPLEMENTATION
 
 @implementation NMV2IndirectCommand
 - (void)reset { NMV2_LOCK(self) { _record = {}; } }
 - (void)setBarrier { NMV2_LOCK(self) { _record.barrier = true; } }
 - (void)clearBarrier { NMV2_LOCK(self) { _record.barrier = false; } }
 @end
-
-@interface NMV2IndirectRenderCommand : NMV2IndirectCommand <MTLIndirectRenderCommand>
-@end
-
 @implementation NMV2IndirectRenderCommand
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     if (_desc.inheritPipelineState) return;
@@ -213,10 +242,6 @@ struct NMV2ICBRecord {
     NSLog(@"Indirect commands do not support setTriangleFillMode");
 }
 @end
-
-@interface NMV2IndirectComputeCommand : NMV2IndirectCommand <MTLIndirectComputeCommand>
-@end
-
 @implementation NMV2IndirectComputeCommand
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (_desc.inheritPipelineState) return;
@@ -275,20 +300,6 @@ struct NMV2ICBRecord {
     NSLog(@"Indirect commands do not support setImageblockWidth");
 }
 @end
-
-@interface NMV2IndirectCommandBuffer : NMV2Object <MTLIndirectCommandBuffer> {
-@public
-    NMV2Lock _lock;
-    id<MTLDevice> _device;
-    MTLResourceOptions _options;
-    NSUInteger _count;
-    MTLIndirectCommandBufferDescriptor *_desc;
-    BOOL _compute;
-    std::map<NSUInteger, NMV2IndirectCommand *> _commands;
-}
-@property(atomic, copy) NSString *label;
-@end
-
 @implementation NMV2IndirectCommandBuffer
 - (NSUInteger)size { return _count; }
 - (id<MTLDevice>)device { return _device; }
@@ -348,8 +359,7 @@ struct NMV2ICBRecord {
         [it->second reset];
 }
 @end
-
-static NMV2IndirectCommandBuffer *nm_v2_icb(id<MTLDevice> device, MTLIndirectCommandBufferDescriptor *desc,
+NMV2_PRIVATE NMV2IndirectCommandBuffer *nm_v2_icb(id<MTLDevice> device, MTLIndirectCommandBufferDescriptor *desc,
                                            NSUInteger count, MTLResourceOptions options) {
     constexpr auto draws = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
     constexpr auto dispatches = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
@@ -364,8 +374,8 @@ static NMV2IndirectCommandBuffer *nm_v2_icb(id<MTLDevice> device, MTLIndirectCom
     return buffer;
 }
 
-using NMV2ICBRange = std::vector<NMV2ICBRecord>;
-static NMV2ICBRange nm_v2_icb_snapshot(id<MTLIndirectCommandBuffer> object, NSRange range, BOOL compute) {
+
+NMV2_PRIVATE NMV2ICBRange nm_v2_icb_snapshot(id<MTLIndirectCommandBuffer> object, NSRange range, BOOL compute) {
     NMV2ICBRange result;
     if (![object isKindOfClass:[NMV2IndirectCommandBuffer class]]) return result;
     auto buffer = (NMV2IndirectCommandBuffer *)object;
@@ -388,7 +398,7 @@ static NMV2ICBRange nm_v2_icb_snapshot(id<MTLIndirectCommandBuffer> object, NSRa
 
 // Restore logical bindings, but invalidate emitted state: the GPU still sees
 // the last indirect draw/dispatch, even when the caller reuses its old PSO.
-static void nm_v2_icb_render(NMV2RenderCommandEncoder *e, const NMV2ICBRange &commands) {
+NMV2_PRIVATE void nm_v2_icb_render(NMV2RenderCommandEncoder *e, const NMV2ICBRange &commands) {
     if (e->_ended || !e->_slots) return;
     for (const auto &r : commands) {
         if (r.barrier)
@@ -426,7 +436,7 @@ static void nm_v2_icb_render(NMV2RenderCommandEncoder *e, const NMV2ICBRange &co
     }
 }
 
-static void nm_v2_icb_compute(NMV2ComputeCommandEncoder *e, const NMV2ICBRange &commands) {
+NMV2_PRIVATE void nm_v2_icb_compute(NMV2ComputeCommandEncoder *e, const NMV2ICBRange &commands) {
     for (const auto &r : commands) {
         if (r.barrier) [e memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
         if (!r.run || (r.inheritPipeline ? !e->_pipeline : !r.pipeline)) continue;
@@ -476,3 +486,4 @@ static void nm_v2_icb_compute(NMV2ComputeCommandEncoder *e, const NMV2ICBRange &
 }
 
 #pragma clang diagnostic pop
+#endif // NMV2_ICB_IMPLEMENTATION

@@ -9,5 +9,7 @@ NMV2_OBJC_SOURCES=(
     objc/NativeAdrenoMetalV2/NMV2StateObjects.mm
     objc/NativeAdrenoMetalV2/NMV2Resources.mm
     objc/NativeAdrenoMetalV2/NMV2PipelineCompiler.mm
+    objc/NativeAdrenoMetalV2/NMV2SyncAndQueue.mm
+    objc/NativeAdrenoMetalV2/NMV2BlitComputeEncoder.mm
     objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 )
