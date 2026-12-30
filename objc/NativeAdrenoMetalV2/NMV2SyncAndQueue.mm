@@ -5380,6 +5380,11 @@ static id<MTLRenderPipelineState> nm_v2_get_gmem_preload_pso(id<MTLDevice> dev,
     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
     enc->_frontFacingCw = 1u;
     enc->_fillMode = 0u;
+    enc->_lineWidth = 1.0f;
+    enc->_pointSize = 1.0f;
+    enc->_sampleMask = 0xFFFFu;
+    enc->_sampleCoverage = 1.0f;
+    enc->_sampleCoverageInvert = NO;
     enc->_stencilFrontRef = 0;
     enc->_stencilBackRef = 0;
     enc->_blendColor[0] = 0.0f;

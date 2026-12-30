@@ -658,7 +658,8 @@ inline uint32_t gen8_vs_sideband_cnt(const NmRenderPipelinePayload &pl) {
 NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
-                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw,
+                                   float fallback_line_half_width = 0.5f);
 NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
 NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
                                               uint32_t reset_mask = NM_DYN_RESET_ALL);

@@ -496,8 +496,26 @@ NMV2_PRIVATE id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, 
     (void)backFillMode;
     [self setTriangleFillMode:frontFillMode];
 }
-- (void)setLineWidth:(float)width { (void)width; }
-- (void)setPointSize:(float)size { (void)size; }
+- (void)setLineWidth:(float)width {
+    const float clamped = nm_gl_clamp_line_width(width);
+    if (_lineWidth != clamped) {
+        _lineWidth = clamped;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
+- (void)setPointSize:(float)size {
+    const float clamped = nm_gl_clamp_point_size(size);
+    if (_pointSize != clamped) {
+        _pointSize = clamped;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
     if (mode == _visibilityMode &&
@@ -1639,14 +1657,23 @@ static inline void nm_v2_render_set_stage_bytes(
     const BOOL pipelineJustChanged = _pipelineStateDirty;
     BOOL needDepthBias = _depthBiasDirty;
     uint64_t pendingFastPipeKeyToCache = 0ULL;
+    NmV2RenderPipelineExt2 glExt2Override{};
     if (_pipelineStateDirty) {
+        const uint32_t passSamples =
+            (_savedPass.valid && _savedPass.rp.sample_count > 0u) ? _savedPass.rp.sample_count : 1u;
+        const uint32_t effSampleMask = nm_gl_effective_sample_mask(
+            _sampleMask, _sampleCoverage, _sampleCoverageInvert ? true : false, passSamples);
+        uint32_t glPtBits = 0u;
+        const uint32_t glRasterPacked = nm_gl_pack_raster_state(
+            _lineWidth, _pointSize, effSampleMask, &glPtBits);
         if (_encPipeFastBatch != _cmdBuf->_batch) {
             _encPipeFastBatch = _cmdBuf->_batch;
             _encPipeFastKeyCount = 0u;
         }
         uint64_t fastKey = 0ULL;
         BOOL sdsValid = NO;
-        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+        if (glRasterPacked == 0u &&
+            _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
             __unsafe_unretained NMV2DeviceState *sdsDevSt =
                 _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
             if (sdsDevSt != nil &&
@@ -1685,7 +1712,14 @@ static inline void nm_v2_render_set_stage_bytes(
             bnd.pipe_desc = &pipeDesc;
             bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
             bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
-            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+            if (glRasterPacked != 0u) {
+                if (_pipeline->_hasExt2) glExt2Override = _pipeline->_ext2;
+                glExt2Override.reserved0 = glRasterPacked;
+                glExt2Override.reserved1 = glPtBits;
+                bnd.ext2 = &glExt2Override;
+            } else {
+                bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+            }
             bnd.vs_pvt_id = vsPvt.token_id;
             bnd.vs_pvt_gen = vsPvt.token_generation;
             bnd.vs_pvt_kind = vsPvt.token_kind;
@@ -3613,6 +3647,11 @@ static inline void nm_v2_render_draw_indexed(
     _cullMode = NM_CULL_NONE;
     _frontFacingCw = 1u;
     _fillMode = 0u;
+    _lineWidth = 1.0f;
+    _pointSize = 1.0f;
+    _sampleMask = 0xFFFFu;
+    _sampleCoverage = 1.0f;
+    _sampleCoverageInvert = NO;
     _encPipeFastKeyCount = 0u;
     _encPipeFastBatch = nullptr;
     _stencilFrontRef = 0;
@@ -4013,10 +4052,46 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
     (void)texture; (void)slice; (void)depthPlane; (void)level;
 }
-- (void)setSampleCoverage:(float)coverage { (void)coverage; }
-- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
-- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
-- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSampleCoverage:(float)coverage {
+    if (_sampleCoverage != coverage) {
+        _sampleCoverage = coverage;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
+- (void)setSampleCoverageInvert:(BOOL)invert {
+    const BOOL inv = invert ? YES : NO;
+    if (_sampleCoverageInvert != inv) {
+        _sampleCoverageInvert = inv;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert {
+    const BOOL inv = invert ? YES : NO;
+    if (_sampleCoverage != coverage || _sampleCoverageInvert != inv) {
+        _sampleCoverage = coverage;
+        _sampleCoverageInvert = inv;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
+- (void)setSampleMask:(NSUInteger)mask {
+    const uint32_t m = (uint32_t)(mask & 0xFFFFu);
+    if (_sampleMask != m) {
+        _sampleMask = m;
+        if (_pipeline) {
+            _pipelineStateDirty = YES;
+            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+        }
+    }
+}
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {
@@ -4164,8 +4239,12 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
-- (void)setLineWidth:(float)width { (void)width; }
-- (void)setPointSize:(float)size { (void)size; }
+- (void)setLineWidth:(float)width {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setLineWidth:width]; }];
+}
+- (void)setPointSize:(float)size {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setPointSize:size]; }];
+}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVisibilityResultMode:mode offset:offset]; }];
 }
@@ -4626,10 +4705,18 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 - (void)setStencilResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level {
     (void)texture; (void)slice; (void)depthPlane; (void)level;
 }
-- (void)setSampleCoverage:(float)coverage { (void)coverage; }
-- (void)setSampleCoverageInvert:(BOOL)invert { (void)invert; }
-- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert { (void)coverage; (void)invert; }
-- (void)setSampleMask:(NSUInteger)mask { (void)mask; }
+- (void)setSampleCoverage:(float)coverage {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverage:coverage]; }];
+}
+- (void)setSampleCoverageInvert:(BOOL)invert {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverageInvert:invert]; }];
+}
+- (void)setSampleCoverage:(float)coverage invert:(BOOL)invert {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleCoverage:coverage invert:invert]; }];
+}
+- (void)setSampleMask:(NSUInteger)mask {
+    [self _push:^(NMV2RenderCommandEncoder *e) { [e setSampleMask:mask]; }];
+}
 - (void)setSamplePositions:(const MTLSamplePosition *)positions count:(NSUInteger)count { (void)positions; (void)count; }
 - (void)setDepthStencilWriteDisabled:(BOOL)disabled { (void)disabled; }
 - (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex {

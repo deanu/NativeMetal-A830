@@ -4,6 +4,7 @@
 // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.
 // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
 
+#include "native_metal/gl_raster_state.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
@@ -2542,16 +2543,19 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto vfd_stereo = A6XX_VFD_STEREO_RENDERING_CNTL(.disablemultipos = true, .views = 1);
 
     // ---- GRAS Raster + Interpolation + LRZ disable + Point Size + RB Blend ----
+    const float line_half_w = ext2 ? nm_gl_unpack_line_half_width(ext2->reserved0) : 0.5f;
+    const float point_sz = ext2 ? nm_gl_unpack_point_size(ext2->reserved0, ext2->reserved1) : 1.0f;
+    const uint32_t eff_sample_mask = ext2 ? nm_gl_unpack_sample_mask(ext2->reserved0) : 0xFFFFu;
     const auto gras_su = GRAS_SU_CNTL(
         NM_PM4_CHIP,
         .cull_front = (pl.cull_mode == NM_CULL_FRONT),
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
-        .linehalfwidth = 0.5f,
+        .linehalfwidth = line_half_w,
         .line_mode = RECTANGULAR,
     );
     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(NM_PM4_CHIP, .min = 0.0625f, .max = 4092.0f);
-    const auto gras_pt_sz = GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = 1.0f);
+    const auto gras_pt_sz = GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = point_sz);
     const bool neg1_to_1 = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
     const auto gras_cl = GRAS_CL_CNTL(
         NM_PM4_CHIP,
@@ -2612,7 +2616,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .dual_color_in_enable = blend_uses_dual_src,
         .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
         .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
-        .sample_mask = 0xFFFFu,
+        .sample_mask = eff_sample_mask,
     );
 
     const auto hs_ccfg = SP_HS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u);
@@ -3065,12 +3069,13 @@ NmEmitStatus precompute_render_pipeline_state_dynamic(
     push_dyn(1u, VPC_RAST_CNTL(NM_PM4_CHIP, .mode = poly_mode));
     push_dyn(2u, VPC_PS_RAST_CNTL(NM_PM4_CHIP, .mode = poly_mode));
     push_dyn(3u, PC_DGEN_RAST_CNTL(NM_PM4_CHIP, .mode = poly_mode));
+    const float dyn_line_half_w = ext2 ? nm_gl_unpack_line_half_width(ext2->reserved0) : 0.5f;
     push_dyn(4u, GRAS_SU_CNTL(
         NM_PM4_CHIP,
         .cull_front = (pl.cull_mode == NM_CULL_FRONT),
         .cull_back = (pl.cull_mode == NM_CULL_BACK),
         .front_cw = (pl.front_facing_cw != 0),
-        .linehalfwidth = 0.5f,
+        .linehalfwidth = dyn_line_half_w,
         .line_mode = RECTANGULAR));
     push_dyn(5u, GRAS_CL_CNTL(
         NM_PM4_CHIP, .z_clamp_enable = true, .zero_gb_scale_z = !neg1_to_1,
@@ -3613,7 +3618,8 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
 // cross-checked against Mesa 85fda3b36405 tu_pipeline.cc:3127-3133, 3562-3571.
 NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
-                                   uint32_t fallback_cull_mode, bool fallback_front_cw) {
+                                   uint32_t fallback_cull_mode, bool fallback_front_cw,
+                                   float fallback_line_half_width) {
     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
     const uint32_t eff_cull = has_cull
@@ -3631,7 +3637,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
         .cull_front = (eff_cull == NM_CULL_FRONT),
         .cull_back = (eff_cull == NM_CULL_BACK),
         .front_cw = eff_front_cw,
-        .linehalfwidth = 0.5f,
+        .linehalfwidth = fallback_line_half_width,
         .poly_offset = poly_en,
         .line_mode = RECTANGULAR,
     );

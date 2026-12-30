@@ -7501,7 +7501,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (NSUInteger)maxVertexAmplificationFactor { return 1; }
 - (NSUInteger)maxTessellationFactor { return kNMV2MaxTessellationFactor; }
 - (NSUInteger)maxCustomSamplePositions { return 0; }
-- (float)maxLineWidth { return 1.0f; }
+- (float)maxLineWidth { return NM_GL_MAX_LINE_WIDTH; }
 - (float)maxPointSize { return 511.0f; }
 - (NSUInteger)commandQueueLimit { return 64; }
 - (NSUInteger)currentCommandQueueCount { return 1; }

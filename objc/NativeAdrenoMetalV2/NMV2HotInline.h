@@ -9,6 +9,7 @@
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #pragma clang diagnostic ignored "-Wnullability-completeness-on-arrays"
 #import "NMV2Internal.h"
+#include "native_metal/gl_raster_state.h"
 
 static inline NmEmitStatus nm_v2_pack_texture_descriptor_ex(const NmA740TextureDescParams *p, const uint8_t swz[4],
                                                             float minLodClamp, uint32_t out[16]) {
@@ -712,6 +713,11 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
     uint32_t _cullMode;
     uint32_t _frontFacingCw;
     uint32_t _fillMode;
+    float _lineWidth;
+    float _pointSize;
+    uint32_t _sampleMask;
+    float _sampleCoverage;
+    BOOL _sampleCoverageInvert;
     uint64_t _encPipeFastKeys[8];
     uint32_t _encPipeFastKeyCount;
     void *_encPipeFastBatch;

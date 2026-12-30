@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "native_metal/command_batch.h"
+#include "native_metal/gl_raster_state.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/pm4_a740_cabi.h"
@@ -14052,6 +14053,65 @@ int main(int argc, char **argv) {
             assert((cl_val & bit_zero_gb_scale_z) == 0u);
         }
         std::printf("PASS: GLES LineLoop/TriangleFan + OpenGL [-1,1] Z-clip + vp_xform_disable PM4\n");
+    }
+    // M6-5: gl_raster_state.h helpers + PM4 GRAS_SU_CNTL.linehalfwidth / GRAS_SU_POINT_SIZE / RB_BLEND_CNTL.sample_mask
+    {
+        // 1. Default packing must be 0 for zero overhead on Metal hot paths.
+        uint32_t pt_bits = 0xDEADBEEFu;
+        const uint32_t def_packed = nm_gl_pack_raster_state(1.0f, 1.0f, 0xFFFFu, &pt_bits);
+        assert(def_packed == 0u && pt_bits == 0u);
+        assert(nm_gl_unpack_sample_mask(0u) == 0xFFFFu);
+        assert(nm_gl_unpack_line_half_width(0u) == 0.5f);
+        assert(nm_gl_unpack_point_size(0u, 0u) == 1.0f);
+
+        // 2. Sample coverage & invert for 4x MSAA.
+        assert(nm_gl_coverage_to_mask(0.5f, false, 4u) == 0x3u);
+        assert(nm_gl_coverage_to_mask(0.5f, true, 4u) == 0xCu);
+        assert(nm_gl_coverage_to_mask(0.25f, false, 4u) == 0x1u);
+        assert(nm_gl_coverage_to_mask(0.0f, false, 4u) == 0x0u);
+        assert(nm_gl_coverage_to_mask(1.0f, false, 4u) == 0xFu);
+        assert(nm_gl_effective_sample_mask(0x5u, 0.5f, false, 4u) == 0x1u);
+
+        // 3. Wide line (4.0 px => half-width 2.0f), custom point size (9.0f), sample mask (0x1u).
+        const uint32_t custom_packed = nm_gl_pack_raster_state(4.0f, 9.0f, 0x1u, &pt_bits);
+        assert(custom_packed != 0u);
+        assert(nm_gl_unpack_sample_mask(custom_packed) == 0x1u);
+        assert(nm_gl_unpack_line_half_width(custom_packed) == 2.0f);
+        assert(nm_gl_unpack_point_size(custom_packed, pt_bits) == 9.0f);
+
+        // 4. Verify PM4 emission in emit_render_pipeline_state + preservation in emit_depth_bias_state.
+        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
+        assert(w.ensure_budget(512u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.begin_pass(1, true) == NM_EMIT_OK);
+        NmRenderPipelinePayload pso{};
+        pso.vs_va = 0x160000000ULL;
+        pso.fs_va = 0x160010000ULL;
+        pso.vs_instrlen = 1;
+        pso.fs_instrlen = 1;
+        pso.vs_full_regs = 1;
+        pso.fs_full_regs = 1;
+        pso.color_write_mask = 0xFu;
+        pso.sample_count = 4u;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        NmRenderPipelineExt2Payload ext2{};
+        ext2.reserved0 = custom_packed;
+        ext2.reserved1 = pt_bits;
+        assert(nm::pm4::emit_render_pipeline_state(w, pso, nullptr, nullptr, &ext2) == NM_EMIT_OK);
+        assert(nm::pm4::emit_depth_bias_state(w, 0.0f, 0.0f, 0.0f, 0u, 0u, NM_CULL_NONE, true, 2.0f) == NM_EMIT_OK);
+        assert(w.end_pass(1) == NM_EMIT_OK);
+        nm::pm4::SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        uint32_t su_val = 0u, pt_val = 0u, rb_val = 0u;
+        const uint32_t reg_su = GRAS_SU_CNTL(NM_PM4_CHIP, .dword = 0u).reg;
+        const uint32_t reg_pt = GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .dword = 0u).reg;
+        const uint32_t reg_rb = A6XX_RB_BLEND_CNTL(.dword = 0u).reg;
+        assert(last_reg_value(out.words, reg_su, &su_val));
+        assert(last_reg_value(out.words, reg_pt, &pt_val));
+        assert(last_reg_value(out.words, reg_rb, &rb_val));
+        assert(((su_val >> 3u) & 0xFFu) == 8u); // half-width 2.0f * 4 = 8
+        assert(pt_val == A6XX_GRAS_SU_POINT_SIZE(.gras_su_point_size = 9.0f).value);
+        assert(((rb_val >> 16u) & 0xFFFFu) == 0x1u);
+        std::printf("PASS: M6-5 gl_raster_state.h + PM4 linehalfwidth/pointsize/sample_mask\n");
     }
     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
     return 0;

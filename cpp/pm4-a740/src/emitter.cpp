@@ -2,6 +2,7 @@
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "native_metal/fence_contract.h"
+#include "native_metal/gl_raster_state.h"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
@@ -1135,6 +1136,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
         bool pipe_bound = false;
         uint32_t cull_mode = NM_CULL_NONE;
         bool front_cw = true;
+        float line_half_width = 0.5f;
         uint32_t vs_dp_offset = 0u;
         uint32_t vs_dp_dwords = 0u;
         uint32_t rt_w = 0u;
@@ -1599,7 +1601,9 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                 const uint64_t cur_vs_pvt_va = ext2_ptr ? ext2_ptr->vs_pvtmem_va : 0ULL;
                 const uint32_t cur_vs_dp_off = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
                 const uint32_t cur_vs_dp_dw = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
+                const float cur_line_half_w = ext2_ptr ? nm_gl_unpack_line_half_width(ext2_ptr->reserved0) : 0.5f;
                 if (pstate.binning_only && sds_va != 0ULL && pstate.last_bin_pipe_valid &&
+                    (!ext2_ptr || ext2_ptr->reserved0 == 0u) && cur_line_half_w == pstate.line_half_width &&
                     use_bin_sds == pstate.last_bin_used_bin_sds &&
                     !pstate.lrz.active &&
                     rp_pl.vs_va == pstate.last_bin_vs_va &&
@@ -1791,6 +1795,7 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                 pstate.pipe_reads_fb = reads_fb;
                 pstate.cull_mode = rp_pl.cull_mode;
                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
+                pstate.line_half_width = cur_line_half_w;
                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
                 pstate.vs_dp_dwords = ext2_ptr ? ext2_ptr->vs_driver_param_dwords : 0u;
                 pstate.last_pipe_valid = true;
@@ -1985,7 +1990,8 @@ static NmEmitStatus emit_command_batch_parsed(const NmCommandBatchHeader &hdr,
                     if (rs != NM_EMIT_OK) return rs;
                 }
                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
-                                           pstate.cull_mode, pstate.front_cw);
+                                           pstate.cull_mode, pstate.front_cw,
+                                           pstate.line_half_width);
                 if (rs == NM_EMIT_OK) {
                     pstate.dyn_pipe_cache.inval_gras_su();
                     pstate.last_dbias_valid = true;
