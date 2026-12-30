@@ -82,3 +82,15 @@ credited below:
      `CAWindowServerDisplay` external frame updates (<150 ms) while preserving GPU retirement for
      real screen captures and submission ordering in `-commit`, with host unit test
      `nm_ws_capture_skip_test.cpp`.
+   - Commit 5b5e2af2 (`patches/0019-ir3-mad32-u16-addh-cat-u32-mr47224.patch`, from Mesa MR !47224):
+     Rebased onto `0009` to enable `mad32.u16`/`addh`/`cat.u32` codegen on Adreno 7xx/8xx.
+
+6. yzddmr6/TurnipMetal (pin `ccfdb60`)
+   - `patches/0020-ir3-Hoist-global-loads-that-ldg.k-does-not-take.patch` (TurnipMetal `mesa/0027`):
+     Hoist global loads (such as argument buffer handles) that `ldg.k` cannot consume into the preamble.
+   - `patches/0021-ir3-Take-the-derivatives-for-at_offset-where-all-of-.patch` &
+     `patches/0022-ir3-Extrapolate-1-w-for-at_offset-not-w.patch` (TurnipMetal `mesa/0042`, `0043`):
+     Fix `load_barycentric_at_offset` quad derivatives and `1/w` perspective extrapolation.
+   - `patches/0023-ir3-Keep-the-end-block-of-a-shader-that-never-ends.patch` &
+     `patches/0024-ir3-Allocate-registers-for-loops-of-one-block.patch` (TurnipMetal `mesa/0054`, `0055`):
+     Fix IR3 unreachable-end-block compiler crashes and single-block loop RA/spilling.
