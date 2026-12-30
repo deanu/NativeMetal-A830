@@ -604,6 +604,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 - (void)waitUntilComplete {
     NMV2DeviceState *st = nm_v2_state(_device);
+    if (st) nm_v2_device_drain_pending_submits_for_purge(st);
     if (_physRange.byteExtent > 0ULL && st) {
         [st _waitForPendingShadowWritebacksOverlappingRange:_physRange];
     }
@@ -984,6 +985,7 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
 }
 - (void)dealloc {
     NMV2DeviceState *st = nm_v2_state(_device);
+    if (st) nm_v2_device_drain_pending_submits_for_purge(st);
     if (_physRange.byteExtent > 0ULL && st) {
         [st _invalidateShadowRootsOverlappingRange:_physRange];
     }
@@ -2838,6 +2840,9 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLDevice> device, id<MTLBuf
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (dev) {
+        if (NMV2DeviceState *drainSt = nm_v2_state(_device)) {
+            nm_v2_device_drain_pending_submits_for_purge(drainSt);
+        }
         if (!_parentTexture && _plane1Res.token_id != 0 && _plane1Res.token_id != _res.token_id) {
             nm_v2_resource_destroy(dev, _plane1Res.token_id, _plane1Res.token_generation,
                                    _plane1Res.token_kind, _plane1Res.token_flags);
@@ -3559,6 +3564,9 @@ static void nm_return_stage(NMV2DeviceState *st, id<MTLDevice> device, id<MTLBuf
 - (void)dealloc {
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (dev && _res.token_id != 0) {
+        if (NMV2DeviceState *drainSt = nm_v2_state(_device)) {
+            nm_v2_device_drain_pending_submits_for_purge(drainSt);
+        }
         nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
                                _res.token_kind, _res.token_flags);
     }

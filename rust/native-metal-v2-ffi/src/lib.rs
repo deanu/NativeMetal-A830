@@ -1056,7 +1056,13 @@ impl DeviceInner {
                 if self.backend.free_bo(tok).is_ok() {
                     self.tiled_sample_counts.remove(&tok.id);
                     self.root_cpu_write_gen.remove(&tok.id);
+                    self.root_cleaned_cpu_gen.remove(&tok.id);
+                    self.root_dirty_byte_range.remove(&tok.id);
                     self.cache.remove(tok);
+                    let key = ex_root_key(tok);
+                    if self.pending_ex_roots.remove(&key) {
+                        self.retired_freed_ex_roots.insert(key);
+                    }
                 } else {
                     self.queue_failed_bo_free(tok);
                 }
@@ -3552,6 +3558,16 @@ fn resource_destroy_locked(
         return (NM_V2_OK, NM_V2_DESTROY_FREED);
     }
 
+    // 2.5 If this exact root token is already queued in `pending_fence_bo_frees` awaiting an
+    //     in-flight GPU fence, keep it mapped until `drain_retired_fence_bo_frees` frees it!
+    if g.pending_fence_bo_frees.iter().any(|(_, t)| *t == tok) {
+        if track_ex_status {
+            g.pending_ex_roots.insert(key);
+            return (NM_V2_OK, NM_V2_DESTROY_PENDING);
+        }
+        return (NM_V2_OK, NM_V2_DESTROY_FREED);
+    }
+
     match g.registry.request_destroy(tok) {
         Ok(true) => {
             // Zero active GPU leases -> immediately safe to retire!
@@ -3582,15 +3598,17 @@ fn resource_destroy_locked(
                 }
                 (NM_V2_OK, NM_V2_DESTROY_FREED)
             } else {
-                if !track_ex_status {
-                    if poll_retire {
-                        g.poll_status_page_retire();
+                if poll_retire {
+                    g.poll_status_page_retire();
+                }
+                let retire_fence = g.last_submitted_fence;
+                if retire_fence > g.last_completed_fence {
+                    g.pending_fence_bo_frees.push_back((retire_fence, tok));
+                    if track_ex_status {
+                        g.pending_ex_roots.insert(key);
+                        return (NM_V2_OK, NM_V2_DESTROY_PENDING);
                     }
-                    let retire_fence = g.last_submitted_fence;
-                    if retire_fence > g.last_completed_fence {
-                        g.pending_fence_bo_frees.push_back((retire_fence, tok));
-                        return (NM_V2_OK, NM_V2_DESTROY_FREED);
-                    }
+                    return (NM_V2_OK, NM_V2_DESTROY_FREED);
                 }
                 g.note_lrz_bo_freed(tok);
                 if g.backend.free_bo(tok).is_err() {

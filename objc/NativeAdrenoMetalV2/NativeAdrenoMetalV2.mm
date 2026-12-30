@@ -1556,6 +1556,9 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
 // AFTER kernel `BO_FREE` returns `NM_V2_DESTROY_FREED` (preventing stale SMMU aliases & int-233/234).
 - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots {
     if (!roots || roots.count == 0) return;
+    // Drain any queued async commits before releasing IOSurface BOs so `last_submitted_fence`
+    // and registry leases reflect all in-flight command buffers before `nm_v2_resource_destroy_ex`.
+    nm_v2_device_drain_pending_submits_for_purge(self);
     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceRoot *> *freedRoots = [[NSMutableArray alloc] init];
     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceRoot *> *pendingRoots = [[NSMutableArray alloc] init];
     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceRoot *> *failedRoots = [[NSMutableArray alloc] init];
@@ -6527,6 +6530,9 @@ nmv2_ios_root_unlocked:
     }
     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
     if (dev && _res.token_id != 0) {
+        if (NMV2DeviceState *drainSt = nm_v2_state(_device)) {
+            nm_v2_device_drain_pending_submits_for_purge(drainSt);
+        }
         nm_v2_resource_destroy(dev, _res.token_id, _res.token_generation,
                                _res.token_kind, _res.token_flags);
     }
