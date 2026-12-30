@@ -13977,18 +13977,29 @@ int main(int argc, char **argv) {
             nm::pm4::IbWriter w(nm::pm4::IbLimits{});
             assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
             assert(w.begin_pass(1, true) == NM_EMIT_OK);
+            // AppleMetalOpenGLRenderer passes half-mapped znear=(f+n)/2=0.5, zfar=f=1.0
+            // for glDepthRange(0, 1) with [-1, 1] clip mode.
+            vp.znear = 0.5f;
+            vp.zfar = 1.0f;
             vp.flags = NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1;
             assert(nm::pm4::emit_viewports_scissors_state(w, &vp, 1u, 640u, 480u) == NM_EMIT_OK);
             assert(w.end_pass(1) == NM_EMIT_OK);
             nm::pm4::SegmentedBatch out{};
             assert(w.finish(out) == NM_EMIT_OK);
-            uint32_t zscale_gl = 0, zoff_gl = 0;
+            uint32_t zscale_gl = 0, zoff_gl = 0, zmin_gl = 0, zmax_gl = 0;
             assert(find_last_reg(out.words, reg_zscale, &zscale_gl));
             assert(find_last_reg(out.words, reg_zoff, &zoff_gl));
-            float f_zscale = 0.0f, f_zoff = 0.0f;
+            const uint32_t reg_zmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(NM_PM4_CHIP, 0u).reg;
+            const uint32_t reg_zmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(NM_PM4_CHIP, 0u).reg;
+            assert(find_last_reg(out.words, reg_zmin, &zmin_gl));
+            assert(find_last_reg(out.words, reg_zmax, &zmax_gl));
+            float f_zscale = 0.0f, f_zoff = 0.0f, f_zmin = 0.0f, f_zmax = 0.0f;
             std::memcpy(&f_zscale, &zscale_gl, 4);
             std::memcpy(&f_zoff, &zoff_gl, 4);
+            std::memcpy(&f_zmin, &zmin_gl, 4);
+            std::memcpy(&f_zmax, &zmax_gl, 4);
             assert(f_zscale == 0.5f && f_zoff == 0.5f);
+            assert(f_zmin == 0.0f && f_zmax == 1.0f);
         }
 
         // 2. Depth-bias inline clip flags: NEG1_TO_1 clears ZERO_GB_SCALE_Z; VP_XFORM_DISABLE sets bypass bits.

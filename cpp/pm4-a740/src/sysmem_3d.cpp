@@ -3269,8 +3269,11 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
                 (pl.guardband_vert && pl.guardband_vert <= 511u) ? std::min(pl.guardband_vert, safe_v) : safe_v;
             gbh = std::min(gbh, cur_h);
             gbv = std::min(gbv, cur_v);
-            const float zmin = std::min(pl.znear, pl.zfar);
-            const float zmax = std::max(pl.znear, pl.zfar);
+            const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+            const float z0 = neg1_to_1 ? (2.0f * pl.znear - pl.zfar) : pl.znear;
+            const float z1 = pl.zfar;
+            const float zmin = std::min(z0, z1);
+            const float zmax = std::max(z0, z1);
             if (!has_zclamp) {
                 rb_zmin = zmin;
                 rb_zmax = zmax;
@@ -3295,9 +3298,11 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
         // Metal clip-space Y points up while screen Y points down -> negative YSCALE (golden sub1:2811).
         const float yscale = -pl.height * 0.5f;
         const float yoffset = pl.origin_y + pl.height * 0.5f;
-        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
-        const float zscale = neg1_to_1 ? (0.5f * (pl.zfar - pl.znear)) : (pl.zfar - pl.znear);
-        const float zoffset = neg1_to_1 ? (0.5f * (pl.znear + pl.zfar)) : pl.znear;
+        // AppleMetalOpenGLRenderer already passes half-mapped znear=(f+n)/2, zfar=f
+        // when enabling [-1,1] clip mode, so zscale=zfar-znear and zoffset=znear
+        // apply uniformly to both [0,1] and [-1,1] clip ranges.
+        const float zscale = pl.zfar - pl.znear;
+        const float zoffset = pl.znear;
 
         const auto vxoff = GRAS_CL_VIEWPORT_XOFFSET(NM_PM4_CHIP, idx, .gras_cl_viewport_xoffset = xoffset);
         const auto vxsc = GRAS_CL_VIEWPORT_XSCALE(NM_PM4_CHIP, idx, .gras_cl_viewport_xscale = xscale);
@@ -3358,8 +3363,11 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
     for (uint32_t i = 0; i < count; ++i) {
         const auto &pl = pls[i];
         const uint32_t idx = pl.viewport_index;
-        const float zmin = std::min(pl.znear, pl.zfar);
-        const float zmax = std::max(pl.znear, pl.zfar);
+        const bool neg1_to_1 = ((pl.flags & NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u);
+        const float z0 = neg1_to_1 ? (2.0f * pl.znear - pl.zfar) : pl.znear;
+        const float z1 = pl.zfar;
+        const float zmin = std::min(z0, z1);
+        const float zmax = std::max(z0, z1);
         const auto vzmin = GRAS_CL_VIEWPORT_ZCLAMP_MIN(NM_PM4_CHIP, idx, .gras_cl_viewport_zclamp_min = zmin);
         const auto vzmax = GRAS_CL_VIEWPORT_ZCLAMP_MAX(NM_PM4_CHIP, idx, .gras_cl_viewport_zclamp_max = zmax);
         bunch[bunch_n++] = {vzmin.reg, static_cast<uint32_t>(vzmin.value)};

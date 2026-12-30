@@ -1832,11 +1832,11 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
     }
 }
 - (BOOL)canGenerateMipmapLevels {
-    const NSUInteger mips = _desc ? (_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1) : 1;
-    return (mips > 1 && _layout == NM_LAYOUT_LINEAR && _hasMipLayout &&
-            !nm_v2_is_depth_stencil_format(_nmPixelFormat) &&
-            nm_v2_is_bc_format(_nmPixelFormat) == 0u &&
-            (!_desc || _desc.sampleCount <= 1));
+    // Route AppleMetalOpenGLRenderer's glGenerateMipmap to our GPU
+    // -[MTLBlitCommandEncoder generateMipmapsForTexture:] path rather than the
+    // CPU generateMipmapLevel:slice: SPI, which AppleMetalOpenGLRenderer aborts
+    // on for small/float/array PoT textures (M6-5).
+    return NO;
 }
 - (BOOL)_resolveMipLevel:(NSUInteger)level
                    slice:(NSUInteger)slice
