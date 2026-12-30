@@ -453,6 +453,9 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
             if (eligible) curRes = _res;
         }
         if (eligible) {
+            if (state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty) {
+                nm_v2_device_drain_pending_submits_for_purge(st);
+            }
             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
             uint32_t prevRaw = 0u;
             if (dev && nm_v2_resource_set_purgeable_state(
@@ -1456,6 +1459,9 @@ NMV2_PRIVATE BOOL nm_v2_copy_2d_rows_safe(uint8_t *dstBase,
             if (eligible) curRes = _res;
         }
         if (eligible) {
+            if (state == MTLPurgeableStateVolatile || state == MTLPurgeableStateEmpty) {
+                nm_v2_device_drain_pending_submits_for_purge(st);
+            }
             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
             uint32_t prevRaw = 0u;
             if (dev && nm_v2_resource_set_purgeable_state(

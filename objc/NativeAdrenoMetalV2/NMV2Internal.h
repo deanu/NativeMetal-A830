@@ -1738,6 +1738,8 @@ struct NMV2AirInFlightCompile {
     std::atomic<uint64_t> _diagInlineSubmitCount;
     std::atomic<uint64_t> _pressureCheckCounter;
     std::atomic<uint64_t> _diagQueuedSubmitCount;
+    std::atomic<uint32_t> _pendingAsyncSubmits;
+    NSCondition *_asyncSubmitCond;
     std::atomic<bool> _baseLimitsFilled;
     NMV2Lock _volatileResourcesLock;
     NSHashTable<id> *_volatileResources; // weak registry of standalone purgeable Volatile resources
@@ -3170,6 +3172,10 @@ struct NMV2ThreadPtrScope {
 };
 
 @class NMV2CommandBuffer;
+
+NMV2_PRIVATE void nm_v2_device_note_submit_queued(NMV2DeviceState *st);
+NMV2_PRIVATE void nm_v2_device_note_submit_finished(NMV2DeviceState *st);
+NMV2_PRIVATE void nm_v2_device_drain_pending_submits_for_purge(NMV2DeviceState *st);
 
 @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
 @public

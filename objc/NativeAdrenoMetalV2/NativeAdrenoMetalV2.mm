@@ -950,6 +950,8 @@ NMV2_PRIVATE void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
     _diagShadowWritebackCount.store(0ULL, std::memory_order_relaxed);
     _diagInlineSubmitCount.store(0ULL, std::memory_order_relaxed);
     _diagQueuedSubmitCount.store(0ULL, std::memory_order_relaxed);
+    _pendingAsyncSubmits.store(0u, std::memory_order_relaxed);
+    _asyncSubmitCond = [[NSCondition alloc] init];
     _baseLimitsFilled.store(false, std::memory_order_relaxed);
     _tier2HeapsReady.store(false, std::memory_order_relaxed);
     if (_ioSurfaceMaintQueue) {

@@ -460,6 +460,33 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
 - (id<MTLDevice>)device { return _device; }
 @end
 
+NMV2_PRIVATE void nm_v2_device_note_submit_queued(NMV2DeviceState *st) {
+    if (!st) return;
+    st->_pendingAsyncSubmits.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+NMV2_PRIVATE void nm_v2_device_note_submit_finished(NMV2DeviceState *st) {
+    if (!st) return;
+    const uint32_t prev = st->_pendingAsyncSubmits.fetch_sub(1u, std::memory_order_acq_rel);
+    if (prev <= 1u && st->_asyncSubmitCond) {
+        [st->_asyncSubmitCond lock];
+        [st->_asyncSubmitCond broadcast];
+        [st->_asyncSubmitCond unlock];
+    }
+}
+
+NMV2_PRIVATE void nm_v2_device_drain_pending_submits_for_purge(NMV2DeviceState *st) {
+    if (!st || !st->_asyncSubmitCond) return;
+    if (tNMV2ActiveSubmitQueue != nullptr) return;
+    if (st->_pendingAsyncSubmits.load(std::memory_order_acquire) == 0u) return;
+    [st->_asyncSubmitCond lock];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+    while (st->_pendingAsyncSubmits.load(std::memory_order_acquire) > 0u) {
+        if (![st->_asyncSubmitCond waitUntilDate:deadline]) break;
+    }
+    [st->_asyncSubmitCond unlock];
+}
+
 @implementation NMV2CommandQueue
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandQueue"; }
 - (instancetype)init {
@@ -656,6 +683,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
                 _currentExecutingCB = nil;
                 [_inFlightCommitted removeObject:item];
                 if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+                nm_v2_device_note_submit_finished(st);
                 if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
                     _pendingEventWaitSubmitCount -= 1u;
                 }
@@ -869,6 +897,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             head->_submitSeq = ++_issuedSubmitSeq;
             [_readyToSubmit addObject:head];
             _pendingSubmitCount += 1u;
+            nm_v2_device_note_submit_queued(nm_v2_state(_device));
             if (head->_waitFlagAtCommit) {
                 _pendingEventWaitSubmitCount += 1u;
             }
@@ -955,6 +984,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
             _currentExecutingCB = nil;
             [_inFlightCommitted removeObject:item];
             if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+            nm_v2_device_note_submit_finished(st);
             if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
                 _pendingEventWaitSubmitCount -= 1u;
             }
@@ -1020,6 +1050,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         _submitExecuting = NO;
         [_inFlightCommitted removeObject:item];
         if (_pendingSubmitCount > 0u) _pendingSubmitCount -= 1u;
+        nm_v2_device_note_submit_finished(st);
         if (item->_waitFlagAtCommit && _pendingEventWaitSubmitCount > 0u) {
             _pendingEventWaitSubmitCount -= 1u;
         }
