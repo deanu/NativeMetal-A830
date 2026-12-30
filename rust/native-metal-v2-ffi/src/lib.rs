@@ -2597,10 +2597,56 @@ pub extern "C" fn nm_v2_resource_set_purgeable_state(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
+        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        // Never unmap/purge a BO via kernel `GpuMethodBoState(Volatile/Empty)` while any
+        // submitted GPU batch still holds an active lease on it: on v0.16.0+, `GpuSubmit`
+        // only tracks surfaces/IBs and does not pin owned BOs against `BO_STATE`, so an
+        // in-flight `Volatile`/`Empty` transition unmaps SMMU PTEs mid-frame and causes
+        // pure-read Translation Faults (e.g. Canvas Arcs @ 30fps, 60ms+ frames).
+        if state != backend_xnu_adreno::gpu_abi_v16::bo_state::KEEP {
+            for _ in 0..4 {
+                let wait_val = {
+                    let Ok(mut g) = d.inner.lock() else {
+                        return NM_V2_ERR_FAULT;
+                    };
+                    g.poll_status_page_retire();
+                    let leased = g
+                        .registry
+                        .get_live(tok)
+                        .map(|e| e.active_leases > 0)
+                        .unwrap_or(false);
+                    if !leased {
+                        0
+                    } else {
+                        g.submitted_fences.keys().next_back().copied().unwrap_or(0)
+                    }
+                };
+                if wait_val == 0 {
+                    break;
+                }
+                let wrc = nm_v2_wait_fence(dev, wait_val, 5_000_000_000);
+                if wrc != NM_V2_OK {
+                    return wrc;
+                }
+            }
+        }
         let Ok(mut g) = d.inner.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+        if state != backend_xnu_adreno::gpu_abi_v16::bo_state::KEEP {
+            g.poll_status_page_retire();
+            if g.registry
+                .get_live(tok)
+                .map(|e| e.active_leases > 0)
+                .unwrap_or(false)
+            {
+                g.last_error = format!(
+                    "set_bo_purgeable_v16 refused: token {} still has active GPU leases",
+                    tok.id
+                );
+                return NM_V2_ERR_TIMEOUT;
+            }
+        }
         match g.backend.set_bo_purgeable_v16(tok, state) {
             Ok(prev) => {
                 if !out_prev_state.is_null() {
