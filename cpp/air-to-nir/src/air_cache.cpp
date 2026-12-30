@@ -645,6 +645,8 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         } else {
             put_lstr(buf, "m5-1-cs-pre-v1");
         }
+        // Guardrail #8 (M6-3/M6-4): isolate AIR cache keys for Mesa 22-patch ir3 + BF16/simdgroup_matrix/Pow2 TG.
+        put_lstr(buf, "m6-4-bf16-sgm-pow2-v2");
     }
     put_u32(buf, req->cubic_sampler_mask);
     put_u32(buf, req->stage_input != nullptr);

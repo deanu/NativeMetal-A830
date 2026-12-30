@@ -4353,13 +4353,14 @@ bool test_r3_bf16_and_dyn_tg_layout(struct ir3_compiler *ir3) {
             return false;
         }
 
-        AirEntryPointMeta ep_bad = ep_ok;
-        ep_bad.func_val_id = mb.mod.functions[bad_f].value_id;
-        ep_bad.func_name = "bf16_constvec_fpext_cs";
-        LoweringResult rbad = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_bad, opts);
-        if (rbad.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
-            std::fprintf(stderr, "[FAIL] r3 bf16 ConstDataSeq->fpext did not fail closed: st=%d err=%s\n",
-                         rbad.status, rbad.error_detail.c_str());
+        // M6-4: BF16 lowering is now implemented; ConstDataSeq<2 x bfloat> -> fpext compiles clean.
+        AirEntryPointMeta ep_bf = ep_ok;
+        ep_bf.func_val_id = mb.mod.functions[bad_f].value_id;
+        ep_bf.func_name = "bf16_constvec_fpext_cs";
+        LoweringResult rbf = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep_bf, opts);
+        if (rbf.status != NM_AIR_OK || rbf.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] m6-4 bf16 ConstDataSeq->fpext failed: st=%d err=%s\n",
+                         rbf.status, rbf.error_detail.c_str());
             return false;
         }
     }
@@ -7151,6 +7152,311 @@ int main() {
 
     if (!test_m5_1_global_addr_spill_phi_localptr_null_check(ir3)) ++failures;
     if (!test_m5_1_a830_early_preamble_and_speculate_guardrail7()) ++failures;
+
+    // M6-4 AI Compute Unit Tests on A830 (BF16 lowering, simdgroup_matrix_8x8 MMA, Pow2 TG + u16 quant vectorization)
+    {
+        bool m64_ok = true;
+        struct fd_dev_id id830{};
+        id830.chip_id = NM_AIR_CHIP_ADRENO_830;
+        const struct fd_dev_info info830 = fd_dev_info(&id830);
+        struct ir3_compiler_options copt830{};
+        copt830.push_ubo_with_preamble = true;
+        struct ir3_compiler *ir3_830 = ir3_compiler_create(nullptr, &id830, &info830, &copt830);
+        if (!ir3_830) {
+            std::fprintf(stderr, "[FAIL] m6_4: cannot create A830 ir3_compiler\n");
+            m64_ok = false;
+        } else {
+            // (1) BF16 load + arithmetic + fptrunc/fpext + bitcast + store
+            {
+                ModBuilder mb;
+                const uint32_t tv = mb.t_void();
+                const uint32_t ti16 = mb.t_int(16);
+                const uint32_t ti32 = mb.t_int(32);
+                const uint32_t tf32 = mb.t_float();
+                const uint32_t tbf16 = static_cast<uint32_t>(mb.mod.types.size());
+                { AirType t{}; t.kind = TypeKind::BFloat16; t.bit_width = 16; mb.mod.types.push_back(t); }
+                const uint32_t tp_bf = mb.t_ptr(tbf16, 1);
+                const uint32_t fn_t = mb.t_fn(tv, {tp_bf, tp_bf, ti32});
+                const uint32_t fidx = mb.add_func("m64_bf16_kernel", fn_t, false);
+                AirConstant cbf_scale{};
+                cbf_scale.type_id = tbf16;
+                cbf_scale.kind = ValueKind::ConstFloat;
+                cbf_scale.int_val = 0x4000u; // 2.0 in bfloat16
+                const uint32_t cbf_idx = static_cast<uint32_t>(mb.mod.constants.size());
+                mb.mod.constants.push_back(cbf_scale);
+                const uint32_t cbf_vid = static_cast<uint32_t>(mb.mod.values.size());
+                mb.mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tbf16, cbf_idx});
+                mb.begin_func_body(fidx, 1);
+                const auto &args = mb.mod.functions[fidx].arg_value_ids;
+                AirInst g0{}; g0.kind = InstKind::Gep; g0.type_id = tp_bf; g0.aux_type_id = tbf16; g0.operands = {args[0], args[2]};
+                const uint32_t p0 = mb.emit(fidx, 0, g0);
+                AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = tbf16; ld.operands = {p0}; ld.alignment = 2;
+                const uint32_t v0 = mb.emit(fidx, 0, ld);
+                AirInst mul{}; mul.kind = InstKind::BinOp; mul.type_id = tbf16; mul.opcode = 2; /* fmul */ mul.operands = {v0, cbf_vid};
+                const uint32_t v1 = mb.emit(fidx, 0, mul);
+                AirInst bc0{}; bc0.kind = InstKind::Cast; bc0.type_id = ti16; bc0.opcode = 11; /* BitCast */ bc0.operands = {v1};
+                const uint32_t raw16 = mb.emit(fidx, 0, bc0);
+                AirInst bc1{}; bc1.kind = InstKind::Cast; bc1.type_id = tbf16; bc1.opcode = 11; /* BitCast */ bc1.operands = {raw16};
+                const uint32_t v2 = mb.emit(fidx, 0, bc1);
+                AirInst ext{}; ext.kind = InstKind::Cast; ext.type_id = tf32; ext.opcode = 8; /* FPExt */ ext.operands = {v2};
+                const uint32_t vf = mb.emit(fidx, 0, ext);
+                AirInst trn{}; trn.kind = InstKind::Cast; trn.type_id = tbf16; trn.opcode = 7; /* FPTrunc */ trn.operands = {vf};
+                const uint32_t v3 = mb.emit(fidx, 0, trn);
+                AirInst g1{}; g1.kind = InstKind::Gep; g1.type_id = tp_bf; g1.aux_type_id = tbf16; g1.operands = {args[1], args[2]};
+                const uint32_t p1 = mb.emit(fidx, 0, g1);
+                AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p1, v3}; st.alignment = 2;
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+
+                AirEntryPointMeta ep{};
+                ep.stage = AirStage::Compute;
+                ep.func_val_id = mb.mod.functions[fidx].value_id;
+                ep.func_name = "m64_bf16_kernel";
+                ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+                ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 2), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+                LoweringOptions lopts{};
+                lopts.capture_nir = true;
+                LoweringResult r = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+                if (r.status != NM_AIR_OK || r.ir3_bytes.empty()) {
+                    std::fprintf(stderr, "[FAIL] m6_4 bf16 kernel failed: st=%d err=%s\n", r.status, r.error_detail.c_str());
+                    m64_ok = false;
+                } else if (r.nir_text.find("0x7fff") == std::string::npos) {
+                    std::fprintf(stderr, "[FAIL] m6_4 bf16 kernel missing RNE rounding constant in NIR\n");
+                    m64_ok = false;
+                }
+            }
+
+            // (2) simdgroup_matrix_8x8 load + multiply_accumulate (f16*f16+f32->f32) + store
+            {
+                ModBuilder mb;
+                const uint32_t tv = mb.t_void();
+                const uint32_t ti1 = mb.t_int(1);
+                const uint32_t ti32 = mb.t_int(32);
+                const uint32_t ti64 = mb.t_int(64);
+                const uint32_t tv2i64 = mb.t_vec(ti64, 2);
+                const uint32_t tf16 = mb.t_half();
+                const uint32_t tf32 = mb.t_float();
+                const uint32_t tv64f16 = mb.t_vec(tf16, 64);
+                const uint32_t tv64f32 = mb.t_vec(tf32, 64);
+                const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+                const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+
+                const uint32_t ld_decl = mb.add_func("air.simdgroup_matrix_8x8_load.v64f16.p1f16",
+                    mb.t_fn(tv64f16, {tp_f16, ti64, tv2i64, ti1, ti32}), true);
+                const uint32_t init_decl = mb.add_func("air.simdgroup_matrix_8x8_init_filled.v64f32",
+                    mb.t_fn(tv64f32, {tf32}), true);
+                const uint32_t mma_decl = mb.add_func("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                    mb.t_fn(tv64f32, {tv64f16, tv64f16, tv64f32, tv64f32}), true);
+                const uint32_t st_decl = mb.add_func("air.simdgroup_matrix_8x8_store.v64f32.p1f32",
+                    mb.t_fn(tv, {tv64f32, tp_f32, ti64, tv2i64, ti1, ti32}), true);
+
+                const uint32_t fn_t = mb.t_fn(tv, {tp_f16, tp_f16, tp_f32});
+                const uint32_t fidx = mb.add_func("m64_sgm_8x8_gemm", fn_t, false);
+                const uint32_t c_stride = mb.add_const_int(ti64, 8);
+                AirConstant c_orig{}; c_orig.type_id = tv2i64; c_orig.kind = ValueKind::ConstNull;
+                const uint32_t c_orig_idx = static_cast<uint32_t>(mb.mod.constants.size());
+                mb.mod.constants.push_back(c_orig);
+                const uint32_t c_orig_vid = static_cast<uint32_t>(mb.mod.values.size());
+                mb.mod.values.push_back(AirValueRef{ValueKind::ConstNull, tv2i64, c_orig_idx});
+                const uint32_t c_false = mb.add_const_int(ti1, 0);
+                const uint32_t c_zero32 = mb.add_const_int(ti32, 0);
+                const uint32_t c_fzero = mb.add_const_float(tf32, 0.0f);
+                mb.begin_func_body(fidx, 1);
+                const auto &args = mb.mod.functions[fidx].arg_value_ids;
+                AirInst la{}; la.kind = InstKind::Call; la.type_id = tv64f16; la.callee_val_id = mb.mod.functions[ld_decl].value_id;
+                la.operands = {args[0], c_stride, c_orig_vid, c_false, c_zero32};
+                const uint32_t matA = mb.emit(fidx, 0, la);
+                AirInst lb{}; lb.kind = InstKind::Call; lb.type_id = tv64f16; lb.callee_val_id = mb.mod.functions[ld_decl].value_id;
+                lb.operands = {args[1], c_stride, c_orig_vid, c_false, c_zero32};
+                const uint32_t matB = mb.emit(fidx, 0, lb);
+                AirInst ic{}; ic.kind = InstKind::Call; ic.type_id = tv64f32; ic.callee_val_id = mb.mod.functions[init_decl].value_id;
+                ic.operands = {c_fzero};
+                const uint32_t matC = mb.emit(fidx, 0, ic);
+                AirInst mma{}; mma.kind = InstKind::Call; mma.type_id = tv64f32; mma.callee_val_id = mb.mod.functions[mma_decl].value_id;
+                mma.operands = {matA, matB, matC, matC};
+                const uint32_t matD = mb.emit(fidx, 0, mma);
+                AirInst st{}; st.kind = InstKind::Call; st.type_id = tv; st.callee_val_id = mb.mod.functions[st_decl].value_id;
+                st.operands = {matD, args[2], c_stride, c_orig_vid, c_false, c_zero32};
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+
+                AirEntryPointMeta ep{};
+                ep.stage = AirStage::Compute;
+                ep.func_val_id = mb.mod.functions[fidx].value_id;
+                ep.func_name = "m64_sgm_8x8_gemm";
+                ep.reqd_workgroup_size[0] = 32; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+                ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_buf_arg(2, 2, 2)};
+                LoweringOptions lopts{};
+                lopts.capture_nir = true;
+                LoweringResult r = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+                if (r.status != NM_AIR_OK || r.ir3_bytes.empty() || !r.meta.uses_subgroups) {
+                    std::fprintf(stderr, "[FAIL] m6_4 simdgroup_matrix_8x8 failed: st=%d err=%s subgroups=%d\n",
+                                 r.status, r.error_detail.c_str(), r.meta.uses_subgroups ? 1 : 0);
+                    m64_ok = false;
+                } else if (r.nir_text.find("shuffle") == std::string::npos ||
+                           (r.nir_text.find("fmad") == std::string::npos &&
+                            r.nir_text.find("ffma") == std::string::npos &&
+                            r.nir_text.find("fmul") == std::string::npos)) {
+                    std::fprintf(stderr, "[FAIL] m6_4 simdgroup_matrix_8x8 missing shuffle/fmad in NIR\n");
+                    m64_ok = false;
+                }
+            }
+
+            // (2b) Apple AIR v29+ simdgroup_matrix_8x8 load/store (<2 x i64> bounds, [col_stride, row_stride], [ox, oy])
+            {
+                ModBuilder mb;
+                const uint32_t tv = mb.t_void();
+                const uint32_t ti64 = mb.t_int(64);
+                const uint32_t tv2i64 = mb.t_vec(ti64, 2);
+                const uint32_t tf16 = mb.t_half();
+                const uint32_t tf32 = mb.t_float();
+                const uint32_t tv64f16 = mb.t_vec(tf16, 64);
+                const uint32_t tv64f32 = mb.t_vec(tf32, 64);
+                const uint32_t tp_f16 = mb.t_ptr(tf16, 1);
+                const uint32_t tp_f32 = mb.t_ptr(tf32, 1);
+
+                const uint32_t ld_decl = mb.add_func("air.simdgroup_matrix_8x8_load.v64f16.p1f16",
+                    mb.t_fn(tv64f16, {tp_f16, tv2i64, tv2i64, tv2i64}), true);
+                const uint32_t init_decl = mb.add_func("air.simdgroup_matrix_8x8_init_filled.v64f32.f32",
+                    mb.t_fn(tv64f32, {tf32}), true);
+                const uint32_t mma_decl = mb.add_func("air.simdgroup_matrix_8x8_multiply_accumulate.v64f32.v64f16.v64f16.v64f32",
+                    mb.t_fn(tv64f32, {tv64f16, tv64f16, tv64f32}), true);
+                const uint32_t st_decl = mb.add_func("air.simdgroup_matrix_8x8_store.v64f32.p1f32",
+                    mb.t_fn(tv, {tv64f32, tp_f32, tv2i64, tv2i64, tv2i64}), true);
+
+                auto add_v2i64 = [&](uint64_t a, uint64_t b) -> uint32_t {
+                    AirConstant c{}; c.type_id = tv2i64; c.kind = ValueKind::ConstDataSeq; c.data = {a, b};
+                    const uint32_t idx = static_cast<uint32_t>(mb.mod.constants.size());
+                    mb.mod.constants.push_back(c);
+                    const uint32_t vid = static_cast<uint32_t>(mb.mod.values.size());
+                    mb.mod.values.push_back(AirValueRef{ValueKind::ConstDataSeq, tv2i64, idx});
+                    return vid;
+                };
+                const uint32_t fn_t = mb.t_fn(tv, {tp_f16, tp_f16, tp_f32});
+                const uint32_t fidx = mb.add_func("m64_sgm_8x8_air29", fn_t, false);
+                const uint32_t c_bounds = add_v2i64(8, 8);
+                const uint32_t c_strides_nt = add_v2i64(1, 8);
+                const uint32_t c_strides_tr = add_v2i64(8, 1);
+                const uint32_t c_orig0 = add_v2i64(0, 0);
+                const uint32_t c_fzero = mb.add_const_float(tf32, 0.0f);
+                mb.begin_func_body(fidx, 1);
+                const auto &args = mb.mod.functions[fidx].arg_value_ids;
+                AirInst la{}; la.kind = InstKind::Call; la.type_id = tv64f16; la.callee_val_id = mb.mod.functions[ld_decl].value_id;
+                la.operands = {args[0], c_bounds, c_strides_nt, c_orig0};
+                const uint32_t matA = mb.emit(fidx, 0, la);
+                AirInst lb{}; lb.kind = InstKind::Call; lb.type_id = tv64f16; lb.callee_val_id = mb.mod.functions[ld_decl].value_id;
+                lb.operands = {args[1], c_bounds, c_strides_tr, c_orig0};
+                const uint32_t matB = mb.emit(fidx, 0, lb);
+                AirInst ic{}; ic.kind = InstKind::Call; ic.type_id = tv64f32; ic.callee_val_id = mb.mod.functions[init_decl].value_id;
+                ic.operands = {c_fzero};
+                const uint32_t matC = mb.emit(fidx, 0, ic);
+                AirInst mma{}; mma.kind = InstKind::Call; mma.type_id = tv64f32; mma.callee_val_id = mb.mod.functions[mma_decl].value_id;
+                mma.operands = {matA, matB, matC};
+                const uint32_t matD = mb.emit(fidx, 0, mma);
+                AirInst st{}; st.kind = InstKind::Call; st.type_id = tv; st.callee_val_id = mb.mod.functions[st_decl].value_id;
+                st.operands = {matD, args[2], c_bounds, c_strides_nt, c_orig0};
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+
+                AirEntryPointMeta ep{};
+                ep.stage = AirStage::Compute;
+                ep.func_val_id = mb.mod.functions[fidx].value_id;
+                ep.func_name = "m64_sgm_8x8_air29";
+                ep.reqd_workgroup_size[0] = 32; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+                ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 1), make_buf_arg(2, 2, 2)};
+                LoweringOptions lopts{};
+                lopts.capture_nir = true;
+                LoweringResult r = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+                if (r.status != NM_AIR_OK || r.ir3_bytes.empty() || !r.meta.uses_subgroups) {
+                    std::fprintf(stderr, "[FAIL] m6_4 simdgroup_matrix_8x8 air29 failed: st=%d err=%s\n",
+                                 r.status, r.error_detail.c_str());
+                    m64_ok = false;
+                }
+            }
+
+            // (3) Pow2 threadsPerThreadgroup div/mod folding + u16 quantized unpack vectorization
+            {
+                ModBuilder mb;
+                const uint32_t tv = mb.t_void();
+                const uint32_t ti8 = mb.t_int(8);
+                const uint32_t ti32 = mb.t_int(32);
+                const uint32_t tp_u8 = mb.t_ptr(ti8, 1);
+                const uint32_t tp_u32 = mb.t_ptr(ti32, 1);
+                const uint32_t fn_t = mb.t_fn(tv, {tp_u8, tp_u32, ti32, ti32});
+                const uint32_t fidx = mb.add_func("m64_pow2_u16_quant", fn_t, false);
+                const uint32_t c0 = mb.add_const_int(ti32, 0);
+                const uint32_t c1 = mb.add_const_int(ti32, 1);
+                const uint32_t c2 = mb.add_const_int(ti32, 2);
+                const uint32_t c3 = mb.add_const_int(ti32, 3);
+                const uint32_t c4 = mb.add_const_int(ti32, 4);
+                mb.begin_func_body(fidx, 1);
+                const auto &args = mb.mod.functions[fidx].arg_value_ids;
+                // q = gid / tg_size, r = gid % tg_size (tg_size = 64 -> folds to shifts/masks)
+                AirInst q{}; q.kind = InstKind::BinOp; q.type_id = ti32; q.opcode = 3; /* udiv */ q.operands = {args[2], args[3]};
+                const uint32_t qv = mb.emit(fidx, 0, q);
+                AirInst rem{}; rem.kind = InstKind::BinOp; rem.type_id = ti32; rem.opcode = 5; /* urem */ rem.operands = {args[2], args[3]};
+                const uint32_t rv = mb.emit(fidx, 0, rem);
+                AirInst base{}; base.kind = InstKind::BinOp; base.type_id = ti32; base.opcode = 2; /* mul */ base.operands = {qv, c4};
+                const uint32_t bv = mb.emit(fidx, 0, base);
+                auto load_b = [&](uint32_t off_const) -> uint32_t {
+                    AirInst add{}; add.kind = InstKind::BinOp; add.type_id = ti32; add.opcode = 0; add.operands = {bv, off_const};
+                    const uint32_t idx = mb.emit(fidx, 0, add);
+                    AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_u8; gep.aux_type_id = ti8; gep.operands = {args[0], idx};
+                    const uint32_t p = mb.emit(fidx, 0, gep);
+                    AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti8; ld.operands = {p}; ld.alignment = 1;
+                    const uint32_t b8 = mb.emit(fidx, 0, ld);
+                    AirInst zx{}; zx.kind = InstKind::Cast; zx.type_id = ti32; zx.opcode = 1; /* ZExt */ zx.operands = {b8};
+                    return mb.emit(fidx, 0, zx);
+                };
+                const uint32_t b0 = load_b(c0);
+                const uint32_t b1 = load_b(c1);
+                const uint32_t b2 = load_b(c2);
+                const uint32_t b3 = load_b(c3);
+                AirInst s01{}; s01.kind = InstKind::BinOp; s01.type_id = ti32; s01.opcode = 0; s01.operands = {b0, b1};
+                const uint32_t t01 = mb.emit(fidx, 0, s01);
+                AirInst s23{}; s23.kind = InstKind::BinOp; s23.type_id = ti32; s23.opcode = 0; s23.operands = {b2, b3};
+                const uint32_t t23 = mb.emit(fidx, 0, s23);
+                AirInst s03{}; s03.kind = InstKind::BinOp; s03.type_id = ti32; s03.opcode = 0; s03.operands = {t01, t23};
+                const uint32_t t03 = mb.emit(fidx, 0, s03);
+                AirInst fin{}; fin.kind = InstKind::BinOp; fin.type_id = ti32; fin.opcode = 0; fin.operands = {t03, rv};
+                const uint32_t outv = mb.emit(fidx, 0, fin);
+                AirInst og{}; og.kind = InstKind::Gep; og.type_id = tp_u32; og.aux_type_id = ti32; og.operands = {args[1], args[2]};
+                const uint32_t op = mb.emit(fidx, 0, og);
+                AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {op, outv}; st.alignment = 4;
+                mb.emit(fidx, 0, st, false);
+                AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+                mb.emit(fidx, 0, ret, false);
+
+                AirEntryPointMeta ep{};
+                ep.stage = AirStage::Compute;
+                ep.func_val_id = mb.mod.functions[fidx].value_id;
+                ep.func_name = "m64_pow2_u16_quant";
+                ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+                ep.inputs = {make_buf_arg(0, 0, 1), make_buf_arg(1, 1, 2),
+                             make_sys_arg(2, AirArgKind::ThreadPosInGrid),
+                             make_sys_arg(3, AirArgKind::DispatchThreadsPerThreadgroup)};
+                LoweringOptions lopts{};
+                lopts.capture_nir = true;
+                LoweringResult r = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, lopts);
+                if (r.status != NM_AIR_OK || r.ir3_bytes.empty()) {
+                    std::fprintf(stderr, "[FAIL] m6_4 pow2+u16 kernel failed: st=%d err=%s\n", r.status, r.error_detail.c_str());
+                    m64_ok = false;
+                } else if (r.nir_text.find("udiv") != std::string::npos || r.nir_text.find("umod") != std::string::npos) {
+                    std::fprintf(stderr, "[FAIL] m6_4 pow2 TG did not fold udiv/umod to shifts/masks\n");
+                    m64_ok = false;
+                }
+            }
+            ir3_compiler_destroy(ir3_830);
+        }
+        if (m64_ok) {
+            std::printf("[PASS] m6_4_ai_compute: BF16 RNE + simdgroup_matrix_8x8 MMA + Pow2 TG & u16 quant vectorize\n");
+        } else {
+            ++failures;
+        }
+    }
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

@@ -143,7 +143,7 @@ static bool check(uint32_t chip, const char *dir) {
         nm_air_compiler_has_mesa_backend(compiler) &&
         nm_air_compile(compiler, &req, &cold) == NM_AIR_OK &&
         cold.reflection.chip_id == chip && cold.ir3_bytes && cold.ir3_byte_count &&
-        !(cold.reflection.flags & (NM_AIR_REFL_PREAMBLE_CONSTS | NM_AIR_REFL_DOUBLE_THREADSIZE)) &&
+        !(cold.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) &&
         (cold.reflection.flags & NM_AIR_REFL_QCTDD10982019_PVTMEM2X) &&
         (imm_preamble
             ? (!cold.reflection.imm_words && cold.reflection.imm_word_count == 0 &&

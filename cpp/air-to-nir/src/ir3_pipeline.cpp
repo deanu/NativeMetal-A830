@@ -449,6 +449,32 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
         // Note: AirArgKind::ThreadPosInGrid lowers directly to wgid * wgs + lid so gid never adds base_group!
         cs_opts.has_base_workgroup_id = true;
         nir_lower_compute_system_values(nir, &cs_opts);
+        // M6-4: Pow2 / fixed threadsPerThreadgroup specialization — fold any remaining
+        // load_workgroup_size to compile-time constants so pow2 div/mod/mul simplify to shifts/masks
+        // and cs_uses_driver_params() unlocks no-DP CS preamble lowering.
+        if (!nir->info.workgroup_size_variable &&
+            nir->info.workgroup_size[0] > 0 && nir->info.workgroup_size[1] > 0 &&
+            nir->info.workgroup_size[2] > 0) {
+            nir_foreach_function_impl (impl, nir) {
+                bool folded_wg = false;
+                nir_foreach_block (block, impl) {
+                    nir_foreach_instr_safe (instr, block) {
+                        if (instr->type != nir_instr_type_intrinsic) continue;
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                        if (intr->intrinsic != nir_intrinsic_load_workgroup_size) continue;
+                        nir_builder b = nir_builder_at(nir_before_instr(instr));
+                        nir_def *ws = nir_imm_ivec3(&b,
+                                                    nir->info.workgroup_size[0],
+                                                    nir->info.workgroup_size[1],
+                                                    nir->info.workgroup_size[2]);
+                        nir_def_rewrite_uses(&intr->def, ws);
+                        nir_instr_remove(instr);
+                        folded_wg = true;
+                    }
+                }
+                if (folded_wg) nir_progress(true, impl, nir_metadata_control_flow);
+            }
+        }
     }
 
     nir_opt_peephole_select_options peephole_opts{};
@@ -474,6 +500,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
         progress |= nir_opt_copy_prop(nir);
         progress |= nir_opt_constant_folding(nir);
         progress |= nir_opt_algebraic(nir);
+        progress |= nir_opt_idiv_const(nir, 8);
         progress |= nir_opt_peephole_select(nir, &peephole_opts);
         progress |= nir_opt_intrinsics(nir);
         progress |= nir_opt_shrink_vectors(nir, false);
@@ -607,17 +634,52 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
 }
 
+bool nm_u16_quant_should_vectorize(unsigned align_mul, unsigned align_offset,
+                                   unsigned bit_size, unsigned num_components,
+                                   int64_t hole_size, nir_intrinsic_instr *low,
+                                   nir_intrinsic_instr *high, void *data) {
+    (void)high;
+    (void)data;
+    if (hole_size > 0 || !nir_num_components_valid(num_components)) return false;
+    if (bit_size != 16u || num_components > 4u) return false;
+    if (align_mul < 2u || (align_offset & 1u) != 0u) return false;
+    switch (low->intrinsic) {
+        case nir_intrinsic_load_ssbo:
+        case nir_intrinsic_load_global:
+        case nir_intrinsic_load_shared:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
     nir_lower_mem_access_bit_sizes_options opts{};
     opts.callback = nm_ssbo_no8bit_size_align;
     opts.modes = nir_var_mem_ssbo;
     opts.may_lower_unaligned_stores_to_atomics = true;
     opts.cb_data = nullptr;
-    if (nir_lower_mem_access_bit_sizes(nir, &opts)) {
+    bool progress = nir_lower_mem_access_bit_sizes(nir, &opts);
+    if (progress) {
         nir_opt_copy_prop(nir);
         nir_opt_constant_folding(nir);
         nir_opt_algebraic(nir);
+        nir_opt_cse(nir);
         nir_opt_dce(nir);
+    }
+    // M6-4: Vectorize adjacent 16-bit loads (including lowered 8-bit quantized Q4_0/Q4_K/Q8_0
+    // weight reads) up to vec4 u16 while strictly preserving SSBO bit_size>=16 & align>=2.
+    nir_load_store_vectorize_options vopts{};
+    vopts.modes = static_cast<nir_variable_mode>(nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared);
+    vopts.callback = nm_u16_quant_should_vectorize;
+    if (nir_opt_load_store_vectorize(nir, &vopts)) {
+        progress = true;
+        nir_opt_copy_prop(nir);
+        nir_opt_algebraic(nir);
+        nir_opt_cse(nir);
+        nir_opt_dce(nir);
+    }
+    if (progress) {
         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     }
 }
