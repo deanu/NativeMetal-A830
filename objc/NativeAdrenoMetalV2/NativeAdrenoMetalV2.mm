@@ -11059,6 +11059,20 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
         options.maxTotalThreadsPerThreadgroup != 0) {
         return NO;
     }
+    // OpenCL (and other non-MSL sourceLanguage values or SPI extra compiler flags)
+    // must bypass our in-process `-x metal` compiler and fall back to _MTLDevice XPC.
+    SEL selSrcLang = NSSelectorFromString(@"sourceLanguage");
+    if (selSrcLang && [options respondsToSelector:selSrcLang]) {
+        const uint8_t srcLang = ((uint8_t (*)(id, SEL))objc_msgSend)(options, selSrcLang);
+        if (srcLang != 0u) return NO;
+    }
+    SEL selExtraArgs = NSSelectorFromString(@"additionalCompilerArguments");
+    if (selExtraArgs && [options respondsToSelector:selExtraArgs]) {
+        id extra = ((id (*)(id, SEL))objc_msgSend)(options, selExtraArgs);
+        if ([extra isKindOfClass:[NSString class]] && ((NSString *)extra).length > 0) {
+            return NO;
+        }
+    }
     return YES;
 }
 

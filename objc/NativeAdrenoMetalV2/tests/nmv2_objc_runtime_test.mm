@@ -2781,6 +2781,20 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
         MTLCompileOptions *instOpt = [[MTLCompileOptions alloc] init];
         instOpt.installName = @"@rpath/test.metallib";
         assert(!nm_v2_host_test_msl_options_supported_inprocess(instOpt));
+        // M6-5: OpenCL (sourceLanguage != 0) and non-empty additionalCompilerArguments
+        // must bypass in-process `-x metal` compilation.
+        SEL selSetSrcLang = NSSelectorFromString(@"setSourceLanguage:");
+        if (selSetSrcLang && [okOpt respondsToSelector:selSetSrcLang]) {
+            MTLCompileOptions *clOpt = [[MTLCompileOptions alloc] init];
+            ((void (*)(id, SEL, uint8_t))objc_msgSend)(clOpt, selSetSrcLang, 1u);
+            assert(!nm_v2_host_test_msl_options_supported_inprocess(clOpt));
+        }
+        SEL selSetExtraArgs = NSSelectorFromString(@"setAdditionalCompilerArguments:");
+        if (selSetExtraArgs && [okOpt respondsToSelector:selSetExtraArgs]) {
+            MTLCompileOptions *extraOpt = [[MTLCompileOptions alloc] init];
+            ((void (*)(id, SEL, id))objc_msgSend)(extraOpt, selSetExtraArgs, @"-cl-std=CL1.2");
+            assert(!nm_v2_host_test_msl_options_supported_inprocess(extraOpt));
+        }
         NSData *src = [@"kernel void k(){}" dataUsingEncoding:NSUTF8StringEncoding];
         NSString *p1 = nm_v2_host_test_msl_cache_path(@"-std=macos-metal2.4", src);
         NSString *p2 = nm_v2_host_test_msl_cache_path(@"-std=macos-metal2.4", src);
